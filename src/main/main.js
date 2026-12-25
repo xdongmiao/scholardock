@@ -5,7 +5,7 @@ const path = require('path');
 const {
   app,
   BrowserWindow,
-  ipcMain,
+  ipcMain: electronIpc,
   dialog,
   clipboard,
   shell,
@@ -17,7 +17,10 @@ const {
   overlayRecentItemsFromLocalApi,
   probeZoteroLocalApi,
 } = require('./zotero-service');
+const { protectMainWindow, mainWindowIpc, webLink } = require('./window-policy');
+const { readNoteImage, requirePdf } = require('./local-files');
 const { StorageService } = require('./storage-service');
+const { commitSettings } = require('./settings');
 const { AiWebViewManager, getPdfDragIcon } = require('./ai-bridge');
 
 let mainWindow = null;
@@ -40,7 +43,7 @@ function createServices() {
   });
 }
 
-async function loadCombinedLibraries(activeStorage = storage) {
+async function loadCombinedLibraries(activeStorage = storage, probeApi = probeZoteroLocalApi) {
   const cfg = activeStorage.getConfig();
   const [rawZoteroLib, zoteroPing] = await Promise.all([
     loadZoteroSqliteLibrary({
@@ -55,7 +58,7 @@ async function loadCombinedLibraries(activeStorage = storage) {
       collections: [],
       items: [],
     })),
-    probeZoteroLocalApi(),
+    probeApi(),
   ]);
 
   const zoteroLibrary =
@@ -110,6 +113,9 @@ function buildQuotePrompt({ paper, page, selectedText, mode }) {
  */
 function registerIpcHandlers(deps = {}) {
   const getWin = deps.getMainWindow || (() => mainWindow);
+  const ipcMain = mainWindowIpc(electronIpc, getWin);
+  // Test windows with injected stores must never query a running Zotero instance.
+  const probeApi = deps.getStorage ? async () => ({running:false,localApiEnabled:false}) : probeZoteroLocalApi;
   const getStore = deps.getStorage || (() => storage);
   const getAi = deps.getAiManager || (() => aiManager);
   const clip = deps.clipboardAdapter || clipboard;
@@ -121,7 +127,7 @@ function registerIpcHandlers(deps = {}) {
   ipcMain.handle('app:bootstrap', async () => {
     const curStore = getStore();
     const curAi = getAi();
-    const libs = await loadCombinedLibraries(curStore);
+    const libs = await loadCombinedLibraries(curStore, probeApi);
     const activeView = curAi && curAi.views.get(curAi.activeProvider);
     const aiState =
       curAi && activeView
@@ -147,7 +153,7 @@ function registerIpcHandlers(deps = {}) {
   });
 
   ipcMain.handle('library:refresh', async () => {
-    return loadCombinedLibraries(getStore());
+    return loadCombinedLibraries(getStore(), probeApi);
   });
 
   ipcMain.handle('library:import-pdfs', async (_event, payload = {}) => {
@@ -197,11 +203,14 @@ function registerIpcHandlers(deps = {}) {
     if (onBeforeReadPdf) {
       await onBeforeReadPdf(pdfPath);
     }
-    if (!pdfPath || !fs.existsSync(pdfPath)) {
-      throw new Error(`找不到 PDF 文件: ${pdfPath || '(未关联附件)'}`);
-    }
-    const buf = await fs.promises.readFile(pdfPath);
+    const buf = await fs.promises.readFile(requirePdf(pdfPath));
     return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  });
+
+  ipcMain.handle('note:read-image', (_event, src) => readNoteImage(getStore().getConfig().notesDir, src));
+  ipcMain.handle('note:open-link', async (_event, url) => {
+    await sh.openExternal(webLink(url));
+    return { ok: true };
   });
 
   ipcMain.handle('paper:open', async (_event, payload) => {
@@ -315,7 +324,7 @@ function registerIpcHandlers(deps = {}) {
     if (!curAi) return { ok: false };
     const url = curAi.getCurrentUrl();
     if (url && /^https?:\/\//i.test(url)) {
-      await sh.openExternal(url);
+      await sh.openExternal(webLink(url));
       return { ok: true };
     }
     return { ok: false };
@@ -347,29 +356,13 @@ function registerIpcHandlers(deps = {}) {
     return curAi.retryBoundSession(paperId);
   });
 
-  ipcMain.handle('note:save-screenshot-only', async (_event, { paper, page, dataUrl, expectedNotePath, expectedNotesDir }) => {
-      const curStore = getStore();
-      if (!paper || !paper.id) throw new Error('无效的文献对象');
-      if (onBeforeScreenshotNoteSave) {
-        await onBeforeScreenshotNoteSave(paper);
-      }
-      const savedImg = curStore.saveCroppedImageAsset(paper, dataUrl, page || 1, {
-        expectedNotePath,
-        expectedNotesDir,
-      });
-      const mdBlock = `#### 📸 截图摘录 ([P.${page || 1}](#page=${page || 1}))\n![P.${page || 1} 截图](${savedImg.relMarkdownPath})\n`;
-      const noteRes = await curStore.appendToNote(paper, mdBlock, {
-        expectedNotePath,
-        expectedNotesDir,
-      });
-      return {
-        ok: true,
-        noteSaved: true,
-        asset: savedImg,
-        noteRes,
-      };
-    }
-  );
+  async function storeScreenshot(payload) {
+    if (!payload?.paper?.id) throw new Error('无效的文献对象');
+    if (onBeforeScreenshotNoteSave) await onBeforeScreenshotNoteSave(payload.paper);
+    return getStore().storeScreenshot(payload);
+  }
+
+  ipcMain.handle('note:save-screenshot-only', (_event, payload) => storeScreenshot(payload));
 
   ipcMain.handle('ai:send-quote', async (_event, { paper, page, selectedText, mode, expectedProvider }) => {
     const curAi = getAi();
@@ -381,9 +374,9 @@ function registerIpcHandlers(deps = {}) {
     });
   });
 
-  ipcMain.handle('ai:send-screenshot', async (_event, { paper, page, dataUrl, alsoSaveToNote, caption, expectedNotePath, expectedNotesDir, expectedProvider }) => {
+  ipcMain.handle('ai:send-screenshot', async (_event, payload) => {
+    const { paper, page, dataUrl, alsoSaveToNote, caption, expectedProvider } = payload;
     const curAi = getAi();
-    const curStore = getStore();
     if (!curAi) throw new Error('AI 视图尚未就绪');
 
     const title = (paper && paper.title) || '当前文献';
@@ -409,18 +402,7 @@ function registerIpcHandlers(deps = {}) {
     let noteError = null;
     if (alsoSaveToNote && paper) {
       try {
-        if (onBeforeScreenshotNoteSave) {
-          await onBeforeScreenshotNoteSave(paper);
-        }
-        const savedImg = curStore.saveCroppedImageAsset(paper, dataUrl, page || 1, {
-          expectedNotePath,
-          expectedNotesDir,
-        });
-        const mdBlock = `#### 📸 截图摘录 ([P.${page || 1}](#page=${page || 1}))\n![P.${page || 1} 截图](${savedImg.relMarkdownPath})\n`;
-        noteRes = await curStore.appendToNote(paper, mdBlock, {
-          expectedNotePath,
-          expectedNotesDir,
-        });
+        noteRes = (await storeScreenshot(payload)).noteRes;
       } catch (nErr) {
         noteError = nErr.message || String(nErr);
       }
@@ -450,14 +432,14 @@ function registerIpcHandlers(deps = {}) {
   ipcMain.handle('ai:send-full-pdf', async (_event, { pdfPath, paperId, expectedProvider }) => {
     const curAi = getAi();
     if (!curAi) throw new Error('AI 视图尚未就绪');
-    return curAi.pastePdfFileToAi(pdfPath, {
+    return curAi.pastePdfFileToAi(requirePdf(pdfPath), {
       expectedPaperId: paperId,
       expectedProvider,
     });
   });
 
   ipcMain.on('ai:start-pdf-drag', (event, pdfPath) => {
-    if (!pdfPath || !fs.existsSync(pdfPath)) return;
+    try { pdfPath = requirePdf(pdfPath); } catch { return; }
     const icon = getPdfDragIcon();
     if (icon.isEmpty()) return;
     event.sender.startDrag({
@@ -467,20 +449,13 @@ function registerIpcHandlers(deps = {}) {
   });
 
   // --- Config, Safe Notes Directory Migration & Directory Pickers ---
-  ipcMain.handle('config:change-notes-dir', async (_event, { newNotesDir, migrate }) => {
-    return getStore().changeNotesDirectory(newNotesDir, { migrate: Boolean(migrate) });
+  ipcMain.handle('config:change-notes-dir', async (_event, { newNotesDir, migrate, patch = {} }) => {
+    return commitSettings(getStore(), getAi(), patch, { path: newNotesDir, migrate });
   });
 
   ipcMain.handle('config:update', async (_event, patch) => {
-    const curStore = getStore();
-    const curAi = getAi();
-    const prevProxy = curStore.getConfig().aiProxyRules;
-    const updated = curStore.updateConfig(patch);
-    if (curAi && patch && patch.aiProxyRules !== undefined && patch.aiProxyRules !== prevProxy) {
-      await curAi.applyProxyConfig();
-      curAi.navigate('home');
-    }
-    return updated;
+    const result = await commitSettings(getStore(), getAi(), patch);
+    return result.config;
   });
 
   ipcMain.handle('config:pick-dir', async (_event, { title, defaultPath }) => {
@@ -609,7 +584,7 @@ function createMainWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
     },
   });
 
@@ -626,6 +601,7 @@ function createMainWindow() {
     },
   });
 
+  protectMainWindow(mainWindow);
   mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
 
   mainWindow.webContents.on('did-finish-load', () => {

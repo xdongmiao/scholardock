@@ -16,7 +16,11 @@ test('Standalone Directory-Switch Race Audit Script (check-notes-dir.cjs) return
     timeout: 30000,
     windowsHide: true,
   });
-  assert.equal(res.status, 0, `check-notes-dir.cjs exited with ${res.status}:\n${res.stdout}\n${res.stderr}`);
+  assert.equal(
+    res.status,
+    0,
+    `check-notes-dir.cjs exited with ${res.status}:\n${res.stdout}\n${res.stderr}`
+  );
   const parsed = JSON.parse(res.stdout.trim());
   assert.equal(parsed.status, 'PASS');
   assert.equal(parsed.newDisk, 'NEW');
@@ -68,10 +72,12 @@ test('Standalone 1.1.3 Fifth-Audit Regression Script (check-scholar-113.cjs) pas
   }
 });
 
-test('Full Hidden-Window Electron 33 Regression Suite (P1-1..5 & P2-1..6 & 1.1.1 Re-Audit)', async () => {
+test('Full Hidden-Window Electron 33 Regression Suite (P1-1..5 & P2-1..6 & 1.1.1 Re-Audit)', async (t) => {
   const electronBin = require('electron');
   const rootDir = path.resolve(__dirname, '..');
   const runnerScript = path.join(__dirname, 'electron-regression.js');
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-electron-profile-'));
+  t.after(() => fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 180 }));
   const resultJsonPath = path.join(
     os.tmpdir(),
     `sd-electron-e2e-${Date.now()}-${Math.random().toString(16).slice(2)}.json`
@@ -79,7 +85,7 @@ test('Full Hidden-Window Electron 33 Regression Suite (P1-1..5 & P2-1..6 & 1.1.1
 
   await new Promise((resolve, reject) => {
     // Use stdio: 'ignore' so Chromium GPU/utility child processes on Windows do not hold stdio pipes open
-    const child = spawn(electronBin, [runnerScript, resultJsonPath], {
+    const child = spawn(electronBin, [runnerScript, resultJsonPath, profile], {
       cwd: rootDir,
       stdio: 'ignore',
       windowsHide: true,
@@ -118,4 +124,34 @@ test('Full Hidden-Window Electron 33 Regression Suite (P1-1..5 & P2-1..6 & 1.1.1
   }
 
   assert.equal(parsed.report.passed.length, 12);
+});
+
+test('Conflict copies, concurrent writes, late focus loss and proxy rollback (1.1.4)', () => {
+  const rootDir = path.resolve(__dirname, '..');
+  const run = spawnSync(process.execPath, ['check-scholar-114.cjs', rootDir], {
+    cwd: rootDir,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 45000,
+  });
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  const cases = JSON.parse(run.stdout);
+  assert.equal(cases.length, 6);
+  for (const item of cases) assert.equal(item.pass, true, item.test);
+});
+
+test('Sandboxed Markdown preview, navigation guards, PDF IPC, custom AI view and delayed/failed proxy', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-review-electron-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 180 }));
+  const res = spawnSync(require('electron'), [path.join(__dirname, 'electron-review.js'), root], {
+    env: { ...process.env, SCHOLARDOCK_SKIP_AUTO_BOOT: '1' },
+    windowsHide: true,
+    encoding: 'utf8',
+    timeout: 40000,
+  });
+  const report = path.join(root, 'results.json');
+  assert.ok(fs.existsSync(report), String(res.error || res.stderr || res.stdout));
+  const result = JSON.parse(fs.readFileSync(report, 'utf8'));
+  assert.equal(res.status, 0, result.error || res.stderr);
+  assert.deepEqual(result.passed, ['preview', 'navigation', 'pdf', 'provider', 'proxy']);
 });

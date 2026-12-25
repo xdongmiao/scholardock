@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta
     http-equiv="Content-Security-Policy"
-    content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: file:; font-src 'self' data:; connect-src 'self' file:; worker-src 'self' blob: file:;"
+    content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data: blob:; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'; font-src 'self' data:; connect-src 'self' file:; worker-src 'self' blob: file:;"
   />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ScholarDock — Zotero 文献阅读与网页 AI 工作台</title>
@@ -124,7 +124,7 @@
         <div id="empty-reader-guide" class="empty-guide">
           <div class="guide-card">
             <h2>欢迎使用 ScholarDock 学术阅读台</h2>
-            <p>左侧自动挂载你的本地 <strong>Zotero 文献库</strong>（无需导出，保留原有分类与 PDF），右侧是<strong>原生持久化网页容器</strong>（直接登录官方 Gemini / ChatGPT 网页端，使用 Plus / Advanced 网页额度，<strong>零反代、零封号风险</strong>）。</p>
+            <p>从左侧选择 Zotero 文献或导入本地 PDF。在右侧登录 Gemini、ChatGPT 或 Claude 后，可将选中的内容粘贴到对应网页。请在发送前确认目标会话及附件。</p>
             <div class="guide-grid">
               <div class="guide-item">
                 <strong>1. 整篇文献上下文</strong>
@@ -136,7 +136,7 @@
               </div>
               <div class="guide-item">
                 <strong>3. 框选截图直传</strong>
-                <span>点击「✂️ 框选截图」或按住 <code>Alt + 左键拖拽</code> 框选架构图、表格、跨行公式，0.1 秒高清贴入右侧 AI 附件栏。</span>
+                <span>点击「✂️ 框选截图」或按住 <code>Alt + 左键拖拽</code> 框选架构图、表格、跨行公式，粘贴后请在右侧确认附件。</span>
               </div>
               <div class="guide-item">
                 <strong>4. 双链 Markdown 笔记</strong>
@@ -172,7 +172,7 @@
             <button
               id="btn-retry-screenshot-note"
               class="primary-sm-btn warn-sm-btn hidden"
-              title="仅重试将上一次截图写入本地 Markdown 笔记（不会向右侧 AI 重复粘贴）"
+              title="重试当前目录中待保存的截图，不会再次粘贴到网页"
             >
               ↻ 重试截图入笔记
             </button>
@@ -184,7 +184,7 @@
               📋 收录剪贴板 AI 回复
             </button>
             <button id="btn-toggle-note-preview" class="tool-btn" disabled>预览 / 编辑</button>
-            <button id="btn-reveal-note" class="tool-btn" title="在资源管理器中查看 .md 笔记文件" disabled>📂</button>
+            <button id="btn-reveal-note" class="tool-btn" title="在资源管理器中查看当前笔记或冲突副本" disabled>📂</button>
           </div>
         </div>
         <div class="notes-body">
@@ -271,7 +271,7 @@
           </div>
           <label class="checkbox-inline" style="margin-top: 4px;">
             <input id="cfg-migrate-notes" type="checkbox" />
-            <span>若更改了笔记目录，将原目录中的已有笔记与截图复制到新目录（同名异文文件自动保留双份）</span>
+            <span>复制原目录顶层所有 .md 文件和 assets 文件夹，同名异文笔记保留两份</span>
           </label>
         </div>
 
@@ -304,6 +304,7 @@
   <!-- Toast notification -->
   <div id="toast-container" class="toast-container"></div>
 
+  <script src="../../node_modules/dompurify/dist/purify.min.js"></script>
   <script src="../../node_modules/marked/lib/marked.umd.js"></script>
   <script type="module" src="./app.js"></script>
 </body>

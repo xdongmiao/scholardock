@@ -23,6 +23,9 @@ const {
   attachWindowCloseFlushGuard,
 } = require('../src/main/main');
 
+const profile = process.argv[3] || fs.mkdtempSync(path.join(os.tmpdir(), 'sd-test-profile-'));
+app.setPath('userData', profile);
+app.setPath('sessionData', profile);
 const resultFile = process.argv[2] || path.join(os.tmpdir(), 'scholardock-e2e-result.json');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 

@@ -1,320 +1,23 @@
 'use strict';
 
-const fs = require('fs');
-const zlib = require('zlib');
-const { execFileSync } = require('child_process');
+const { WebContentsView, session, shell } = require('electron');
+const { createSystemClipboardAdapter } = require('./ai/clipboard');
+const { buildValidPdfDragIconBuffer, getPdfDragIcon } = require('./ai/drag-icon');
+const { loadErrorPage } = require('./ai/load-error');
+const { PasteService } = require('./ai/paste');
 const {
-  WebContentsView,
-  session,
-  clipboard,
-  nativeImage,
-  shell,
-} = require('electron');
-
-const AI_PROVIDERS = {
-  gemini: {
-    id: 'gemini',
-    name: 'Gemini',
-    homeUrl: 'https://gemini.google.com/app',
-  },
-  chatgpt: {
-    id: 'chatgpt',
-    name: 'ChatGPT',
-    homeUrl: 'https://chatgpt.com/',
-  },
-  claude: {
-    id: 'claude',
-    name: 'Claude',
-    homeUrl: 'https://claude.ai/new',
-  },
-};
+  AI_PROVIDERS,
+  getProviderSpec,
+  extractConversationIdentity,
+  isSpecificConversationUrl,
+  isSameConversationTarget,
+  normalizeComparableUrl,
+  isAuthOrSameAppPopup,
+} = require('./ai/providers');
 
 const PARTITION_NAME = 'persist:scholardock-ai-web';
 
-const CRC_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) {
-      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
-    table[n] = c >>> 0;
-  }
-  return table;
-})();
-
-function crc32Buffer(buf) {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) {
-    c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-  }
-  return (c ^ 0xffffffff) >>> 0;
-}
-
-function makePngChunk(typeAscii, dataBuf) {
-  const typeBuf = Buffer.from(typeAscii, 'ascii');
-  const lenBuf = Buffer.alloc(4);
-  lenBuf.writeUInt32BE(dataBuf.length, 0);
-  const crcInput = Buffer.concat([typeBuf, dataBuf]);
-  const crcBuf = Buffer.alloc(4);
-  crcBuf.writeUInt32BE(crc32Buffer(crcInput), 0);
-  return Buffer.concat([lenBuf, typeBuf, dataBuf, crcBuf]);
-}
-
-let cachedDragPngBuffer = null;
-
-function buildValidPdfDragIconBuffer() {
-  if (cachedDragPngBuffer) return cachedDragPngBuffer;
-  const width = 24;
-  const height = 24;
-  const stride = 1 + width * 4;
-  const raw = Buffer.alloc(height * stride, 0);
-
-  for (let y = 0; y < height; y++) {
-    const rowOffset = y * stride;
-    raw[rowOffset] = 0;
-    for (let x = 0; x < width; x++) {
-      const px = rowOffset + 1 + x * 4;
-      const insideCard = x >= 3 && x <= 20 && y >= 2 && y <= 21;
-      if (!insideCard) continue;
-      const isBorder = x === 3 || x === 20 || y === 2 || y === 21;
-      const isFold = x >= 15 && y <= 7;
-      const isTextLine =
-        (y === 11 || y === 14 || y === 17) && x >= 6 && x <= (y === 17 ? 14 : 17);
-      if (isBorder) {
-        raw[px] = 37;
-        raw[px + 1] = 99;
-        raw[px + 2] = 235;
-        raw[px + 3] = 255;
-      } else if (isFold || isTextLine) {
-        raw[px] = 255;
-        raw[px + 1] = 255;
-        raw[px + 2] = 255;
-        raw[px + 3] = 255;
-      } else {
-        raw[px] = 59;
-        raw[px + 1] = 130;
-        raw[px + 2] = 246;
-        raw[px + 3] = 242;
-      }
-    }
-  }
-
-  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(width, 0);
-  ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8;
-  ihdr[9] = 6;
-
-  const compressed = zlib.deflateSync(raw);
-  cachedDragPngBuffer = Buffer.concat([
-    signature,
-    makePngChunk('IHDR', ihdr),
-    makePngChunk('IDAT', compressed),
-    makePngChunk('IEND', Buffer.alloc(0)),
-  ]);
-  return cachedDragPngBuffer;
-}
-
-function getPdfDragIcon() {
-  return nativeImage.createFromBuffer(buildValidPdfDragIconBuffer());
-}
-
-const KNOWN_AUTH_HOSTS = [
-  'accounts.google.com',
-  'accounts.youtube.com',
-  'auth.openai.com',
-  'auth0.openai.com',
-  'login.microsoftonline.com',
-  'login.live.com',
-  'appleid.apple.com',
-  'challenges.cloudflare.com',
-];
-
 const MAX_NAV_ENFORCE_RETRIES = 1;
-
-/**
- * Parse a URL into `(provider, origin, trustedOrigin, isAuthPage, isHome, threadId)`
- * so conversation matching ignores benign query parameters (`?hl=zh-CN`, `?model=...`)
- * while strictly distinguishing blank home pages, login redirects, and distinct thread IDs.
- */
-function extractConversationIdentity(provider, rawUrl, providersMap = AI_PROVIDERS) {
-  const empty = {
-    valid: false,
-    provider,
-    origin: '',
-    trustedOrigin: false,
-    isAuthPage: false,
-    isHome: false,
-    threadId: null,
-  };
-  if (!rawUrl || typeof rawUrl !== 'string') return empty;
-
-  let u;
-  try {
-    u = new URL(rawUrl);
-  } catch (_) {
-    return empty;
-  }
-
-  if (u.protocol === 'data:' || u.protocol === 'about:') {
-    return empty;
-  }
-
-  const host = (u.hostname || '').toLowerCase();
-  const cleanPath = (u.pathname || '/').replace(/\/+$/, '') || '/';
-
-  const isExternalAuthHost = KNOWN_AUTH_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
-  const isAuthPath =
-    /^\/(?:u\/\d+\/)?(?:login|login-no-input|signin|sign-in|auth|oauth|checkpoint)(?:\/|$)/i.test(
-      cleanPath
-    );
-  const isAuthPage = isExternalAuthHost || isAuthPath;
-
-  const meta = (providersMap && providersMap[provider]) || AI_PROVIDERS[provider] || AI_PROVIDERS.gemini;
-  let configuredOrigin = '';
-  let configuredHomePath = '/';
-  try {
-    const hu = new URL(meta.homeUrl);
-    configuredOrigin = hu.origin.toLowerCase();
-    configuredHomePath = (hu.pathname || '/').replace(/\/+$/, '') || '/';
-  } catch (_) {}
-
-  const isLoopbackOrTest =
-    host === '127.0.0.1' || host === 'localhost' || u.protocol === 'scholardock-test:';
-
-  let isCanonicalProviderHost = false;
-  if (provider === 'gemini') {
-    isCanonicalProviderHost = host === 'gemini.google.com' || host.endsWith('.gemini.google.com');
-  } else if (provider === 'chatgpt') {
-    isCanonicalProviderHost =
-      host === 'chatgpt.com' ||
-      host.endsWith('.chatgpt.com') ||
-      host === 'chat.openai.com' ||
-      host.endsWith('.chat.openai.com');
-  } else if (provider === 'claude') {
-    isCanonicalProviderHost = host === 'claude.ai' || host.endsWith('.claude.ai');
-  }
-
-  const trustedOrigin =
-    !isExternalAuthHost &&
-    (u.origin.toLowerCase() === configuredOrigin || isCanonicalProviderHost || isLoopbackOrTest);
-
-  if (!trustedOrigin || isAuthPage) {
-    return {
-      valid: true,
-      provider,
-      origin: u.origin,
-      trustedOrigin: false,
-      isAuthPage,
-      isHome: false,
-      threadId: null,
-    };
-  }
-
-  let threadId = null;
-  const reservedSegments = new Set(['settings', 'updates', 'history', 'download', 'pricing', 'faq']);
-
-  if (provider === 'gemini' || isLoopbackOrTest) {
-    const appMatch = cleanPath.match(/^(?:\/u\/\d+)?\/app\/([A-Za-z0-9_-]{3,})$/);
-    const gemMatch = cleanPath.match(/^(?:\/u\/\d+)?\/gem\/([^/]+)\/([A-Za-z0-9_-]{3,})$/);
-    if (appMatch && !reservedSegments.has(appMatch[1].toLowerCase())) {
-      threadId = `app:${appMatch[1]}`;
-    } else if (gemMatch) {
-      threadId = `gem:${gemMatch[1]}:${gemMatch[2]}`;
-    }
-  }
-  if (!threadId && (provider === 'chatgpt' || isLoopbackOrTest)) {
-    const chatMatch = cleanPath.match(/^(?:\/g\/[^/]+)?\/c\/([A-Za-z0-9_-]{3,})$/);
-    if (chatMatch) {
-      threadId = `c:${chatMatch[1]}`;
-    }
-  }
-  if (!threadId && (provider === 'claude' || isLoopbackOrTest)) {
-    const claudeMatch = cleanPath.match(/^\/chat\/([A-Za-z0-9_-]{3,})$/);
-    if (claudeMatch) {
-      threadId = `chat:${claudeMatch[1]}`;
-    }
-  }
-
-  const isHome =
-    !threadId &&
-    (cleanPath === configuredHomePath ||
-      cleanPath === '/' ||
-      /^\/(?:u\/\d+\/)?app$/i.test(cleanPath) ||
-      cleanPath === '/new' ||
-      cleanPath === '/chats');
-
-  return {
-    valid: true,
-    provider,
-    origin: u.origin,
-    trustedOrigin: true,
-    isAuthPage: false,
-    isHome,
-    threadId,
-  };
-}
-
-/**
- * Determine whether a URL points to a specific saved conversation thread rather than a blank home page.
- */
-function isSpecificConversationUrl(provider, rawUrl, providersMap = AI_PROVIDERS) {
-  const id = extractConversationIdentity(provider, rawUrl, providersMap);
-  return Boolean(id.trustedOrigin && !id.isAuthPage && id.threadId);
-}
-
-/**
- * Determine whether two URLs refer to the exact same specific conversation thread
- * on a trusted origin for `provider` (tolerant to benign query-string additions such as `?hl=zh-CN`).
- */
-function isSameConversationTarget(provider, actualUrl, expectedUrl, providersMap = AI_PROVIDERS) {
-  const a = extractConversationIdentity(provider, actualUrl, providersMap);
-  const b = extractConversationIdentity(provider, expectedUrl, providersMap);
-  return Boolean(
-    a.trustedOrigin &&
-      b.trustedOrigin &&
-      !a.isAuthPage &&
-      !b.isAuthPage &&
-      a.threadId &&
-      a.threadId === b.threadId
-  );
-}
-
-function normalizeComparableUrl(rawUrl) {
-  if (!rawUrl || typeof rawUrl !== 'string') return '';
-  try {
-    const u = new URL(rawUrl);
-    const cleanPath = u.pathname.replace(/\/+$/, '') || '/';
-    return `${u.origin}${cleanPath}${u.search}`;
-  } catch (_) {
-    return String(rawUrl).trim();
-  }
-}
-
-function isAuthOrSameAppPopup(rawUrl) {
-  try {
-    const u = new URL(rawUrl);
-    const authHosts = [
-      'accounts.google.com',
-      'accounts.youtube.com',
-      'gemini.google.com',
-      'auth.openai.com',
-      'auth0.openai.com',
-      'chatgpt.com',
-      'chat.openai.com',
-      'login.microsoftonline.com',
-      'login.live.com',
-      'appleid.apple.com',
-      'claude.ai',
-      'challenges.cloudflare.com',
-    ];
-    return authHosts.some((h) => u.hostname === h || u.hostname.endsWith(`.${h}`));
-  } catch (_) {
-    return false;
-  }
-}
 
 function buildCleanChromeUserAgent() {
   const chromeVer = process.versions.chrome || '130.0.0.0';
@@ -325,47 +28,6 @@ function buildCleanChromeUserAgent() {
     return `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVer} Safari/537.36`;
   }
   return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVer} Safari/537.36`;
-}
-
-function writeFileToSystemClipboard(filePath) {
-  if (!filePath || !fs.existsSync(filePath)) {
-    throw new Error(`文件不存在: ${filePath}`);
-  }
-  if (process.platform === 'win32') {
-    execFileSync(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Sta', '-Command', 'Set-Clipboard -LiteralPath $env:SD_CLIP_FILE'],
-      {
-        windowsHide: true,
-        timeout: 8000,
-        env: { ...process.env, SD_CLIP_FILE: filePath },
-      }
-    );
-    return { method: 'win32-cf-hdrop', ok: true };
-  }
-  if (process.platform === 'darwin') {
-    execFileSync(
-      'osascript',
-      ['-e', `set the clipboard to (POSIX file ${JSON.stringify(filePath)})`],
-      { timeout: 5000 }
-    );
-    return { method: 'macos-nsfilenames', ok: true };
-  }
-  const uri = `file://${filePath}\r\n`;
-  clipboard.writeBuffer('text/uri-list', Buffer.from(uri, 'utf8'));
-  return { method: 'linux-uri-list', ok: true };
-}
-
-function createSystemClipboardAdapter() {
-  return {
-    readText: () => clipboard.readText(),
-    writeText: (text) => clipboard.writeText(String(text || '')),
-    writeImage: (img) => clipboard.writeImage(img),
-    writeFileDrop: (filePath) => writeFileToSystemClipboard(filePath),
-    pasteToWebContents: async (wc) => {
-      wc.paste();
-    },
-  };
 }
 
 class AiWebViewManager {
@@ -385,13 +47,18 @@ class AiWebViewManager {
     this.partitionName = partitionName;
     this.clipboardAdapter = clipboardAdapter || createSystemClipboardAdapter();
     this.captionDelayMs = captionDelayMs;
+    this.paste = new PasteService(this);
 
     this.views = new Map(); // provider -> WebContentsView
     this.viewStates = new Map(); // provider -> internal tracking object
     this.suppressedAutoBind = new Map(); // `${paperId}::${provider}` -> Set<comparableUrl>
 
     const configuredProvider = storage.getConfig().activeAiProvider || 'gemini';
-    this.activeProvider = this.providers[configuredProvider] ? configuredProvider : 'gemini';
+    this.defaultProvider = getProviderSpec('gemini', providers) ? 'gemini' : Object.keys(providers)[0];
+    if (!this.defaultProvider) throw new Error('未配置 AI 服务商');
+    this.activeProvider = getProviderSpec(configuredProvider, providers)
+      ? configuredProvider
+      : this.defaultProvider;
     this.bounds = { x: 800, y: 84, width: 480, height: 700 };
     this.visible = true;
     this.currentPaperId = null;
@@ -399,11 +66,21 @@ class AiWebViewManager {
     this.cleanUa = buildCleanChromeUserAgent();
 
     this._initSessionHygiene();
-    this.applyProxyConfig();
+    this.proxySettled = false;
+    this.proxyError = null;
+    this.proxyReady = this.applyProxyConfig()
+      .catch((err) => {
+        this.proxyError = err instanceof Error ? err : new Error(String(err));
+      })
+      .finally(() => {
+        this.proxySettled = true;
+      });
   }
 
   _getMeta(provider) {
-    return this.providers[provider] || this.providers.gemini || AI_PROVIDERS.gemini;
+    return (
+      getProviderSpec(provider, this.providers) || getProviderSpec(this.defaultProvider, this.providers)
+    );
   }
 
   _ensureViewState(provider) {
@@ -480,9 +157,9 @@ class AiWebViewManager {
     return set.has(this._suppressionTokenForUrl(provider, rawUrl));
   }
 
-  async applyProxyConfig() {
+  async applyProxyConfig(rule = this.storage.getConfig().aiProxyRules) {
     const ses = session.fromPartition(this.partitionName);
-    const rawRule = String((this.storage.getConfig() && this.storage.getConfig().aiProxyRules) || '').trim();
+    const rawRule = String(rule || '').trim();
     if (!rawRule) {
       await ses.setProxy({ mode: 'system', proxyBypassRules: '<local>' });
     } else if (rawRule.toLowerCase() === 'direct') {
@@ -494,6 +171,7 @@ class AiWebViewManager {
         proxyBypassRules: '<local>',
       });
     }
+    this.proxyError = null;
   }
 
   _initSessionHygiene() {
@@ -518,7 +196,11 @@ class AiWebViewManager {
 
   _cancelInFlightNavigation(provider, view) {
     const st = this._ensureViewState(provider);
-    if (view && !view.webContents.isDestroyed() && (st.isTransitioning || view.webContents.isLoading())) {
+    if (
+      view &&
+      !view.webContents.isDestroyed() &&
+      (st.isTransitioning || view.webContents.isLoading())
+    ) {
       try {
         view.webContents.stop();
       } catch (_) {}
@@ -631,8 +313,8 @@ class AiWebViewManager {
             actualId.isAuthPage || !actualId.trustedOrigin
               ? 'auth-required'
               : actualId.threadId
-              ? 'wrong-thread'
-              : 'redirected-home';
+                ? 'wrong-thread'
+                : 'redirected-home';
         }
       }
       return;
@@ -697,20 +379,37 @@ class AiWebViewManager {
       } catch (_) {}
     }
     const loadInfo = this._markTransitionStart(provider, targetUrl, metaContext);
-    view.webContents
-      .loadURL(targetUrl)
-      .then(() => {
-        const st = this._ensureViewState(provider);
-        if (st.transitionToken !== loadInfo.token || view.webContents.isDestroyed()) return;
-        const currentUrl = view.webContents.getURL() || targetUrl;
-        this._evaluateAndSettleLoad(provider, view, loadInfo, currentUrl);
-        if (provider === this.activeProvider) {
-          this.onStateChange(this._buildPublicState(provider, view));
+    const wc = view.webContents;
+    const start = async () => {
+      const st = this._ensureViewState(provider);
+      if (wc.isDestroyed() || st.activeLoad !== loadInfo) return;
+      try {
+        if (this.proxyError) {
+          st.failedUrl = targetUrl;
+          await wc.loadURL(
+            loadErrorPage({
+              name: this._getMeta(provider).name,
+              targetUrl,
+              errorDescription: this.proxyError.message,
+              errorCode: 'PROXY',
+              resolvedProxy: '未就绪',
+              allowRetry: false,
+            })
+          );
+        } else {
+          st.failedUrl = '';
+          await wc.loadURL(targetUrl);
         }
-      })
-      .catch(() => {
+        if (st.transitionToken !== loadInfo.token || wc.isDestroyed()) return;
+        const currentUrl = wc.getURL() || targetUrl;
+        this._evaluateAndSettleLoad(provider, view, loadInfo, currentUrl);
+        if (provider === this.activeProvider) this.onStateChange(this._buildPublicState(provider, view));
+      } catch {
         this._markTransitionSettled(provider, loadInfo.token);
-      });
+      }
+    };
+    if (this.proxySettled) void start();
+    else void this.proxyReady.then(start);
   }
 
   async _waitForViewReady(provider, timeoutMs = 8000) {
@@ -768,7 +467,7 @@ class AiWebViewManager {
     view.webContents.setUserAgent(this.cleanUa);
 
     view.webContents.setWindowOpenHandler(({ url }) => {
-      if (isAuthOrSameAppPopup(url)) {
+      if (isAuthOrSameAppPopup(url, this.providers)) {
         return {
           action: 'allow',
           overrideBrowserWindowOptions: {
@@ -803,8 +502,7 @@ class AiWebViewManager {
       st.isLoading = view.webContents.isLoading();
 
       const activeLoad = st.activeLoad;
-      const isCommittedNavigation =
-        eventType === 'did-navigate' || eventType === 'did-navigate-in-page';
+      const isCommittedNavigation = eventType === 'did-navigate' || eventType === 'did-navigate-in-page';
 
       // Guard 1: If a stale DIFFERENT thread navigation committed while transitioning, suppress & re-enforce with strict retry cap.
       // Same-thread query-parameter redirects (`isSameConversationTarget`) are accepted without re-requesting;
@@ -916,34 +614,23 @@ class AiWebViewManager {
         this._markTransitionSettled(provider);
         st.activeLoad = null;
         if (String(validatedURL || '').startsWith('data:')) return;
+        const token = st.transitionToken;
         const targetUrl = validatedURL || meta.homeUrl;
         let resolvedProxy = 'SYSTEM';
         try {
           resolvedProxy = await session.fromPartition(this.partitionName).resolveProxy(targetUrl);
         } catch (_) {}
 
-        const errHtml = `<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="UTF-8"><style>
-  body { margin:0; height:100vh; display:flex; align-items:center; justify-content:center; background:#0b1120; color:#e2e8f0; font-family:"Segoe UI","Microsoft YaHei UI",sans-serif; padding:24px; box-sizing:border-box; }
-  .card { max-width:390px; background:#111827; border:1px solid #293548; border-radius:12px; padding:22px; box-shadow:0 12px 30px rgba(0,0,0,0.45); }
-  h3 { margin:0 0 10px; font-size:15px; color:#f8fafc; }
-  p { margin:0 0 10px; font-size:12.5px; color:#94a3b8; line-height:1.6; word-break:break-all; }
-  code { background:#1e293b; color:#93c5fd; padding:2px 6px; border-radius:4px; font-size:11.5px; }
-  button { margin-top:8px; width:100%; background:#3b82f6; color:#fff; border:none; border-radius:7px; padding:9px 14px; font-size:13px; font-weight:600; cursor:pointer; }
-  button:hover { background:#2563eb; }
-</style></head><body>
-  <div class="card">
-    <h3>⚠️ 暂时无法连接到 ${meta.name} 网页端</h3>
-    <p>目标地址：<code>${targetUrl}</code></p>
-    <p>错误详情：<code>${errorDescription} (${errorCode})</code><br/>当前生效代理：<code>${resolvedProxy}</code></p>
-    <p>提示：请检查你的代理软件（如 Clash Verge / v2ray 节点）是否已连通海外网络，或在左上角 <strong>⚙ 设置</strong> 中配置右侧 AI 独立代理端口后重试。</p>
-    <button onclick="location.href=${JSON.stringify(targetUrl).replace(/"/g, '&quot;')}">↻ 重新连接 ${meta.name}</button>
-  </div>
-</body></html>`;
-        if (!view.webContents.isDestroyed()) {
-          view.webContents
-            .loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(errHtml)}`)
-            .catch(() => {});
+        if (st.transitionToken === token && !view.webContents.isDestroyed()) {
+          st.failedUrl = targetUrl;
+          const page = loadErrorPage({
+            name: meta.name,
+            targetUrl,
+            errorDescription,
+            errorCode,
+            resolvedProxy,
+          });
+          await view.webContents.loadURL(page).catch(() => {});
         }
       }
     );
@@ -1020,7 +707,7 @@ class AiWebViewManager {
   }
 
   switchProvider(provider) {
-    const targetProvider = this.providers[provider] ? provider : 'gemini';
+    const targetProvider = getProviderSpec(provider, this.providers) ? provider : this.defaultProvider;
     this.activeProvider = targetProvider;
     this.storage.updateConfig({ activeAiProvider: targetProvider });
 
@@ -1030,16 +717,17 @@ class AiWebViewManager {
       } catch (_) {}
     }
 
+    // Let the paper context select the very first URL, including bound threads.
+    if (this.currentPaperId) {
+      this.setActivePaper(this.currentPaperId, { reason: 'provider-switch' });
+    }
+
     const activeView = this._getOrCreateView(targetProvider);
     if (this.visible) {
       try {
         this.mainWindow.contentView.addChildView(activeView);
       } catch (_) {}
       activeView.setBounds(this.bounds);
-    }
-
-    if (this.currentPaperId) {
-      this.setActivePaper(this.currentPaperId, { reason: 'provider-switch' });
     }
 
     const publicState = this._buildPublicState(targetProvider, activeView);
@@ -1115,27 +803,20 @@ class AiWebViewManager {
 
     const existingView = this.views.get(provider);
     const existingUrl = existingView ? existingView.webContents.getURL() : '';
-    const pendingUrl =
-      st.pendingTargetUrl || (st.activeLoad && st.activeLoad.targetUrl) || '';
+    const pendingUrl = st.pendingTargetUrl || (st.activeLoad && st.activeLoad.targetUrl) || '';
 
     for (const candidatePriorUrl of [existingUrl, pendingUrl]) {
       if (
         candidatePriorUrl &&
         isSpecificConversationUrl(provider, candidatePriorUrl, this.providers) &&
-        (!boundUrl ||
-          !isSameConversationTarget(provider, candidatePriorUrl, boundUrl, this.providers))
+        (!boundUrl || !isSameConversationTarget(provider, candidatePriorUrl, boundUrl, this.providers))
       ) {
         this._suppressUrlForPaper(paperId, provider, candidatePriorUrl);
       }
     }
 
     if (!cfg.autoSwitchPaperSession) {
-      if (
-        existingView &&
-        st.activeLoad &&
-        st.activeLoad.paperId &&
-        st.activeLoad.paperId !== paperId
-      ) {
+      if (existingView && st.activeLoad && st.activeLoad.paperId && st.activeLoad.paperId !== paperId) {
         this._cancelInFlightNavigation(provider, existingView);
       }
       if (existingView && !existingView.webContents.isLoading() && !st.isTransitioning) {
@@ -1204,11 +885,7 @@ class AiWebViewManager {
 
     // Re-selecting the SAME already-confirmed unbound paper preserves any unsent draft text/attachments on its blank home page,
     // while switching between DIFFERENT papers (`prevPaperId !== paperId`) always reloads a clean blank home page.
-    const curIdentity = extractConversationIdentity(
-      provider,
-      view.webContents.getURL(),
-      this.providers
-    );
+    const curIdentity = extractConversationIdentity(provider, view.webContents.getURL(), this.providers);
     const isSamePaperReconfirm =
       prevPaperId === paperId &&
       st.confirmedPaperId === paperId &&
@@ -1223,7 +900,13 @@ class AiWebViewManager {
       st.confirmedContextEpoch = epoch;
       st.confirmedPaperId = paperId;
       this.onStateChange(this._buildPublicState(provider, view));
-      return { switched: false, mode: 'blank-ready', boundUrl: null, url: homeUrl, paperContextEpoch: epoch };
+      return {
+        switched: false,
+        mode: 'blank-ready',
+        boundUrl: null,
+        url: homeUrl,
+        paperContextEpoch: epoch,
+      };
     }
 
     // Force-cancel any pending navigation (e.g. slowA) AND reload a fresh blank home page
@@ -1332,7 +1015,11 @@ class AiWebViewManager {
     const binding = this.storage.getBinding(targetPaperId);
     const boundUrl = binding && binding.sessions && binding.sessions[provider];
     if (!boundUrl) return null;
-    const view = this._getOrCreateView(provider);
+    const view = this.views.get(provider);
+    if (!view) {
+      this._getOrCreateView(provider, { initialUrl: boundUrl, paperId: targetPaperId, kind: 'bound' });
+      return { url: boundUrl, provider };
+    }
     this._cancelInFlightNavigation(provider, view);
     this._loadUrlTracked(provider, view, boundUrl, {
       paperId: this.currentPaperId,
@@ -1346,6 +1033,10 @@ class AiWebViewManager {
   navigate(actionOrUrl) {
     const provider = this.activeProvider;
     const meta = this._getMeta(provider);
+    if (!this.views.has(provider) && ['home', 'new-chat', 'reload'].includes(actionOrUrl)) {
+      this._getOrCreateView(provider);
+      return { url: meta.homeUrl };
+    }
     const view = this._getOrCreateView(provider);
     const wc = view.webContents;
 
@@ -1354,10 +1045,13 @@ class AiWebViewManager {
     } else if (actionOrUrl === 'forward') {
       if (wc.navigationHistory ? wc.navigationHistory.canGoForward() : wc.canGoForward()) wc.goForward();
     } else if (actionOrUrl === 'reload') {
-      wc.reload();
+      const failedUrl = this._ensureViewState(provider).failedUrl;
+      if (failedUrl && wc.getURL().startsWith('data:')) {
+        this._loadUrlTracked(provider, view, failedUrl, { kind: 'manual' });
+      } else wc.reload();
     } else if (actionOrUrl === 'home' || actionOrUrl === 'new-chat') {
       const curUrl = wc.getURL();
-      if (this.currentPaperId && isSpecificConversationUrl(provider, curUrl)) {
+      if (this.currentPaperId && isSpecificConversationUrl(provider, curUrl, this.providers)) {
         const b = this.storage.getBinding(this.currentPaperId);
         if (!b.sessions || !b.sessions[provider]) {
           this._suppressUrlForPaper(this.currentPaperId, provider, curUrl);
@@ -1369,7 +1063,7 @@ class AiWebViewManager {
         epoch: this.paperContextEpoch,
         kind: 'blank',
       });
-    } else if (typeof actionOrUrl === 'string' && /^(https?:|file:|data:|scholardock-test:)/i.test(actionOrUrl)) {
+    } else if (typeof actionOrUrl === 'string' && /^https?:\/\//i.test(actionOrUrl)) {
       this._cancelInFlightNavigation(provider, view);
       this._loadUrlTracked(provider, view, actionOrUrl, {
         paperId: this.currentPaperId,
@@ -1392,7 +1086,7 @@ class AiWebViewManager {
     if (expectedProvider && expectedProvider !== this.activeProvider) {
       throw new Error('右侧 AI 服务标签已切换，已取消向旧页面粘贴');
     }
-    if (expectedPaperId && this.currentPaperId && expectedPaperId !== this.currentPaperId) {
+    if (expectedPaperId && expectedPaperId !== this.currentPaperId) {
       throw new Error('当前阅读文献已切换，已取消向旧文献会话粘贴');
     }
   }
@@ -1427,221 +1121,6 @@ class AiWebViewManager {
     }
   }
 
-  async _focusAndProbePromptInput(wc, options = {}) {
-    if (!wc || wc.isDestroyed()) {
-      throw new Error('右侧 AI 视图已销毁');
-    }
-    const provider = String(options.provider || this.activeProvider || 'gemini').toLowerCase();
-    const createAnchorToken = String(options.createAnchorToken || '');
-    const requireAnchorToken = String(options.requireAnchorToken || '');
-    const expectedAnchorId = String(options.anchorId || '');
-
-    wc.focus();
-    let probe = null;
-    try {
-      probe = await wc.executeJavaScript(
-        `(() => {
-          const opts = ${JSON.stringify({
-            provider,
-            createAnchorToken,
-            requireAnchorToken,
-            expectedAnchorId,
-          })};
-
-          function isUsableInput(el) {
-            if (!el || !el.isConnected || el.disabled || el.readOnly) return false;
-            if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return false;
-            const style = window.getComputedStyle(el);
-            if (!style || style.display === 'none' || style.visibility === 'hidden') return false;
-            const rect = el.getBoundingClientRect();
-            return rect.width > 0 && rect.height > 0;
-          }
-
-          function isLikelyUnrelatedField(el) {
-            if (!el) return true;
-            if (el.closest && el.closest('dialog, [role="dialog"], [aria-modal="true"], header, nav')) {
-              return true;
-            }
-            const meta = [
-              el.id || '',
-              el.name || '',
-              (el.getAttribute && el.getAttribute('aria-label')) || '',
-              (el.getAttribute && el.getAttribute('placeholder')) || '',
-              (el.getAttribute && el.getAttribute('data-testid')) || '',
-            ]
-              .join(' ')
-              .toLowerCase();
-            return /\\b(feedback|search|filter|rename|comment|title-input|find)\\b/.test(meta);
-          }
-
-          function countAttachments() {
-            const q = document.querySelectorAll(
-              '[data-attachment], [data-testid*="attachment"], [data-testid*="file"], img[src^="blob:"], .attachment-chip, [aria-label*="Remove file"], [aria-label*="移除"]'
-            );
-            return q ? q.length : 0;
-          }
-
-          function readTextLen(el) {
-            if (!el) return 0;
-            const raw = el.tagName === 'TEXTAREA' || el.tagName === 'INPUT' ? el.value : el.innerText;
-            return String(raw || '').trim().length;
-          }
-
-          const providerSelectors =
-            opts.provider === 'chatgpt'
-              ? [
-                  '#prompt-textarea',
-                  'div#prompt-textarea[contenteditable="true"]',
-                  'form [data-testid*="composer"] [contenteditable="true"]',
-                  'div.ProseMirror[contenteditable="true"]',
-                  'div[contenteditable="true"][role="textbox"]',
-                ]
-              : opts.provider === 'claude'
-              ? [
-                  '#prompt-textarea',
-                  'div.ProseMirror[contenteditable="true"]',
-                  'fieldset [contenteditable="true"]',
-                  'div[contenteditable="true"][role="textbox"]',
-                ]
-              : [
-                  '#prompt-textarea',
-                  'rich-textarea .ql-editor[contenteditable="true"]',
-                  'rich-textarea [contenteditable="true"]',
-                  '.ql-editor[contenteditable="true"]',
-                  'div.ProseMirror[contenteditable="true"]',
-                  'div[contenteditable="true"][role="textbox"]',
-                ];
-
-          let target = null;
-          let matchedSelector = '';
-
-          if (opts.requireAnchorToken) {
-            // Phase 2 (caption): strictly lock to the exact message editor (or its composer container) from Phase 1!
-            const anchored = document.querySelector(
-              '[data-sd-paste-anchor="' + opts.requireAnchorToken + '"]'
-            );
-            if (isUsableInput(anchored) && !isLikelyUnrelatedField(anchored)) {
-              target = anchored;
-              matchedSelector = 'paste-anchor';
-            } else {
-              const container = document.querySelector(
-                '[data-sd-paste-container="' + opts.requireAnchorToken + '"]'
-              );
-              if (container) {
-                for (const sel of [...providerSelectors, '[contenteditable="true"]', 'textarea']) {
-                  const cand = container.querySelector(sel);
-                  if (isUsableInput(cand) && !isLikelyUnrelatedField(cand)) {
-                    target = cand;
-                    matchedSelector = 'paste-container:' + sel;
-                    break;
-                  }
-                }
-              }
-              if (!target && opts.expectedAnchorId) {
-                const byId = document.getElementById(opts.expectedAnchorId);
-                if (isUsableInput(byId) && !isLikelyUnrelatedField(byId)) {
-                  target = byId;
-                  matchedSelector = '#' + opts.expectedAnchorId;
-                }
-              }
-            }
-          } else {
-            // Phase 1: prioritize provider-specific message composer selectors OVER arbitrary document.activeElement
-            for (const sel of providerSelectors) {
-              const candidates = document.querySelectorAll(sel);
-              for (const candidate of candidates) {
-                if (isUsableInput(candidate) && !isLikelyUnrelatedField(candidate)) {
-                  target = candidate;
-                  matchedSelector = sel;
-                  break;
-                }
-              }
-              if (target) break;
-            }
-
-            if (!target) {
-              const active = document.activeElement;
-              if (
-                active &&
-                (active.tagName === 'TEXTAREA' || active.isContentEditable) &&
-                isUsableInput(active) &&
-                !isLikelyUnrelatedField(active)
-              ) {
-                target = active;
-                matchedSelector = 'activeElement';
-              }
-            }
-
-            if (!target) {
-              for (const sel of ['main [contenteditable="true"]', 'form textarea', '[contenteditable="true"]', 'textarea']) {
-                const candidates = document.querySelectorAll(sel);
-                for (const candidate of candidates) {
-                  if (isUsableInput(candidate) && !isLikelyUnrelatedField(candidate)) {
-                    target = candidate;
-                    matchedSelector = sel;
-                    break;
-                  }
-                }
-                if (target) break;
-              }
-            }
-          }
-
-          if (!target) {
-            return { found: false, reason: opts.requireAnchorToken ? 'anchor-not-found' : 'no-input' };
-          }
-
-          target.focus();
-          const activeAfterFocus = document.activeElement;
-          const focusConfirmed =
-            activeAfterFocus === target ||
-            Boolean(target.isContentEditable && activeAfterFocus && target.contains(activeAfterFocus));
-          if (!focusConfirmed) {
-            return { found: false, reason: 'focus-not-confirmed' };
-          }
-
-          if (opts.createAnchorToken) {
-            target.setAttribute('data-sd-paste-anchor', opts.createAnchorToken);
-            const container =
-              target.closest && target.closest('rich-textarea, form, fieldset, [data-testid*="composer"]');
-            if (container) {
-              container.setAttribute('data-sd-paste-container', opts.createAnchorToken);
-            }
-          }
-
-          if (target.isContentEditable) {
-            const selObj = window.getSelection();
-            const range = document.createRange();
-            range.selectNodeContents(target);
-            range.collapse(false);
-            selObj.removeAllRanges();
-            selObj.addRange(range);
-          }
-
-          return {
-            found: true,
-            selector: matchedSelector,
-            tagName: target.tagName,
-            elementId: target.id || '',
-            textLen: readTextLen(target),
-            attachmentCount: countAttachments(),
-          };
-        })();`,
-        true
-      );
-    } catch (err) {
-      throw new Error(`无法访问右侧 AI 页面输入框: ${err.message || err}`);
-    }
-
-    if (!probe || !probe.found) {
-      if (requireAnchorToken) {
-        throw new Error('右侧消息主编辑区无法重新确认焦点（焦点已切换至其他区域），已停止粘贴说明文字');
-      }
-      throw new Error('未在右侧 AI 页面找到可用的对话输入框（请确认已登录并进入对话界面）');
-    }
-    return probe;
-  }
-
   _assertSamePasteTargetAsInitial(provider, view, initialUrl, callContext) {
     this._assertTargetContextMatches(callContext);
     const st = this._ensureViewState(provider);
@@ -1663,11 +1142,12 @@ class AiWebViewManager {
     // Enforce identical conversation target across Phase 1 (image) and Phase 2 (caption)
     // for BOTH bound papers (`initId.threadId` set) AND unbound papers (`initId.threadId === null`)!
     if (initId.threadId) {
-      if (liveId.threadId !== initId.threadId) {
+      if (liveId.origin !== initId.origin || liveId.threadId !== initId.threadId) {
         throw new Error('右侧对话线程在图片粘贴后发生切换，已停止向新对话粘贴说明文字');
       }
     } else if (
       liveId.threadId !== null ||
+      new URL(initialUrl).pathname !== new URL(liveUrl).pathname ||
       String(liveId.origin || '').toLowerCase() !== String(initId.origin || '').toLowerCase()
     ) {
       throw new Error('右侧空白对话页面在图片粘贴后跳转至其他会话，已停止粘贴说明文字');
@@ -1683,233 +1163,16 @@ class AiWebViewManager {
     }
   }
 
-  async _prepareAndFocusPromptInput(provider, expectedContext = {}) {
-    const callContext = {
-      ...expectedContext,
-      expectedEpoch:
-        expectedContext.expectedEpoch !== undefined
-          ? expectedContext.expectedEpoch
-          : this.paperContextEpoch,
-    };
-
-    await this._waitForViewReady(provider, 8000);
-    this._assertTargetContextMatches(callContext);
-
-    const view = this._getOrCreateView(provider);
-    const st = this._ensureViewState(provider);
-    const wc = view.webContents;
-    if (wc.isDestroyed()) {
-      throw new Error('右侧 AI 视图已销毁');
-    }
-    if (st.isTransitioning || wc.isLoading()) {
-      throw new Error('右侧目标对话仍在加载中，请等待页面就绪后重试');
-    }
-    this._assertLivePageMatchesPaperBinding(provider, view);
-    if (
-      this.currentPaperId &&
-      (st.confirmedContextEpoch !== this.paperContextEpoch ||
-        st.confirmedPaperId !== this.currentPaperId)
-    ) {
-      throw new Error('右侧目标文献对话上下文尚未确认就绪，请稍候重试');
-    }
-
-    const initialUrl = wc.getURL();
-    const probe = await this._focusAndProbePromptInput(wc, {
-      provider,
-      createAnchorToken: expectedContext.createAnchorToken || '',
-    });
-
-    await new Promise((r) => setTimeout(r, 35));
-    this._assertSamePasteTargetAsInitial(provider, view, initialUrl, callContext);
-    return { view, probe, callContext, initialUrl };
+  pasteTextToAi(text, options) {
+    return this.paste.send('text', { text }, options);
   }
 
-  async _inspectPostPasteStatus(view, { expectAttachment = false, expectTextSnippet = '', beforeProbe }) {
-    await new Promise((r) => setTimeout(r, 95));
-    if (view.webContents.isDestroyed()) {
-      return { confirmed: false, status: 'paste_attempted' };
-    }
-    try {
-      const check = await view.webContents.executeJavaScript(
-        `(() => {
-          const active = document.activeElement;
-          let textVal = '';
-          if (active && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT')) {
-            textVal = active.value || '';
-          } else if (active && active.isContentEditable) {
-            textVal = active.innerText || '';
-          } else {
-            const fallback = document.querySelector('#prompt-textarea, [contenteditable="true"], textarea');
-            if (fallback) textVal = fallback.value || fallback.innerText || '';
-          }
-          const attNodes = document.querySelectorAll(
-            '[data-attachment], [data-testid*="attachment"], [data-testid*="file"], img[src^="blob:"], .attachment-chip, [aria-label*="Remove file"], [aria-label*="移除"]'
-          );
-          return {
-            textVal: String(textVal || ''),
-            textLen: String(textVal || '').trim().length,
-            attachmentCount: attNodes ? attNodes.length : 0,
-          };
-        })();`,
-        true
-      );
-      if (expectAttachment) {
-        const confirmed = check.attachmentCount > (beforeProbe ? beforeProbe.attachmentCount : 0);
-        return {
-          confirmed,
-          status: confirmed ? 'confirmed' : 'paste_attempted',
-        };
-      }
-      const snippet = String(expectTextSnippet || '').trim().slice(0, 18);
-      const confirmed =
-        check.textLen > (beforeProbe ? beforeProbe.textLen : 0) ||
-        Boolean(snippet && check.textVal.includes(snippet));
-      return {
-        confirmed,
-        status: confirmed ? 'confirmed' : 'paste_attempted',
-      };
-    } catch (_) {
-      return { confirmed: false, status: 'paste_attempted' };
-    }
+  pasteImageToAi(dataUrl, caption = '', options) {
+    return this.paste.send('image', { dataUrl, caption }, options);
   }
 
-  async pasteTextToAi(text, options = {}) {
-    const provider = options.expectedProvider || this.activeProvider;
-    const expectedContext = {
-      expectedPaperId: options.expectedPaperId || this.currentPaperId,
-      expectedProvider: provider,
-      expectedEpoch: this.paperContextEpoch,
-    };
-    const { view, probe } = await this._prepareAndFocusPromptInput(provider, expectedContext);
-
-    const textStr = String(text || '');
-    this.clipboardAdapter.writeText(textStr);
-    await this.clipboardAdapter.pasteToWebContents(view.webContents);
-
-    const verify = await this._inspectPostPasteStatus(view, {
-      expectAttachment: false,
-      expectTextSnippet: textStr,
-      beforeProbe: probe,
-    });
-
-    return {
-      ok: true,
-      provider,
-      status: verify.status,
-      confirmed: verify.confirmed,
-    };
-  }
-
-  async pasteImageToAi(dataUrl, captionText = '', options = {}) {
-    const img = nativeImage.createFromDataURL(dataUrl);
-    if (img.isEmpty()) {
-      throw new Error('截图为空，无法粘贴到 AI 输入框');
-    }
-
-    const provider = options.expectedProvider || this.activeProvider;
-    const pasteAnchorToken = `sd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const expectedContext = {
-      expectedPaperId: options.expectedPaperId || this.currentPaperId,
-      expectedProvider: provider,
-      expectedEpoch: this.paperContextEpoch,
-      createAnchorToken: pasteAnchorToken,
-    };
-    const { view, probe, callContext, initialUrl } = await this._prepareAndFocusPromptInput(
-      provider,
-      expectedContext
-    );
-
-    try {
-      this.clipboardAdapter.writeImage(img, dataUrl);
-      await this.clipboardAdapter.pasteToWebContents(view.webContents);
-
-      const imgVerify = await this._inspectPostPasteStatus(view, {
-        expectAttachment: true,
-        beforeProbe: probe,
-      });
-
-      if (captionText) {
-        await new Promise((r) => setTimeout(r, this.captionDelayMs));
-        try {
-          // Re-verify live URL, original thread/blank target, loading state, AND exact same message composer BEFORE touching clipboard for caption!
-          this._assertSamePasteTargetAsInitial(provider, view, initialUrl, callContext);
-          await this._focusAndProbePromptInput(view.webContents, {
-            provider,
-            requireAnchorToken: pasteAnchorToken,
-            anchorId: probe.elementId || '',
-          });
-          this._assertSamePasteTargetAsInitial(provider, view, initialUrl, callContext);
-        } catch (captionErr) {
-          return {
-            ok: true,
-            partial: true,
-            captionSkipped: true,
-            captionError: captionErr.message || String(captionErr),
-            provider,
-            status: 'partial_image_only',
-            confirmed: imgVerify.confirmed,
-          };
-        }
-        this.clipboardAdapter.writeText(captionText);
-        await this.clipboardAdapter.pasteToWebContents(view.webContents);
-      }
-
-      return {
-        ok: true,
-        partial: false,
-        captionSkipped: false,
-        captionError: null,
-        provider,
-        status: imgVerify.status,
-        confirmed: imgVerify.confirmed,
-      };
-    } finally {
-      if (view && view.webContents && !view.webContents.isDestroyed()) {
-        view.webContents
-          .executeJavaScript(
-            `(() => {
-              const token = ${JSON.stringify(pasteAnchorToken)};
-              for (const n of document.querySelectorAll('[data-sd-paste-anchor="' + token + '"]')) {
-                n.removeAttribute('data-sd-paste-anchor');
-              }
-              for (const n of document.querySelectorAll('[data-sd-paste-container="' + token + '"]')) {
-                n.removeAttribute('data-sd-paste-container');
-              }
-            })();`,
-            true
-          )
-          .catch(() => {});
-      }
-    }
-  }
-
-  async pastePdfFileToAi(pdfPath, options = {}) {
-    if (!pdfPath || !fs.existsSync(pdfPath)) {
-      throw new Error(`文件不存在: ${pdfPath}`);
-    }
-    const provider = options.expectedProvider || this.activeProvider;
-    const expectedContext = {
-      expectedPaperId: options.expectedPaperId || this.currentPaperId,
-      expectedProvider: provider,
-      expectedEpoch: this.paperContextEpoch,
-    };
-    const { view, probe } = await this._prepareAndFocusPromptInput(provider, expectedContext);
-
-    const clipRes = this.clipboardAdapter.writeFileDrop(pdfPath);
-    await this.clipboardAdapter.pasteToWebContents(view.webContents);
-
-    const verify = await this._inspectPostPasteStatus(view, {
-      expectAttachment: true,
-      beforeProbe: probe,
-    });
-
-    return {
-      ok: true,
-      provider,
-      method: clipRes && clipRes.method,
-      status: verify.status,
-      confirmed: verify.confirmed,
-    };
+  pastePdfFileToAi(file, options) {
+    return this.paste.send('file', { file }, options);
   }
 
   destroy() {

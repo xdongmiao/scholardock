@@ -230,8 +230,8 @@ test('StorageService isolates cross-library same-key items and only auto-migrate
 
   const png =
     'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
-  const a1 = storage.saveCroppedImageAsset(itemLib1, png, 1);
-  const a2 = storage.saveCroppedImageAsset(itemLib2, png, 1);
+  const a1 = await storage.saveCroppedImageAsset(itemLib1, png, 1);
+  const a2 = await storage.saveCroppedImageAsset(itemLib2, png, 1);
   assert.notEqual(path.dirname(a1.absPath), path.dirname(a2.absPath));
 
   // Cross-directory & wrong-mapping target rejection in saveNote / appendToNote (Audit-3 P1-1 storage guard)

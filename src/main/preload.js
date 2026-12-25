@@ -17,6 +17,8 @@ contextBridge.exposeInMainWorld('scholarDock', {
     return file && file.path ? file.path : '';
   },
 
+  readNoteImage: (src) => ipcRenderer.invoke('note:read-image', src),
+  openNoteLink: (url) => ipcRenderer.invoke('note:open-link', url),
   readPdfBytes: (pdfPath) => ipcRenderer.invoke('pdf:read-bytes', pdfPath),
   openPaper: (paper, openSeq) => ipcRenderer.invoke('paper:open', { paper, openSeq }),
   reloadPaperNote: (paper) => ipcRenderer.invoke('paper:reload-note', paper),

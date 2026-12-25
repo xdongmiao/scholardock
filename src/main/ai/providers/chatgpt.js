@@ -1,0 +1,18 @@
+'use strict';
+
+module.exports = {
+  id: 'chatgpt',
+  name: 'ChatGPT',
+  homeUrl: 'https://chatgpt.com/',
+  aliases: ['https://chat.openai.com'],
+  selectors: [
+    '#prompt-textarea',
+    'form [data-testid*="composer"] [contenteditable="true"]',
+    'form div.ProseMirror[contenteditable="true"]',
+  ],
+  isHome: (path) => path === '/' || /^\/g\/[^/]+$/.test(path),
+  thread(path) {
+    const m = path.match(/^(?:\/g\/[^/]+)?\/c\/([\w-]{3,})$/);
+    return m ? 'c:' + m[1] : null;
+  },
+};

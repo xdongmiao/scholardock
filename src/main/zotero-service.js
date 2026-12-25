@@ -5,6 +5,7 @@ const path = require('path');
 const os = require('os');
 const http = require('http');
 const { execFileSync } = require('child_process');
+const { isLocalPdf } = require('./local-files');
 const initSqlJs = require('sql.js/dist/sql-wasm-inline.js');
 
 let sqlPromise = null;
@@ -393,6 +394,7 @@ function resolveZoteroAttachmentPath({ rawPath, attachmentKey, dataDir, attachme
   if (rawPath && rawPath.startsWith('file://')) {
     try {
       const u = new URL(rawPath);
+      if (u.host) return null;
       let p = decodeURIComponent(u.pathname);
       if (process.platform === 'win32' && /^\/[A-Za-z]:/.test(p)) {
         p = p.slice(1);
@@ -614,7 +616,7 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
           dataDir,
           attachmentBaseDir,
         });
-        const exists = Boolean(pdfPath && fs.existsSync(pdfPath));
+        const exists = isLocalPdf(pdfPath);
         const attObj = {
           attachmentID: Number(att.itemID),
           libraryID: Number(att.libraryID || 1),
@@ -787,7 +789,7 @@ function probeZoteroLocalApi(timeoutMs = 450) {
  */
 async function overlayRecentItemsFromLocalApi(
   sqliteLib,
-  { dataDir, attachmentBaseDir = '', profileDataDir = null }
+  { dataDir, attachmentBaseDir = '', profileDataDir = null, fetchJson = fetchLocalZoteroJson }
 ) {
   if (!sqliteLib || !sqliteLib.walWarning || !dataDir) {
     return sqliteLib;
@@ -801,7 +803,7 @@ async function overlayRecentItemsFromLocalApi(
     return sqliteLib;
   }
   try {
-    const recentTop = await fetchLocalZoteroJson(
+    const recentTop = await fetchJson(
       '/api/users/0/items/top?limit=25&sort=dateModified&direction=desc',
       1000
     );
@@ -816,15 +818,26 @@ async function overlayRecentItemsFromLocalApi(
     }
 
     const itemsById = new Map((sqliteLib.items || []).map((x) => [x.id, x]));
+    function mergeItem(itemId, item) {
+      const previous = itemsById.get(itemId);
+      if (previous) {
+        if (!item.pdfExists && previous.pdfPath && previous.pdfExists) {
+          item.pdfPath = previous.pdfPath;
+          item.pdfExists = previous.pdfExists;
+        }
+        if (!item.tags.length) item.tags = previous.tags || [];
+        if (!item.collections.length) item.collections = previous.collections || [];
+        if (!item.attachments?.length && previous.attachments) item.attachments = previous.attachments;
+      }
+      itemsById.set(itemId, { ...previous, ...item });
+    }
     let mutated = false;
 
     for (const entry of recentTop) {
       const d = (entry && entry.data) || {};
       if (!d.key || ['note', 'annotation'].includes(d.itemType)) continue;
-      const libraryID =
-        entry && entry.library && entry.library.type && entry.library.type !== 'user'
-          ? Number(entry.library.id || 1)
-          : 1;
+      // This endpoint is /users/0, whose personal library is SQLite library 1.
+      const libraryID = 1;
       const itemId = `zotero:${libraryID}:${d.key}`;
 
       if (d.itemType === 'attachment') {
@@ -835,8 +848,8 @@ async function overlayRecentItemsFromLocalApi(
             dataDir,
             attachmentBaseDir,
           });
-          const exists = Boolean(pdfPath && fs.existsSync(pdfPath));
-          itemsById.set(itemId, {
+          const exists = isLocalPdf(pdfPath);
+          mergeItem(itemId, {
             id: itemId,
             source: 'zotero',
             libraryID,
@@ -867,7 +880,7 @@ async function overlayRecentItemsFromLocalApi(
       let primaryPdfPath = null;
       let pdfExists = false;
       try {
-        const children = await fetchLocalZoteroJson(`/api/users/0/items/${d.key}/children`, 1000);
+        const children = await fetchJson(`/api/users/0/items/${d.key}/children`, 1000);
         if (Array.isArray(children)) {
           for (const ch of children) {
             const cd = (ch && ch.data) || {};
@@ -881,7 +894,7 @@ async function overlayRecentItemsFromLocalApi(
                 dataDir,
                 attachmentBaseDir,
               });
-              if (resolved && fs.existsSync(resolved)) {
+              if (isLocalPdf(resolved)) {
                 primaryPdfPath = resolved;
                 pdfExists = true;
                 break;
@@ -897,8 +910,7 @@ async function overlayRecentItemsFromLocalApi(
         .map((cr) => [cr.firstName, cr.lastName].filter(Boolean).join(' ').trim() || cr.name || '')
         .filter(Boolean);
 
-      itemsById.set(itemId, {
-        ...(itemsById.get(itemId) || {}),
+      mergeItem(itemId, {
         id: itemId,
         source: 'zotero',
         libraryID,

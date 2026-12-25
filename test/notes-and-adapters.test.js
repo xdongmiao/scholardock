@@ -1,0 +1,254 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const { StorageService } = require('../src/main/storage-service');
+const { historyDirectory, HISTORY_LIMIT } = require('../src/main/notes/file-commit');
+const { commitSettings } = require('../src/main/settings');
+const {
+  AI_PROVIDERS,
+  extractConversationIdentity,
+  isSameConversationTarget,
+} = require('../src/main/ai/providers');
+const { PasteService } = require('../src/main/ai/paste');
+
+function fixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-versioned-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const store = new StorageService({ userDataDir: path.join(root, 'user'), defaultDocumentsDir: root });
+  const paper = { id: 'local:ABC', source: 'local', key: 'ABC', title: '读书笔记 α' };
+  return { root, store, paper };
+}
+const read = (f) => fs.readFileSync(f, 'utf8');
+
+test('replacement keeps the last five complete versions, including non-ASCII paths', async (t) => {
+  const { store, paper } = fixture(t);
+  let note = await store.loadOrInitNote(paper);
+  for (let i = 0; i < HISTORY_LIMIT + 3; i++) {
+    note = await store.saveNote(paper, '第' + i + '版', {
+      expectedNotePath: note.notePath,
+      baseVersion: note.diskVersion,
+    });
+    assert.equal(note.conflict, false);
+    assert.equal(note.recoveryPath, undefined);
+  }
+  const dir = historyDirectory(note.notePath);
+  const files = fs.readdirSync(dir);
+  assert.equal(files.length, HISTORY_LIMIT);
+  assert.ok(files.every((f) => f.endsWith('.bak')));
+  const versions = files.map((f) => read(path.join(dir, f)));
+  assert.ok(versions.includes('第' + (HISTORY_LIMIT + 1) + '版'));
+  assert.equal(read(note.notePath), '第' + (HISTORY_LIMIT + 2) + '版');
+});
+
+test('failed staging does not truncate the canonical file or poison subsequent writes', async (t) => {
+  const { store, paper } = fixture(t);
+  const note = await store.loadOrInitNote(paper);
+  const blocker = path.dirname(historyDirectory(note.notePath));
+  fs.writeFileSync(blocker, 'unavailable');
+  await assert.rejects(store.saveNote(paper, 'not committed', { baseVersion: note.diskVersion }));
+  assert.equal(read(note.notePath), note.content);
+  fs.unlinkSync(blocker);
+  await store.saveNote(paper, 'recovered', { baseVersion: note.diskVersion });
+  assert.equal(read(note.notePath), 'recovered');
+});
+
+test('last-moment concurrent change is recoverable even after the final version check', async (t) => {
+  const { store, paper } = fixture(t);
+  const note = await store.loadOrInitNote(paper);
+  const original = fs.readFileSync;
+  let injected = false;
+  fs.readFileSync = function (file, ...args) {
+    const data = original.call(this, file, ...args);
+    if (!injected && file === note.notePath && args[0] === 'utf8') {
+      injected = true;
+      fs.appendFileSync(file, 'RACING-WRITE');
+    }
+    return data;
+  };
+  let result;
+  try {
+    result = await store.saveNote(paper, 'LOCAL', { baseVersion: note.diskVersion });
+  } finally {
+    fs.readFileSync = original;
+  }
+  assert.equal(injected, true);
+  assert.equal(read(result.recoveryPath), note.content + 'RACING-WRITE');
+  assert.equal(read(note.notePath), 'LOCAL');
+});
+
+test('an excerpt in a conflict session stays with its draft, and external changes create another copy', async (t) => {
+  const { store, paper } = fixture(t);
+  const note = await store.loadOrInitNote(paper);
+  const target = {
+    expectedNotePath: note.notePath,
+    expectedNotesDir: note.notesDir,
+    baseVersion: note.diskVersion,
+  };
+  fs.appendFileSync(note.notePath, 'OUTSIDE');
+  const first = await store.saveNote(paper, 'LOCAL', target);
+  target.conflictCopyPath = first.conflictCopyPath;
+  const updated = await store.appendToNote(paper, 'excerpt', target);
+  assert.equal(updated.conflictCopyPath, first.conflictCopyPath);
+  assert.equal(read(note.notePath), note.content + 'OUTSIDE');
+  assert.equal(read(first.conflictCopyPath), 'LOCAL\n\nexcerpt\n');
+  fs.appendFileSync(first.conflictCopyPath, 'OTHER');
+  const second = await store.saveNote(paper, updated.content + 'NEW', {
+    ...target,
+    conflictCopyVersion: updated.diskVersion,
+  });
+  assert.notEqual(second.conflictCopyPath, first.conflictCopyPath);
+  assert.equal(read(first.conflictCopyPath), updated.content + 'OTHER');
+  assert.equal(read(second.conflictCopyPath), updated.content + 'NEW');
+  assert.equal(read(note.notePath), note.content + 'OUTSIDE');
+});
+
+test('a concurrent file replacement never receives an excerpt for another paper', async (t) => {
+  const { store, paper } = fixture(t);
+  const note = await store.loadOrInitNote(paper);
+  const foreign = '---\npaper_id: "local:OTHER"\n---\nNOT MINE';
+  const readFile = fsp.readFile;
+  let injected = false;
+  fsp.readFile = async function (file, ...args) {
+    const data = await readFile.call(this, file, ...args);
+    if (!injected && file === note.notePath) {
+      injected = true;
+      fs.writeFileSync(file, foreign);
+    }
+    return data;
+  };
+  try {
+    await assert.rejects(
+      store.appendToNote(paper, 'excerpt', { expectedNotePath: note.notePath }),
+      /paper_id/
+    );
+  } finally {
+    fsp.readFile = readFile;
+  }
+  assert.equal(injected, true);
+  assert.equal(read(note.notePath), foreign);
+});
+
+test('failed directory migration rolls back a staged proxy and leaves persisted settings unchanged', async (t) => {
+  const { root, store } = fixture(t);
+  const settings = store.updateConfig({ aiProxyRules: 'direct' });
+  const calls = [];
+  const ai = { applyProxyConfig: async (rule) => calls.push(rule) };
+  const blocker = path.join(root, 'file');
+  fs.writeFileSync(blocker, 'not a folder');
+  await assert.rejects(
+    commitSettings(store, ai, { aiProxyRules: 'new' }, { path: blocker, migrate: true })
+  );
+  assert.deepEqual(calls, ['new', 'direct']);
+  assert.deepEqual(store.getConfig(), settings);
+  assert.deepEqual(JSON.parse(read(store.configPath)), settings);
+});
+
+test('providers own their routes, selectors and production origins', () => {
+  const cases = {
+    gemini: 'https://gemini.google.com/u/1/app/abcde',
+    chatgpt: 'https://chatgpt.com/g/g-sample/c/1234-5678',
+    claude: 'https://claude.ai/chat/1234-5678',
+  };
+  for (const [id, url] of Object.entries(cases)) {
+    assert.ok(AI_PROVIDERS[id].selectors.length);
+    assert.ok(isSameConversationTarget(id, url, url + '?hl=zh'));
+    assert.equal(extractConversationIdentity(id, AI_PROVIDERS[id].homeUrl).isHome, true);
+    assert.equal(isSameConversationTarget(id, new URL(url).pathname, url), false);
+    for (const host of ['http://localhost:54321', 'http://127.0.0.1:1234', 'https://other.example']) {
+      assert.equal(extractConversationIdentity(id, host + new URL(url).pathname).trustedOrigin, false);
+    }
+  }
+});
+
+test('focus loss while the file clipboard is being prepared aborts before paste', async () => {
+  let focused = true,
+    pasted = false,
+    prepared = false,
+    cleaned = false;
+  const wc = {
+    getURL: () => AI_PROVIDERS.gemini.homeUrl,
+    isDestroyed: () => false,
+    focus() {},
+    executeJavaScript: async (code) => {
+      if (code.includes('"action":"focus"')) return { attachmentCount: 0 };
+      if (code.includes('"action":"release"')) cleaned = true;
+      return focused;
+    },
+  };
+  const manager = {
+    activeProvider: 'gemini',
+    currentPaperId: 'A',
+    paperContextEpoch: 1,
+    views: new Map([['gemini', { webContents: wc }]]),
+    clipboardAdapter: {
+      async writeFileDrop() {
+        prepared = true;
+        focused = false;
+      },
+      async pasteToWebContents() {
+        pasted = true;
+      },
+    },
+    _assertTargetContextMatches() {},
+    _assertLivePageMatchesPaperBinding() {},
+    _assertSamePasteTargetAsInitial() {},
+    async _waitForViewReady() {},
+  };
+  await assert.rejects(new PasteService(manager).send('file', { file: 'test.pdf' }), /焦点/);
+  assert.equal(prepared, true);
+  assert.equal(pasted, false);
+  assert.equal(cleaned, true);
+});
+
+test('typing while another editor changes a just-appended note preserves both drafts', async (t) => {
+  const { store, paper } = fixture(t);
+  const { createNoteState } = await import('../src/renderer/notes/state.mjs');
+  const { createNoteSessions } = await import('../src/renderer/notes/sessions.mjs');
+  const note = await store.loadOrInitNote(paper);
+  const state = { ...createNoteState(), config: store.getConfig(), activePaper: paper, paperOpenSeq: 1 };
+  let input;
+  const el = {
+    noteEditor: {
+      addEventListener: (_, fn) => {
+        input = fn;
+      },
+    },
+    noteFileLabel: {},
+    btnCaptureAiReply: {},
+    btnToggleNotePreview: {},
+    btnRevealNote: {},
+  };
+  const api = { onFlushBeforeClose() {}, saveNote: store.saveNote.bind(store) };
+  const notes = createNoteSessions({ state, el, api, showToast() {} });
+  notes.showLoadedNote(paper, note);
+
+  // Interleave a new line from an independent editor after the local append,
+  // before the reread that gets returned to the still-active editor.
+  const readFile = fsp.readFile;
+  let injected = false;
+  fsp.readFile = async function (file, ...args) {
+    if (!injected && file === note.notePath && read(file).includes('CLIPPING')) {
+      injected = true;
+      fs.appendFileSync(file, '\nEXTERNAL\n');
+      el.noteEditor.value += '\nTYPING\n';
+      input();
+    }
+    return readFile.call(this, file, ...args);
+  };
+  try {
+    await notes.appendToCurrent(paper, 1, (opts) => store.appendToNote(paper, 'CLIPPING', opts));
+  } finally {
+    fsp.readFile = readFile;
+    notes.clearAllNoteDraftTimers();
+  }
+  assert.ok(injected);
+  const draft = state.noteDrafts.get(paper.id);
+  assert.match(read(note.notePath), /CLIPPING[\s\S]*EXTERNAL/);
+  assert.match(read(draft.conflictCopyPath), /TYPING[\s\S]*CLIPPING/);
+  assert.equal(draft.dirty, false);
+});

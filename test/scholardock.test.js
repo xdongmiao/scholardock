@@ -206,7 +206,7 @@ test('StorageService manages per-paper AI session bindings, standalone PDF impor
   // Cropped PNG asset saving
   const onePxPng =
     'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
-  const imgAsset = storage.saveCroppedImageAsset(paper, onePxPng, 5);
+  const imgAsset = await storage.saveCroppedImageAsset(paper, onePxPng, 5);
   assert.equal(fs.existsSync(imgAsset.absPath), true);
   assert.ok(imgAsset.relMarkdownPath.startsWith('assets/'));
 
@@ -270,7 +270,10 @@ test('ai-bridge URL & User-Agent helpers enforce OAuth hygiene and accurate thre
 test('UI DOM IDs, Preload API methods, IPC channels, and PDF.js/Marked relative asset paths match 1-to-1', () => {
   const root = path.resolve(__dirname, '..');
   const html = fs.readFileSync(path.join(root, 'src/renderer/index.html'), 'utf8');
-  const appJs = fs.readFileSync(path.join(root, 'src/renderer/app.js'), 'utf8');
+  const renderer = path.join(root, 'src/renderer');
+  const appJs = fs.readdirSync(renderer, { recursive: true })
+    .filter(name => /\.m?js$/.test(name))
+    .map(name => fs.readFileSync(path.join(renderer, name), 'utf8')).join('\n');
   const preloadJs = fs.readFileSync(path.join(root, 'src/main/preload.js'), 'utf8');
   const mainJs = fs.readFileSync(path.join(root, 'src/main/main.js'), 'utf8');
 
@@ -316,4 +319,3 @@ test('UI DOM IDs, Preload API methods, IPC channels, and PDF.js/Marked relative 
     assert.equal(fs.existsSync(path.resolve(rendererDir, rel)), true, `Missing asset: ${rel}`);
   }
 });
-
