@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: file:; font-src 'self' data:; connect-src 'self' file:; worker-src 'self' blob: file:;"
+  />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ScholarDock — Zotero 文献阅读与网页 AI 工作台</title>
+  <link rel="stylesheet" href="../../node_modules/pdfjs-dist/web/pdf_viewer.css" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app-shell">
+    <!-- ==================== LEFT PANE: LIBRARY ==================== -->
+    <aside id="left-pane" class="pane-left">
+      <header class="brand-header">
+        <div class="brand-title">
+          <span class="brand-logo">📚</span>
+          <div>
+            <h1>ScholarDock</h1>
+            <span id="zotero-status-badge" class="status-pill status-warn">检测 Zotero...</span>
+          </div>
+        </div>
+        <div class="header-actions">
+          <button id="btn-refresh-lib" class="icon-btn" title="刷新 Zotero 文献库">↻</button>
+          <button id="btn-open-settings" class="icon-btn" title="设置 Zotero 与笔记目录">⚙</button>
+        </div>
+      </header>
+
+      <div class="left-toolbar">
+        <input id="search-input" type="search" placeholder="搜索标题 / 作者 / 年份 / 标签..." />
+        <button id="btn-import-pdf" class="primary-sm-btn" title="导入或拖入本地 PDF">+ 导入 PDF</button>
+      </div>
+
+      <div class="collections-section">
+        <div class="section-caption">文献分类</div>
+        <ul id="collection-tree" class="collection-list"></ul>
+      </div>
+
+      <div class="papers-section">
+        <div class="section-caption">
+          <span id="paper-list-title">全部文献</span>
+          <span id="paper-count-badge" class="count-badge">0</span>
+        </div>
+        <div id="paper-list" class="paper-list" title="支持直接将本地 PDF 文件拖拽到此区域导入"></div>
+      </div>
+    </aside>
+
+    <div id="splitter-left" class="splitter" title="拖拽调整文献栏宽度"></div>
+
+    <!-- ==================== CENTER PANE: PDF READER + NOTES ==================== -->
+    <main id="center-pane" class="pane-center">
+      <!-- PDF Reader Toolbar -->
+      <header class="reader-toolbar">
+        <div class="reader-meta">
+          <span id="active-paper-title" class="paper-header-title">请在左侧选择或拖入一篇 PDF 文献</span>
+        </div>
+
+        <div class="reader-controls">
+          <button id="btn-prev-page" class="tool-btn" title="上一页" disabled>◀</button>
+          <span class="page-indicator">
+            <input id="page-jump-input" type="number" min="1" value="1" disabled />
+            <span>/</span>
+            <span id="page-total-label">0</span>
+          </span>
+          <button id="btn-next-page" class="tool-btn" title="下一页" disabled>▶</button>
+
+          <span class="divider"></span>
+
+          <button id="btn-zoom-out" class="tool-btn" title="缩小" disabled>−</button>
+          <select id="zoom-select" disabled>
+            <option value="page-width">适合宽度</option>
+            <option value="0.8">80%</option>
+            <option value="1">100%</option>
+            <option value="1.25">125%</option>
+            <option value="1.5">150%</option>
+            <option value="1.75">175%</option>
+            <option value="2">200%</option>
+          </select>
+          <button id="btn-zoom-in" class="tool-btn" title="放大" disabled>+</button>
+
+          <span class="divider"></span>
+
+          <button
+            id="btn-crop-mode"
+            class="tool-btn accent-outline-btn"
+            title="框选截图发给右侧 AI（也可随时按住 Alt + 鼠标左键拖拽框选）"
+            disabled
+          >
+            ✂️ 框选截图
+          </button>
+
+          <button
+            id="btn-send-full-pdf"
+            class="tool-btn accent-btn"
+            draggable="true"
+            title="点击一键将整篇 PDF 粘贴到右侧 AI 输入框，也可直接按住此按钮拖入右侧网页上传！"
+            disabled
+          >
+            📎 投喂整篇 PDF
+          </button>
+
+          <button id="btn-toggle-notes" class="tool-btn" title="展开/收起底部文献双链笔记">
+            📝 笔记
+          </button>
+        </div>
+      </header>
+
+      <!-- Active Context Strip -->
+      <div id="context-bridge-bar" class="context-strip hidden">
+        <span id="context-strip-text"></span>
+        <div class="context-strip-actions">
+          <button id="btn-copy-pdf-path" class="link-btn" title="复制本地 PDF 绝对路径（点网页上传按钮时可直接 Ctrl+V 打开）">复制路径</button>
+          <button id="btn-reveal-pdf" class="link-btn" title="在资源管理器中定位此 PDF">打开位置</button>
+        </div>
+      </div>
+
+      <!-- PDF Viewport Container -->
+      <section id="pdf-scroll-container" class="pdf-viewport">
+        <div id="empty-reader-guide" class="empty-guide">
+          <div class="guide-card">
+            <h2>欢迎使用 ScholarDock 学术阅读台</h2>
+            <p>左侧自动挂载你的本地 <strong>Zotero 文献库</strong>（无需导出，保留原有分类与 PDF），右侧是<strong>原生持久化网页容器</strong>（直接登录官方 Gemini / ChatGPT 网页端，使用 Plus / Advanced 网页额度，<strong>零反代、零封号风险</strong>）。</p>
+            <div class="guide-grid">
+              <div class="guide-item">
+                <strong>1. 整篇文献上下文</strong>
+                <span>点顶部「📎 投喂整篇 PDF」（或直接把该按钮拖进右侧网页），整本论文秒传 AI；对话链接会自动与该文献绑定，下次打开自动续聊。</span>
+              </div>
+              <div class="guide-item">
+                <strong>2. 划词精准引用</strong>
+                <span>在 PDF 上划选任意句子或公式，弹出「💬 引用提问 / 🔍 深度解析 / 🌐 学术精翻」，自动带页码粘贴进右侧输入框。</span>
+              </div>
+              <div class="guide-item">
+                <strong>3. 框选截图直传</strong>
+                <span>点击「✂️ 框选截图」或按住 <code>Alt + 左键拖拽</code> 框选架构图、表格、跨行公式，0.1 秒高清贴入右侧 AI 附件栏。</span>
+              </div>
+              <div class="guide-item">
+                <strong>4. 双链 Markdown 笔记</strong>
+                <span>在右侧点 AI 回复下方的「复制」，再点「📋 收录回复到笔记」，自动附带 <code>[P.页码]</code> 跳转锚点存入本地 Markdown（可直连 Obsidian 库）。</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="pdf-pages-list" class="pdf-pages-list"></div>
+
+        <!-- Floating Text Selection Toolbar -->
+        <div id="selection-toolbar" class="floating-selection-bar hidden">
+          <button data-action="quote" title="带文献名与页码引用到右侧输入框，光标停在下方等你提问">💬 引用提问</button>
+          <button data-action="explain" title="让右侧 AI 深入解析选中段落与公式">🔍 深度解析</button>
+          <button data-action="translate" title="精准学术中文翻译并保留术语对照">🌐 学术精翻</button>
+          <button data-action="summary" title="提炼核心假设与方法要点">📌 提炼要点</button>
+          <button data-action="note" title="作为原文摘录写入底部 Markdown 笔记（带页码跳转链接）">📝 摘录笔记</button>
+        </div>
+      </section>
+
+      <div id="splitter-notes" class="splitter-horizontal" title="拖拽调整笔记高度"></div>
+
+      <!-- Collapsible Bottom Markdown Note Drawer -->
+      <section id="notes-drawer" class="notes-drawer">
+        <div class="notes-toolbar">
+          <div class="notes-title-group">
+            <strong>📝 文献双链笔记</strong>
+            <span id="note-file-label" class="muted-path">未打开文献</span>
+          </div>
+          <div class="notes-actions">
+            <label class="checkbox-inline" title="框选截图问 AI 时，同时将高清图存入当前 Markdown 笔记">
+              <input id="chk-save-crop-note" type="checkbox" checked />
+              <span>截图同步入笔记</span>
+            </label>
+            <button id="btn-capture-ai-reply" class="primary-sm-btn" title="先点右侧网页端 AI 回复底部的复制图标，再点此按钮一键写入笔记并打上当前页码锚点" disabled>
+              📋 收录剪贴板 AI 回复
+            </button>
+            <button id="btn-toggle-note-preview" class="tool-btn" disabled>预览 / 编辑</button>
+            <button id="btn-reveal-note" class="tool-btn" title="在资源管理器中查看 .md 笔记文件" disabled>📂</button>
+          </div>
+        </div>
+        <div class="notes-body">
+          <textarea
+            id="note-editor"
+            placeholder="选择一篇文献后自动创建并加载对应的本地 Markdown 笔记。支持 [P.5](#page=5) 页码双链点击跳转..."
+            disabled
+          ></textarea>
+          <div id="note-preview" class="note-preview hidden"></div>
+        </div>
+      </section>
+    </main>
+
+    <div id="splitter-right" class="splitter" title="拖拽调整右侧 AI 栏宽度"></div>
+
+    <!-- ==================== RIGHT PANE: NATIVE AI WEB CONTAINER ==================== -->
+    <aside id="right-pane" class="pane-right">
+      <header class="ai-header">
+        <div class="ai-tabs-row">
+          <div class="provider-tabs">
+            <button class="provider-tab active" data-provider="gemini">✦ Gemini 网页端</button>
+            <button class="provider-tab" data-provider="chatgpt">◎ ChatGPT 网页端</button>
+            <button class="provider-tab" data-provider="claude">◈ Claude</button>
+          </div>
+          <div class="browser-nav-btns">
+            <button id="btn-ai-back" class="icon-btn" title="后退">←</button>
+            <button id="btn-ai-forward" class="icon-btn" title="前进">→</button>
+            <button id="btn-ai-reload" class="icon-btn" title="刷新网页">↻</button>
+            <button id="btn-ai-newchat" class="tool-btn" title="打开新空白对话">+ 新对话</button>
+            <button id="btn-ai-external" class="icon-btn" title="在系统默认浏览器中打开当前对话">↗</button>
+          </div>
+        </div>
+
+        <div class="ai-session-bar">
+          <div class="session-status">
+            <span id="session-bind-indicator" class="bind-badge unbound">⚪ 未绑定文献会话</span>
+          </div>
+          <div class="session-actions">
+            <button id="btn-bind-session" class="link-btn" title="将右侧当前对话 URL 绑定到左侧正在读的文献">绑定当前对话</button>
+            <button id="btn-unbind-session" class="link-btn hidden" title="解除本文献绑定的对话链接">解绑</button>
+          </div>
+        </div>
+      </header>
+
+      <!-- Native Electron WebContentsView overlays this mount container pixel-for-pixel -->
+      <div id="ai-webview-mount" class="ai-webview-mount">
+        <div class="webview-placeholder">正在加载原生浏览器内核视图...</div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- ==================== SETTINGS MODAL ==================== -->
+  <div id="settings-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>⚙ ScholarDock 目录与联动设置</h3>
+        <button id="btn-close-settings" class="icon-btn">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group">
+          <label>Zotero 数据目录（包含 <code>zotero.sqlite</code> 和 <code>storage</code> 文件夹）</label>
+          <div class="input-row">
+            <input id="cfg-zotero-dir" type="text" placeholder="例如 C:\Users\你的用户名\Zotero" />
+            <button id="btn-pick-zotero-dir" class="tool-btn">浏览...</button>
+          </div>
+          <small>支持与正在运行的 Zotero 7/8 共存只读同步，不会修改或破坏你的 Zotero 原有数据库。</small>
+        </div>
+
+        <div class="form-group">
+          <label>Zotero 链接附件根目录（可选，适用于 坚果云 / OneDrive / ZotFile / Attanger 链接模式）</label>
+          <div class="input-row">
+            <input id="cfg-zotero-att-dir" type="text" placeholder="若使用坚果云链接附件，填根目录路径；默认留空即可" />
+            <button id="btn-pick-att-dir" class="tool-btn">浏览...</button>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label>Markdown 双链笔记存储目录（可直接指向你的 Obsidian Vault 文件夹）</label>
+          <div class="input-row">
+            <input id="cfg-notes-dir" type="text" />
+            <button id="btn-pick-notes-dir" class="tool-btn">浏览...</button>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label>右侧 AI 网页独立网络代理（可选，解决全局代理影响知网/校园网/坚果云问题）</label>
+          <div class="input-row">
+            <input id="cfg-ai-proxy" type="text" placeholder="默认留空=跟随系统代理；可填 http://127.0.0.1:7897 或 direct" />
+          </div>
+          <small>留空时跟随 Windows 系统代理；填写如 <code>http://127.0.0.1:7897</code> 后，即使关闭系统全局代理，右侧 Gemini/ChatGPT 也能单独走 Clash 端口。</small>
+        </div>
+
+        <div class="form-checks">
+          <label class="checkbox-inline">
+            <input id="cfg-auto-switch-session" type="checkbox" />
+            <span>切换文献时，右侧自动跳转到该文献上次绑定的专属 AI 对话</span>
+          </label>
+          <label class="checkbox-inline">
+            <input id="cfg-auto-bind-session" type="checkbox" />
+            <span>阅读未绑定文献并在右侧开启新对话时，自动将该对话 URL 绑定到当前文献</span>
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-cancel-settings" class="tool-btn">取消</button>
+        <button id="btn-save-settings" class="primary-btn">保存并刷新文献库</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast notification -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="../../node_modules/marked/lib/marked.umd.js"></script>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
