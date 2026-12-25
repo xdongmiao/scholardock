@@ -7,6 +7,7 @@ const crypto = require('crypto');
 
 const { NotePaths, sanitizeFilename, buildPaperStorageSlug, normalizeDirKey } = require('./notes/paths');
 const {
+  requirePdf,
   isLocalPdf,
   checkedLocalPath,
   checkedVaultPath,
@@ -52,6 +53,7 @@ class StorageService {
       rightPaneWidth: 480,
       notesDrawerHeight: 230,
       notesDrawerOpen: true,
+      authSessionResetV121: false,
     };
 
     const loadedCfg = this._readJson(this.configPath, {});
@@ -107,8 +109,8 @@ class StorageService {
     return this.notePaths.resolveNotePath(paper, directory, options);
   }
 
-  loadOrInitNote(paper) {
-    return this.notes.open(paper);
+  loadOrInitNote(paper, options = {}) {
+    return this.notes.open(paper, options);
   }
   saveNote(paper, content, options) {
     return this.notes.save(paper, content, options);
@@ -288,10 +290,33 @@ class StorageService {
 
   importLocalPdfs(filePaths, { copyFile = false, collectionId = null } = {}) {
     const imported = [];
+    const normalizePdfPath = (value) => {
+      try {
+        const resolved = fs.realpathSync.native(value);
+        return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+      } catch {
+        const resolved = path.resolve(String(value || ''));
+        return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+      }
+    };
     for (const srcPath of filePaths) {
-      if (!isLocalPdf(srcPath)) continue;
+      let validPdf;
+      try {
+        validPdf = requirePdf(srcPath);
+      } catch {
+        continue;
+      }
+      if (!copyFile) {
+        const existing = (this.localLibrary.items || []).find(
+          (item) => item.pdfPath && normalizePdfPath(item.pdfPath) === normalizePdfPath(validPdf)
+        );
+        if (existing) {
+          imported.push(existing);
+          continue;
+        }
+      }
       const key = crypto.randomBytes(5).toString('hex').toUpperCase();
-      let finalPdfPath = srcPath;
+      let finalPdfPath = validPdf;
       if (copyFile) {
         const destName = `${key}_${path.basename(srcPath)}`;
         finalPdfPath = path.join(this.importedPdfsDir, destName);

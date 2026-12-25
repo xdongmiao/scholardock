@@ -158,9 +158,23 @@ export function setupLayout({ state, api, el, hideSelectionToolbar, rerenderAllP
 
     const ro = new ResizeObserver(() => syncAiBounds());
     ro.observe(el.aiMount);
+    let resizePdfTimer = null;
     window.addEventListener('resize', () => {
       clampLayoutToWindow();
       syncAiBounds();
+      if (state.pdfDoc && state.scaleMode === 'page-width') {
+        clearTimeout(resizePdfTimer);
+        resizePdfTimer = setTimeout(() => {
+          resizePdfTimer = null;
+          if (
+            state.pdfDoc &&
+            state.readyPdfPaperId === state.activePaper?.id &&
+            state.scaleMode === 'page-width'
+          ) {
+            rerenderAllPdfPages();
+          }
+        }, 120);
+      }
     });
   }
 

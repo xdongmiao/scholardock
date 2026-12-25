@@ -80,12 +80,31 @@ class NoteRepository {
     return file || this.paths.resolveNotePath(paper, root);
   }
 
-  open(paper) {
+  open(paper, options = {}) {
     return this.enqueue(paper, async () => {
       const notesDir = this.paths.config.notesDir;
       await fsp.mkdir(notesDir, { recursive: true });
       const notePath = this.paths.resolveNotePath(paper, notesDir);
       if (!fs.existsSync(notePath)) await createExclusive(notePath, initialNote(paper));
+
+      const requestedCopy = options.conflictCopyPath;
+      const known = requestedCopy && this.conflictFor(paper, notePath, requestedCopy);
+      if (known && fs.existsSync(known.file)) {
+        const content = await fsp.readFile(known.file, 'utf8');
+        validateText(paper, content);
+        return {
+          notePath,
+          notesDir,
+          content,
+          diskVersion: version(content),
+          conflictCopyPath: known.file,
+          // Preserve the last version ScholarDock itself confirmed. If the
+          // copy changed in another editor, the next save will fork again.
+          conflictCopyVersion: known.version,
+          conflict: true,
+        };
+      }
+
       const content = await fsp.readFile(notePath, 'utf8');
       return { notePath, notesDir, content, diskVersion: version(content) };
     });

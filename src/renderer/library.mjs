@@ -258,6 +258,10 @@ export function setupLibrary({ state, api, el, showToast, selectAndOpenPaper }) 
     });
     dropZone.addEventListener('drop', async (e) => {
       e.preventDefault();
+      if (state.nativePdfDragActive) {
+        state.nativePdfDragActive = false;
+        return;
+      }
       el.paperList.classList.remove('drag-over');
       const files = [...(e.dataTransfer ? e.dataTransfer.files : [])];
       const pdfPaths = files

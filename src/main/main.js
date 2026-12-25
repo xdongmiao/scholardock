@@ -2,14 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const {
-  app,
-  BrowserWindow,
-  ipcMain: electronIpc,
-  dialog,
-  clipboard,
-  shell,
-} = require('electron');
+const { app, BrowserWindow, ipcMain: electronIpc, dialog, clipboard, shell } = require('electron');
 
 const {
   detectZoteroPathsFromProfile,
@@ -22,6 +15,10 @@ const { readNoteImage, requirePdf } = require('./local-files');
 const { StorageService } = require('./storage-service');
 const { commitSettings } = require('./settings');
 const { AiWebViewManager, getPdfDragIcon } = require('./ai-bridge');
+
+// Keep conditional WebAuthn UI from opening a system passkey prompt while a
+// login page is merely probing available credentials. Manual WebAuthn remains enabled.
+app.commandLine.appendSwitch('disable-features', 'WebAuthenticationConditionalUI');
 
 let mainWindow = null;
 let storage = null;
@@ -115,7 +112,9 @@ function registerIpcHandlers(deps = {}) {
   const getWin = deps.getMainWindow || (() => mainWindow);
   const ipcMain = mainWindowIpc(electronIpc, getWin);
   // Test windows with injected stores must never query a running Zotero instance.
-  const probeApi = deps.getStorage ? async () => ({running:false,localApiEnabled:false}) : probeZoteroLocalApi;
+  const probeApi = deps.getStorage
+    ? async () => ({ running: false, localApiEnabled: false })
+    : probeZoteroLocalApi;
   const getStore = deps.getStorage || (() => storage);
   const getAi = deps.getAiManager || (() => aiManager);
   const clip = deps.clipboardAdapter || clipboard;
@@ -207,7 +206,9 @@ function registerIpcHandlers(deps = {}) {
     return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
   });
 
-  ipcMain.handle('note:read-image', (_event, src) => readNoteImage(getStore().getConfig().notesDir, src));
+  ipcMain.handle('note:read-image', (_event, src) =>
+    readNoteImage(getStore().getConfig().notesDir, src)
+  );
   ipcMain.handle('note:open-link', async (_event, url) => {
     await sh.openExternal(webLink(url));
     return { ok: true };
@@ -224,7 +225,10 @@ function registerIpcHandlers(deps = {}) {
     if (!paper || !paper.id) throw new Error('无效的文献对象');
 
     curStore.updateBinding(paper.id, { lastOpenedAt: new Date().toISOString() });
-    const note = await curStore.loadOrInitNote(paper);
+    const note = await curStore.loadOrInitNote(paper, {
+      conflictCopyPath: payload && payload.conflictCopyPath,
+      conflictCopyVersion: payload && payload.conflictCopyVersion,
+    });
     const binding = curStore.getBinding(paper.id);
     const aiSwitch =
       curAi && openSeq === latestOpenSeq
@@ -285,8 +289,8 @@ function registerIpcHandlers(deps = {}) {
       ? curAi.activeProvider === 'gemini'
         ? 'Gemini'
         : curAi.activeProvider === 'chatgpt'
-        ? 'ChatGPT'
-        : 'Claude'
+          ? 'ChatGPT'
+          : 'Claude'
       : 'AI';
     const ts = new Date().toLocaleString('zh-CN', { hour12: false });
     const pageAnchor = page ? ` · [P.${page}](#page=${page})` : '';
@@ -364,15 +368,18 @@ function registerIpcHandlers(deps = {}) {
 
   ipcMain.handle('note:save-screenshot-only', (_event, payload) => storeScreenshot(payload));
 
-  ipcMain.handle('ai:send-quote', async (_event, { paper, page, selectedText, mode, expectedProvider }) => {
-    const curAi = getAi();
-    if (!curAi) throw new Error('AI 视图尚未就绪');
-    const formatted = buildQuotePrompt({ paper, page, selectedText, mode });
-    return curAi.pasteTextToAi(formatted, {
-      expectedPaperId: paper && paper.id,
-      expectedProvider,
-    });
-  });
+  ipcMain.handle(
+    'ai:send-quote',
+    async (_event, { paper, page, selectedText, mode, expectedProvider }) => {
+      const curAi = getAi();
+      if (!curAi) throw new Error('AI 视图尚未就绪');
+      const formatted = buildQuotePrompt({ paper, page, selectedText, mode });
+      return curAi.pasteTextToAi(formatted, {
+        expectedPaperId: paper && paper.id,
+        expectedProvider,
+      });
+    }
+  );
 
   ipcMain.handle('ai:send-screenshot', async (_event, payload) => {
     const { paper, page, dataUrl, alsoSaveToNote, caption, expectedProvider } = payload;
@@ -439,7 +446,11 @@ function registerIpcHandlers(deps = {}) {
   });
 
   ipcMain.on('ai:start-pdf-drag', (event, pdfPath) => {
-    try { pdfPath = requirePdf(pdfPath); } catch { return; }
+    try {
+      pdfPath = requirePdf(pdfPath);
+    } catch {
+      return;
+    }
     const icon = getPdfDragIcon();
     if (icon.isEmpty()) return;
     event.sender.startDrag({

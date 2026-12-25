@@ -20,7 +20,11 @@ function getSqlEngine() {
  * Parse Zotero prefs.js on Windows/macOS/Linux to discover custom dataDir
  * and Linked Attachment Base Directory (e.g. Nutstore / OneDrive / ZotFile / Attanger).
  */
-function detectZoteroPathsFromProfile(platform = process.platform, homeDir = os.homedir(), env = process.env) {
+function detectZoteroPathsFromProfile(
+  platform = process.platform,
+  homeDir = os.homedir(),
+  env = process.env
+) {
   const candidates = [];
   if (platform === 'win32') {
     const appData = env.APPDATA || path.join(homeDir, 'AppData', 'Roaming');
@@ -64,7 +68,9 @@ function detectZoteroPathsFromProfile(platform = process.platform, homeDir = os.
       if (!fs.existsSync(prefsPath)) continue;
       try {
         const prefs = fs.readFileSync(prefsPath, 'utf8');
-        const useDataDirMatch = prefs.match(/user_pref\("extensions\.zotero\.useDataDir",\s*(true|false)\);/);
+        const useDataDirMatch = prefs.match(
+          /user_pref\("extensions\.zotero\.useDataDir",\s*(true|false)\);/
+        );
         const dataDirMatch = prefs.match(/user_pref\("extensions\.zotero\.dataDir",\s*"([^"]+)"\);/);
         if ((!useDataDirMatch || useDataDirMatch[1] === 'true') && dataDirMatch) {
           const unescaped = dataDirMatch[1].replace(/\\\\/g, '\\');
@@ -72,7 +78,9 @@ function detectZoteroPathsFromProfile(platform = process.platform, homeDir = os.
             detectedDataDir = unescaped;
           }
         }
-        const baseAttMatch = prefs.match(/user_pref\("extensions\.zotero\.baseAttachmentPath",\s*"([^"]+)"\);/);
+        const baseAttMatch = prefs.match(
+          /user_pref\("extensions\.zotero\.baseAttachmentPath",\s*"([^"]+)"\);/
+        );
         if (baseAttMatch) {
           detectedAttachmentBaseDir = baseAttMatch[1].replace(/\\\\/g, '\\');
         }
@@ -90,7 +98,9 @@ function detectZoteroPathsFromProfile(platform = process.platform, homeDir = os.
   return {
     dataDir: detectedDataDir || path.join(homeDir, 'Zotero'),
     attachmentBaseDir: detectedAttachmentBaseDir || '',
-    foundDatabase: Boolean(detectedDataDir && fs.existsSync(path.join(detectedDataDir, 'zotero.sqlite'))),
+    foundDatabase: Boolean(
+      detectedDataDir && fs.existsSync(path.join(detectedDataDir, 'zotero.sqlite'))
+    ),
   };
 }
 
@@ -177,7 +187,8 @@ function mergeSqliteWalSnapshot(dbBuf, walBuf) {
     return {
       snapshot: downgradeWalHeaderBytes(dbBuf),
       committedTransactions: 0,
-      walWarning: '检测到 Zotero WAL 日志头不完整，当前显示最近一次检查点快照，部分最新变更可能暂未同步。',
+      walWarning:
+        '检测到 Zotero WAL 日志头不完整，当前显示最近一次检查点快照，部分最新变更可能暂未同步。',
     };
   }
 
@@ -210,7 +221,8 @@ function mergeSqliteWalSnapshot(dbBuf, walBuf) {
     return {
       snapshot: downgradeWalHeaderBytes(dbBuf),
       committedTransactions: 0,
-      walWarning: '检测到 Zotero WAL 日志头校验和不匹配，当前回退至检查点快照，最新修改将在 Zotero 检查点后可见。',
+      walWarning:
+        '检测到 Zotero WAL 日志头校验和不匹配，当前回退至检查点快照，最新修改将在 Zotero 检查点后可见。',
     };
   }
 
@@ -538,7 +550,7 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
         FROM itemData id
         JOIN fields f ON id.fieldID = f.fieldID
         JOIN itemDataValues idv ON id.valueID = idv.valueID
-        WHERE f.fieldName IN ('title', 'date', 'publicationTitle', 'proceedingsTitle', 'bookTitle', 'DOI', 'url', 'abstractNote')
+        WHERE f.fieldName IN ('title', 'date', 'publicationTitle', 'proceedingsTitle', 'bookTitle', 'repository', 'archiveID', 'university', 'institution', 'DOI', 'url', 'abstractNote')
         `
       );
       for (const r of fieldRows) {
@@ -578,7 +590,9 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
       for (const r of creatorRows) {
         const itemID = Number(r.itemID);
         if (!creatorsByItem.has(itemID)) creatorsByItem.set(itemID, []);
-        const full = [r.firstName, r.lastName].filter(Boolean).join(' ').trim() || String(r.lastName || r.firstName || '');
+        const full =
+          [r.firstName, r.lastName].filter(Boolean).join(' ').trim() ||
+          String(r.lastName || r.firstName || '');
         if (full) creatorsByItem.get(itemID).push(full);
       }
     }
@@ -586,7 +600,10 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
     // 6. Tags
     const tagsByItem = new Map();
     if (tableExists(db, 'itemTags') && tableExists(db, 'tags')) {
-      for (const r of queryRows(db, 'SELECT it.itemID, t.name FROM itemTags it JOIN tags t ON it.tagID = t.tagID')) {
+      for (const r of queryRows(
+        db,
+        'SELECT it.itemID, t.name FROM itemTags it JOIN tags t ON it.tagID = t.tagID'
+      )) {
         const itemID = Number(r.itemID);
         if (!tagsByItem.has(itemID)) tagsByItem.set(itemID, []);
         tagsByItem.get(itemID).push(String(r.name));
@@ -646,7 +663,15 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
       const atts = attachmentsByParent.get(itemID) || [];
       atts.sort((a, b) => Number(b.exists) - Number(a.exists));
       const primaryPdf = atts[0] || null;
-      const venue = f.publicationTitle || f.proceedingsTitle || f.bookTitle || '';
+      const venue =
+        f.publicationTitle ||
+        f.proceedingsTitle ||
+        f.bookTitle ||
+        f.repository ||
+        f.archiveID ||
+        f.university ||
+        f.institution ||
+        '';
 
       items.push({
         id: `zotero:${libraryID}:${row.key}`,

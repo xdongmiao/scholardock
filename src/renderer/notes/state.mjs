@@ -17,6 +17,7 @@ export function createNoteState() {
     pendingReconcileBlocks: new Map(),
     notePath: '',
     notePreviewMode: false,
+    nativePdfDragActive: false,
   };
 }
 

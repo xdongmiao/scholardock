@@ -209,7 +209,17 @@ export function setupReader({
 
     try {
       const openingEpoch = state.notesDirEpoch;
-      const openRes = await api.openPaper(paper, openReqId);
+      const existingDraft = state.noteDrafts.get(paper.id);
+      const noteSession =
+        existingDraft &&
+        existingDraft.notesDirEpoch === state.notesDirEpoch &&
+        existingDraft.conflictCopyPath
+          ? {
+              conflictCopyPath: existingDraft.conflictCopyPath,
+              conflictCopyVersion: existingDraft.conflictCopyVersion,
+            }
+          : {};
+      const openRes = await api.openPaper(paper, openReqId, noteSession);
       if (openReqId !== state.paperOpenSeq) return;
 
       state.bindings = openRes.allBindings || state.bindings;
@@ -604,10 +614,13 @@ export function setupReader({
         hideSelectionToolbar();
         return;
       }
-      if (!sel.anchorNode || !el.pdfPagesList.contains(sel.anchorNode)) {
+      const selectionInsidePdf = [sel.anchorNode, sel.focusNode].some(
+        (node) => node && el.pdfPagesList.contains(node)
+      );
+      if (!selectionInsidePdf) {
         return;
       }
-      const slot = detectSlotFromNode(sel.anchorNode);
+      const slot = detectSlotFromNode(sel.anchorNode) || detectSlotFromNode(sel.focusNode);
       if (!slot || slot.dataset.paperId !== state.activePaper.id) {
         hideSelectionToolbar();
         return;
@@ -885,6 +898,12 @@ export function setupReader({
 
   el.btnSendFullPdf.addEventListener('dragstart', (e) => {
     e.preventDefault();
+    state.nativePdfDragActive = true;
+    const clearNativePdfDrag = () => {
+      state.nativePdfDragActive = false;
+    };
+    window.addEventListener('dragend', clearNativePdfDrag, { once: true });
+    setTimeout(clearNativePdfDrag, 3000);
     if (state.activePaper && state.activePaper.pdfPath && isAiSendReadyForActivePaper()) {
       api.startPdfNativeDrag(state.activePaper.pdfPath);
     }

@@ -668,3 +668,82 @@ test('queued excerpts fork once from a confirmed copy while the other editor has
   assert.equal(read(second.conflictCopyPath), note.content + 'MY TEXT\n\nEXCERPT ONE\n\nEXCERPT TWO\n');
   assert.equal(version(read(second.conflictCopyPath)), second.conflictCopyVersion);
 });
+
+test('same-run A-B-A reopens the confirmed conflict copy session', async (t) => {
+  const { store, paper } = fixture(t);
+  const original = await store.loadOrInitNote(paper);
+  fs.appendFileSync(original.notePath, '\nEXTERNAL\n');
+  const conflict = await store.saveNote(paper, original.content + 'LOCAL\n', {
+    expectedNotePath: original.notePath,
+    expectedNotesDir: original.notesDir,
+    baseVersion: original.diskVersion,
+  });
+  const conflictNote = await store.loadOrInitNote(paper, {
+    conflictCopyPath: conflict.conflictCopyPath,
+    conflictCopyVersion: conflict.conflictCopyVersion,
+  });
+  assert.equal(conflictNote.conflictCopyPath, conflict.conflictCopyPath);
+  assert.match(conflictNote.content, /LOCAL/);
+
+  const { createNoteState } = await import('../src/renderer/notes/state.mjs');
+  const { createNoteSessions } = await import('../src/renderer/notes/sessions.mjs');
+  const state = {
+    ...createNoteState(),
+    config: store.getConfig(),
+    activePaper: paper,
+    paperOpenSeq: 1,
+  };
+  const el = {
+    noteEditor: { value: '', disabled: true, addEventListener() {} },
+    noteFileLabel: {},
+    noteSaveStatus: {},
+    btnRetryScreenshotNote: { classList: { toggle() {} } },
+    btnCaptureAiReply: {},
+    btnToggleNotePreview: {},
+    btnRevealNote: {},
+  };
+  const api = { onFlushBeforeClose() {} };
+  const notes = createNoteSessions({ state, api, el, showToast() {}, renderNotePreview() {} });
+  notes.showLoadedNote(paper, conflictNote);
+  const draftA = state.noteDrafts.get(paper.id);
+  assert.equal(draftA.conflictCopyPath, conflict.conflictCopyPath);
+  state.activePaper = { id: 'local:OTHER', source: 'local', key: 'OTHER', title: '另一本' };
+  notes.showLoadedNote(state.activePaper, await store.loadOrInitNote(state.activePaper));
+  state.activePaper = paper;
+  notes.showLoadedNote(paper, conflictNote);
+  const draftAgain = state.noteDrafts.get(paper.id);
+  assert.equal(draftAgain.conflictCopyPath, conflict.conflictCopyPath);
+  assert.match(el.noteEditor.value, /LOCAL/);
+  assert.match(el.noteSaveStatus.textContent, /外部修改/);
+});
+
+test('local PDF import reuses an existing path when copyFile is false', (t) => {
+  const { root, store } = fixture(t);
+  const pdf = path.join(root, 'same-local.pdf');
+  fs.writeFileSync(pdf, '%PDF-1.7\n%%EOF');
+  const first = store.importLocalPdfs([pdf], { copyFile: false });
+  const second = store.importLocalPdfs([pdf], { copyFile: false });
+  assert.equal(first.length, 1);
+  assert.equal(second.length, 1);
+  assert.equal(first[0].id, second[0].id);
+  assert.equal(store.getLocalLibrary().items.length, 1);
+});
+
+test('renderer guards cover internal PDF drops, page-width resize and Zotero metadata fallback', () => {
+  const root = path.resolve(__dirname, '..');
+  const librarySource = read(path.join(root, 'src/renderer/library.mjs'));
+  const readerSource = read(path.join(root, 'src/renderer/reader.mjs'));
+  const layoutSource = read(path.join(root, 'src/renderer/layout.mjs'));
+  const zoteroSource = read(path.join(root, 'src/main/zotero-service.js'));
+  assert.match(librarySource, /nativePdfDragActive/);
+  assert.match(readerSource, /nativePdfDragActive/);
+  assert.match(
+    readerSource,
+    /detectSlotFromNode\(sel\.anchorNode\) \|\| detectSlotFromNode\(sel\.focusNode\)/
+  );
+  assert.match(layoutSource, /state\.scaleMode === 'page-width'/);
+  assert.match(layoutSource, /rerenderAllPdfPages\(\)/);
+  for (const field of ['repository', 'archiveID', 'university', 'institution']) {
+    assert.match(zoteroSource, new RegExp(field));
+  }
+});

@@ -8,7 +8,8 @@ contextBridge.exposeInMainWorld('scholarDock', {
   refreshLibrary: () => ipcRenderer.invoke('library:refresh'),
   importPdfs: (opts) => ipcRenderer.invoke('library:import-pdfs', opts),
   removeLocalItem: (paperId) => ipcRenderer.invoke('library:remove-local', paperId),
-  updateLocalMeta: (paperId, patch) => ipcRenderer.invoke('library:update-local-meta', { paperId, patch }),
+  updateLocalMeta: (paperId, patch) =>
+    ipcRenderer.invoke('library:update-local-meta', { paperId, patch }),
 
   getPathForDroppedFile: (file) => {
     if (webUtils && typeof webUtils.getPathForFile === 'function') {
@@ -20,7 +21,8 @@ contextBridge.exposeInMainWorld('scholarDock', {
   readNoteImage: (src) => ipcRenderer.invoke('note:read-image', src),
   openNoteLink: (url) => ipcRenderer.invoke('note:open-link', url),
   readPdfBytes: (pdfPath) => ipcRenderer.invoke('pdf:read-bytes', pdfPath),
-  openPaper: (paper, openSeq) => ipcRenderer.invoke('paper:open', { paper, openSeq }),
+  openPaper: (paper, openSeq, options = {}) =>
+    ipcRenderer.invoke('paper:open', { paper, openSeq, ...options }),
   reloadPaperNote: (paper) => ipcRenderer.invoke('paper:reload-note', paper),
   updatePaperProgress: (paperId, lastPage, scale) =>
     ipcRenderer.invoke('paper:update-progress', { paperId, lastPage, scale }),
@@ -32,8 +34,7 @@ contextBridge.exposeInMainWorld('scholarDock', {
     ipcRenderer.invoke('note:append', { paper, markdownBlock, options }),
   captureClipboardToNote: (paper, page, options) =>
     ipcRenderer.invoke('note:capture-clipboard', { paper, page, options }),
-  saveScreenshotToNoteOnly: (payload) =>
-    ipcRenderer.invoke('note:save-screenshot-only', payload),
+  saveScreenshotToNoteOnly: (payload) => ipcRenderer.invoke('note:save-screenshot-only', payload),
 
   setAiBounds: (rect) => ipcRenderer.invoke('ai:set-bounds', rect),
   setAiVisible: (visible) => ipcRenderer.invoke('ai:set-visible', visible),

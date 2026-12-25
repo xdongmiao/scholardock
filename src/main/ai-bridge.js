@@ -19,17 +19,6 @@ const PARTITION_NAME = 'persist:scholardock-ai-web';
 
 const MAX_NAV_ENFORCE_RETRIES = 1;
 
-function buildCleanChromeUserAgent() {
-  const chromeVer = process.versions.chrome || '130.0.0.0';
-  if (process.platform === 'darwin') {
-    return `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVer} Safari/537.36`;
-  }
-  if (process.platform === 'linux') {
-    return `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVer} Safari/537.36`;
-  }
-  return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVer} Safari/537.36`;
-}
-
 class AiWebViewManager {
   constructor({
     mainWindow,
@@ -63,9 +52,15 @@ class AiWebViewManager {
     this.visible = true;
     this.currentPaperId = null;
     this.paperContextEpoch = 0;
-    this.cleanUa = buildCleanChromeUserAgent();
-
-    this._initSessionHygiene();
+    this.authSessionResetSettled = false;
+    this.authSessionResetError = null;
+    this.authSessionResetReady = this._migrateRejectedGoogleSession()
+      .catch((err) => {
+        this.authSessionResetError = err instanceof Error ? err : new Error(String(err));
+      })
+      .finally(() => {
+        this.authSessionResetSettled = true;
+      });
     this.proxySettled = false;
     this.proxyError = null;
     this.proxyReady = this.applyProxyConfig()
@@ -174,24 +169,32 @@ class AiWebViewManager {
     this.proxyError = null;
   }
 
-  _initSessionHygiene() {
+  async _migrateRejectedGoogleSession() {
+    const config = this.storage.getConfig();
+    if (config.authSessionResetV121 === true) return;
     const ses = session.fromPartition(this.partitionName);
-    ses.setUserAgent(this.cleanUa);
-
-    const major = (process.versions.chrome || '130').split('.')[0];
-    if (!ses.__scholarDockHeadersHooked) {
-      ses.__scholarDockHeadersHooked = true;
-      ses.webRequest.onBeforeSendHeaders((details, callback) => {
-        const headers = { ...details.requestHeaders };
-        for (const key of Object.keys(headers)) {
-          if (key.toLowerCase() === 'sec-ch-ua' && typeof headers[key] === 'string') {
-            headers[key] = `"Chromium";v="${major}", "Google Chrome";v="${major}", "Not?A_Brand";v="99"`;
-          }
-        }
-        headers['User-Agent'] = this.cleanUa;
-        callback({ requestHeaders: headers });
+    const cookies = await ses.cookies.get({ domain: 'google.com' });
+    const authCookieNames = new Set([
+      'SID',
+      '__Secure-1PSID',
+      '__Secure-3PSID',
+      'HSID',
+      'SSID',
+      'LSID',
+      'SAPISID',
+      '__Secure-1PAPISID',
+      '__Secure-3PAPISID',
+    ]);
+    const hasGoogleAuth = cookies.some(
+      (cookie) => authCookieNames.has(cookie.name) && String(cookie.value || '').length > 0
+    );
+    if (!hasGoogleAuth) {
+      await ses.clearStorageData({
+        origin: 'https://accounts.google.com',
+        storages: ['cookies', 'localstorage', 'serviceworkers'],
       });
     }
+    this.storage.updateConfig({ authSessionResetV121: true });
   }
 
   _cancelInFlightNavigation(provider, view) {
@@ -408,8 +411,8 @@ class AiWebViewManager {
         this._markTransitionSettled(provider, loadInfo.token);
       }
     };
-    if (this.proxySettled) void start();
-    else void this.proxyReady.then(start);
+    if (this.proxySettled && this.authSessionResetSettled) void start();
+    else void Promise.all([this.proxyReady, this.authSessionResetReady]).then(start);
   }
 
   async _waitForViewReady(provider, timeoutMs = 8000) {
@@ -464,8 +467,6 @@ class AiWebViewManager {
       },
     });
 
-    view.webContents.setUserAgent(this.cleanUa);
-
     view.webContents.setWindowOpenHandler(({ url }) => {
       if (isAuthOrSameAppPopup(url, this.providers)) {
         return {
@@ -488,10 +489,6 @@ class AiWebViewManager {
         shell.openExternal(url);
       }
       return { action: 'deny' };
-    });
-
-    view.webContents.on('did-create-window', (childWin) => {
-      childWin.webContents.setUserAgent(this.cleanUa);
     });
 
     const handleViewEvent = (eventType, navigatedUrl = '') => {
@@ -1201,7 +1198,6 @@ module.exports = {
   isSameConversationTarget,
   normalizeComparableUrl,
   isAuthOrSameAppPopup,
-  buildCleanChromeUserAgent,
   buildValidPdfDragIconBuffer,
   getPdfDragIcon,
   createSystemClipboardAdapter,

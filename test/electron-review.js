@@ -242,6 +242,8 @@ async function runTests() {
   assert.equal(manager.views.get('gemini').webContents.getURL(), '');
   ready();
   await manager.proxyReady;
+  await manager.authSessionResetReady;
+  assert.equal(storage.getConfig().authSessionResetV121, true);
   await manager._waitForViewReady('gemini');
   assert.deepEqual(requests, ['/app']);
   storage.bindSessionUrl(paper.id, 'lab', origin + '/thread/bound');

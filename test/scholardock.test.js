@@ -18,7 +18,6 @@ const {
   isSpecificConversationUrl,
   isSameConversationTarget,
   isAuthOrSameAppPopup,
-  buildCleanChromeUserAgent,
 } = require('../src/main/ai-bridge');
 
 test('detectZoteroPathsFromProfile parses Windows prefs.js custom dataDir and Nutstore baseAttachmentPath', () => {
@@ -185,7 +184,11 @@ test('StorageService manages per-paper AI session bindings, standalone PDF impor
 
   // Session binding per provider
   storage.bindSessionUrl(paper.id, 'gemini', 'https://gemini.google.com/app/987654321abcd');
-  storage.bindSessionUrl(paper.id, 'chatgpt', 'https://chatgpt.com/c/12345678-abcd-ef01-2345-6789abcdef01');
+  storage.bindSessionUrl(
+    paper.id,
+    'chatgpt',
+    'https://chatgpt.com/c/12345678-abcd-ef01-2345-6789abcdef01'
+  );
   const b = storage.getBinding(paper.id);
   assert.equal(b.sessions.gemini, 'https://gemini.google.com/app/987654321abcd');
   assert.equal(b.sessions.chatgpt, 'https://chatgpt.com/c/12345678-abcd-ef01-2345-6789abcdef01');
@@ -200,7 +203,10 @@ test('StorageService manages per-paper AI session bindings, standalone PDF impor
   assert.ok(note.content.includes('# My Test Paper'));
   assert.ok(note.content.includes('Kaiming He (2016)'));
 
-  const appended = await storage.appendToNote(paper, '#### 📌 原文摘录 ([P.3](#page=3))\n> Residual learning framework');
+  const appended = await storage.appendToNote(
+    paper,
+    '#### 📌 原文摘录 ([P.3](#page=3))\n> Residual learning framework'
+  );
   assert.ok(appended.content.includes('[P.3](#page=3)'));
 
   // Cropped PNG asset saving
@@ -218,10 +224,16 @@ test('ai-bridge URL & User-Agent helpers enforce OAuth hygiene and accurate thre
   assert.equal(isSpecificConversationUrl('gemini', 'https://gemini.google.com/app/4b8f9a1c2d3e'), true);
 
   assert.equal(isSpecificConversationUrl('chatgpt', 'https://chatgpt.com/'), false);
-  assert.equal(isSpecificConversationUrl('chatgpt', 'https://chatgpt.com/c/674a1b2c-3d4e-8001-9abc-def012345678'), true);
+  assert.equal(
+    isSpecificConversationUrl('chatgpt', 'https://chatgpt.com/c/674a1b2c-3d4e-8001-9abc-def012345678'),
+    true
+  );
 
   assert.equal(isSpecificConversationUrl('claude', 'https://claude.ai/new'), false);
-  assert.equal(isSpecificConversationUrl('claude', 'https://claude.ai/chat/674a1b2c-3d4e-8001-9abc-def012345678'), true);
+  assert.equal(
+    isSpecificConversationUrl('claude', 'https://claude.ai/chat/674a1b2c-3d4e-8001-9abc-def012345678'),
+    true
+  );
 
   assert.equal(isAuthOrSameAppPopup('https://accounts.google.com/o/oauth2/v2/auth'), true);
   assert.equal(isAuthOrSameAppPopup('https://auth.openai.com/authorize'), true);
@@ -257,23 +269,24 @@ test('ai-bridge URL & User-Agent helpers enforce OAuth hygiene and accurate thre
     true
   );
   assert.equal(
-    extractConversationIdentity('gemini', 'https://evil.example.com/app/4b8f9a1c2d3e')
-      .trustedOrigin,
+    extractConversationIdentity('gemini', 'https://evil.example.com/app/4b8f9a1c2d3e').trustedOrigin,
     false
   );
 
-  const ua = buildCleanChromeUserAgent();
-  assert.equal(ua.includes('Electron'), false);
-  assert.equal(ua.includes('Chrome/'), true);
+  const aiBridgeSource = fs.readFileSync(path.join(__dirname, '..', 'src/main/ai-bridge.js'), 'utf8');
+  assert.equal(aiBridgeSource.includes('setUserAgent'), false);
+  assert.equal(aiBridgeSource.includes('onBeforeSendHeaders'), false);
 });
 
 test('UI DOM IDs, Preload API methods, IPC channels, and PDF.js/Marked relative asset paths match 1-to-1', () => {
   const root = path.resolve(__dirname, '..');
   const html = fs.readFileSync(path.join(root, 'src/renderer/index.html'), 'utf8');
   const renderer = path.join(root, 'src/renderer');
-  const appJs = fs.readdirSync(renderer, { recursive: true })
-    .filter(name => /\.m?js$/.test(name))
-    .map(name => fs.readFileSync(path.join(renderer, name), 'utf8')).join('\n');
+  const appJs = fs
+    .readdirSync(renderer, { recursive: true })
+    .filter((name) => /\.m?js$/.test(name))
+    .map((name) => fs.readFileSync(path.join(renderer, name), 'utf8'))
+    .join('\n');
   const preloadJs = fs.readFileSync(path.join(root, 'src/main/preload.js'), 'utf8');
   const mainJs = fs.readFileSync(path.join(root, 'src/main/main.js'), 'utf8');
 
@@ -295,11 +308,11 @@ test('UI DOM IDs, Preload API methods, IPC channels, and PDF.js/Marked relative 
 
   // 3. Every ipcRenderer.invoke/send channel in preload.js must be handled in main.js
   const mainChannels = new Set(
-    [...mainJs.matchAll(/ipcMain\.(?:handle|on)\('([^']+)'/g)].map((m) => m[1])
+    [...mainJs.matchAll(/ipcMain\.(?:handle|on)\(\s*'([^']+)'/g)].map((m) => m[1])
   );
-  const preloadChannels = [
-    ...preloadJs.matchAll(/ipcRenderer\.(?:invoke|send)\('([^']+)'/g),
-  ].map((m) => m[1]);
+  const preloadChannels = [...preloadJs.matchAll(/ipcRenderer\.(?:invoke|send)\('([^']+)'/g)].map(
+    (m) => m[1]
+  );
   assert.ok(preloadChannels.length > 15);
   for (const ch of preloadChannels) {
     assert.ok(mainChannels.has(ch), `Missing ipcMain handler for channel "${ch}"`);

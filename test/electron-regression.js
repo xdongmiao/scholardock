@@ -18,10 +18,7 @@ const { app, BrowserWindow, clipboard: osClipboard } = require('electron');
 
 const { StorageService } = require('../src/main/storage-service');
 const { AiWebViewManager, getPdfDragIcon } = require('../src/main/ai-bridge');
-const {
-  registerIpcHandlers,
-  attachWindowCloseFlushGuard,
-} = require('../src/main/main');
+const { registerIpcHandlers, attachWindowCloseFlushGuard } = require('../src/main/main');
 
 const profile = process.argv[3] || fs.mkdtempSync(path.join(os.tmpdir(), 'sd-test-profile-'));
 app.setPath('userData', profile);
@@ -41,10 +38,7 @@ function buildSyntheticPdfBuffer(pageTexts) {
   const kidIds = [];
 
   for (const rawText of pageTexts) {
-    const escaped = String(rawText)
-      .replace(/\\/g, '\\\\')
-      .replace(/\(/g, '\\(')
-      .replace(/\)/g, '\\)');
+    const escaped = String(rawText).replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
     const stream = `BT /F1 20 Tf 56 760 Td (${escaped}) Tj ET`;
     const contentId = addObj(
       `<< /Length ${Buffer.byteLength(stream, 'ascii')} >>\nstream\n${stream}\nendstream`
@@ -204,7 +198,15 @@ async function runAllSuites() {
   // Guard OS clipboard write methods WITHOUT ever reading or writing/rolling back the user's real clipboard!
   let osClipboardWriteCalls = 0;
   const origOsClipFns = {};
-  for (const fnName of ['writeText', 'writeImage', 'writeBuffer', 'write', 'clear', 'writeHTML', 'writeRTF']) {
+  for (const fnName of [
+    'writeText',
+    'writeImage',
+    'writeBuffer',
+    'write',
+    'clear',
+    'writeHTML',
+    'writeRTF',
+  ]) {
     if (typeof osClipboard[fnName] === 'function') {
       origOsClipFns[fnName] = osClipboard[fnName];
       osClipboard[fnName] = () => {
@@ -491,7 +493,9 @@ async function runAllSuites() {
       'Subsequent edit after fast A->B->A must persist alongside screenshot'
     );
     assert.equal(diskBAfterFastABA, 'B-isolated-body\n', 'B note must remain completely isolated');
-    report.passed.push('Audit-2 P1-3 & Audit-1 P1-1: 快速 A->B->A 早于截图返回后再编辑，截图链接精准保留 1 次且 B 零串写');
+    report.passed.push(
+      'Audit-2 P1-3 & Audit-1 P1-1: 快速 A->B->A 早于截图返回后再编辑，截图链接精准保留 1 次且 B 零串写'
+    );
 
     // =========================================================================
     // 2. Audit-2 P1-2: Screenshot Crossing `notesDir` Switch (Unchecked Migration, Both Edited & Unedited)
@@ -546,7 +550,11 @@ async function runAllSuites() {
       notePath: window.__scholarDockDebug.getState().notePath,
       labelTitle: document.getElementById('note-file-label').title,
     })`);
-    assert.equal(midFlightDirCheck.cropDone, false, 'Directory switch must complete before slow screenshot finishes');
+    assert.equal(
+      midFlightDirCheck.cropDone,
+      false,
+      'Directory switch must complete before slow screenshot finishes'
+    );
     assert.equal(midFlightDirCheck.notePath, noteAPathNew);
     assert.ok(midFlightDirCheck.editorVal.includes('NEW_DIR_PREEXISTING_A'));
 
@@ -575,15 +583,26 @@ async function runAllSuites() {
       newMdContent.includes('NEW_DIR_PREEXISTING_A') && newMdContent.includes('ADDED_IN_NEW_DIR'),
       'New dir Markdown must hold new dir content + edits'
     );
-    assert.ok(!newMdContent.includes('📸 截图摘录'), 'New dir Markdown must not receive old dir screenshot');
+    assert.ok(
+      !newMdContent.includes('📸 截图摘录'),
+      'New dir Markdown must not receive old dir screenshot'
+    );
 
     // Verify relative image path inside oldMdContent resolves inside notesDirOld (NOT notesDirNew!)
     const imgRelMatch = oldMdContent.match(/!\[[^\]]*\]\((assets\/[^)]+)\)/);
     assert.ok(imgRelMatch, 'Old dir Markdown must contain relative assets/... image link');
     const imgResolvedInOld = path.resolve(path.dirname(noteAPathOld), imgRelMatch[1]);
     const imgResolvedInNew = path.resolve(path.dirname(noteAPathNew), imgRelMatch[1]);
-    assert.equal(fs.existsSync(imgResolvedInOld), true, 'Screenshot PNG must exist relative to old Markdown dir');
-    assert.equal(fs.existsSync(imgResolvedInNew), false, 'Screenshot PNG must NOT be misplaced into new dir');
+    assert.equal(
+      fs.existsSync(imgResolvedInOld),
+      true,
+      'Screenshot PNG must exist relative to old Markdown dir'
+    );
+    assert.equal(
+      fs.existsSync(imgResolvedInNew),
+      false,
+      'Screenshot PNG must NOT be misplaced into new dir'
+    );
 
     // Case 2B: Unedited note in notesDirNew -> initiate slow screenshot -> switch to notesDirThird -> verify label & state path stay in notesDirThird
     await aiManager._waitForViewReady('gemini', 5000);
@@ -630,7 +649,9 @@ async function runAllSuites() {
     assert.equal(thirdDirUiCheck.labelTitle, noteAPathThird);
     assert.ok(fs.readFileSync(noteAPathThird, 'utf8').includes('SAVED_STRICTLY_TO_THIRD_DIR'));
     assert.ok(!fs.readFileSync(noteAPathNew, 'utf8').includes('SAVED_STRICTLY_TO_THIRD_DIR'));
-    report.passed.push('Audit-2 P1-2: 截图跨越笔记目录切换时，旧操作严格锚定旧目录及旧 assets，新目录路径与内容零污染');
+    report.passed.push(
+      'Audit-2 P1-2: 截图跨越笔记目录切换时，旧操作严格锚定旧目录及旧 assets，新目录路径与内容零污染'
+    );
 
     // =========================================================================
     // 3. Audit-2 P2-1: Switch Papers Mid-Paste (After Image Paste, Before Caption Paste) -> Local Note Still Saved!
@@ -670,7 +691,9 @@ async function runAllSuites() {
       .get('gemini')
       .webContents.executeJavaScript(`document.getElementById('prompt-textarea').value`);
     assert.equal(bPromptVal, '', 'Paper A caption must NOT be pasted into Paper B blank prompt');
-    report.passed.push('Audit-2 P2-1: 截图粘贴中途切走取消后段网页粘贴，但勾选的原文献本地截图摘录依然完整落盘');
+    report.passed.push(
+      'Audit-2 P2-1: 截图粘贴中途切走取消后段网页粘贴，但勾选的原文献本地截图摘录依然完整落盘'
+    );
 
     // =========================================================================
     // 4. Audit-1 P1-2 & Audit-2 P2-3: Pre-Switch/Capture Flush + Real Filesystem EISDIR Without unhandledRejection
@@ -714,7 +737,11 @@ async function runAllSuites() {
     assert.match(realEisdirRes.res.error, /EISDIR|illegal operation on a directory/i);
     assert.ok(realEisdirRes.statusText.includes('保存失败'));
     assert.ok(realEisdirRes.editorVal.includes('B-REAL-EISDIR-DRAFT-PRESERVED'));
-    assert.equal(unhandledRejections.length, 0, 'Real EISDIR in StorageService queue must produce 0 unhandledRejections');
+    assert.equal(
+      unhandledRejections.length,
+      0,
+      'Real EISDIR in StorageService queue must produce 0 unhandledRejections'
+    );
 
     // Remove directory obstacle, restore file, and verify retained draft saves cleanly!
     fs.rmSync(noteBPathThird, { recursive: true, force: true });
@@ -724,7 +751,9 @@ async function runAllSuites() {
     );
     assert.equal(recoveredEisdir.ok, true);
     assert.ok(fs.readFileSync(noteBPathThird, 'utf8').includes('B-REAL-EISDIR-DRAFT-PRESERVED'));
-    report.passed.push('Audit-2 P2-3 & Audit-1 P1-2: 真实文件系统 EISDIR 队列拒绝零 unhandledRejection，草稿保留并可恢复落盘');
+    report.passed.push(
+      'Audit-2 P2-3 & Audit-1 P1-2: 真实文件系统 EISDIR 队列拒绝零 unhandledRejection，草稿保留并可恢复落盘'
+    );
 
     // =========================================================================
     // 5. Audit-2 P1-1: Slow Old Thread Navigation (/app/slowA, 700ms) -> Switch to Unbound C / Bound C + Draft Clearing + Send Gate
@@ -782,7 +811,11 @@ async function runAllSuites() {
     const sendEnabledOnceReady = await wc.executeJavaScript(
       `!document.getElementById('btn-send-full-pdf').disabled`
     );
-    assert.equal(sendEnabledOnceReady, true, 'Send button must enable once PDF & /app/slowA are both ready');
+    assert.equal(
+      sendEnabledOnceReady,
+      true,
+      'Send button must enable once PDF & /app/slowA are both ready'
+    );
 
     // 5b: Both A (/app/slowA, 700ms) and C (/app/fastC) bound -> switch A -> C while A is mid-load
     storage.bindSessionUrl(paperC.id, 'gemini', fastCUrl);
@@ -826,9 +859,19 @@ async function runAllSuites() {
       promptVal: document.getElementById('prompt-textarea').value,
       attCount: document.querySelectorAll('[data-attachment]').length,
     })`);
-    assert.equal(afterUnboundToUnbound.promptVal, '', 'Unsent prompt draft on blank home must not leak to next unbound paper');
-    assert.equal(afterUnboundToUnbound.attCount, 0, 'Unsent attachments on blank home must not leak to next unbound paper');
-    report.passed.push('Audit-2 P1-1: 慢加载取消与 epoch 隔离（A 慢加载切未绑定/已绑定 C、切回 A 续聊、未绑定间草稿清空、未就绪禁用发送）');
+    assert.equal(
+      afterUnboundToUnbound.promptVal,
+      '',
+      'Unsent prompt draft on blank home must not leak to next unbound paper'
+    );
+    assert.equal(
+      afterUnboundToUnbound.attCount,
+      0,
+      'Unsent attachments on blank home must not leak to next unbound paper'
+    );
+    report.passed.push(
+      'Audit-2 P1-1: 慢加载取消与 epoch 隔离（A 慢加载切未绑定/已绑定 C、切回 A 续聊、未绑定间草稿清空、未就绪禁用发送）'
+    );
 
     // =========================================================================
     // 6. Audit-1 P1-3: Out-of-Order PDF Loading (Slow 1-Page A [600ms] vs Fast 3-Page C [80ms])
@@ -867,7 +910,9 @@ async function runAllSuites() {
     assert.ok(outOfOrderPdfSnap.firstPageText.includes('paper C page 1 body'));
     assert.ok(outOfOrderPdfSnap.noteVal.includes(paperC.title));
     assert.equal(isolatedClipboard.getState().fileHistory.pop(), pdfCPath);
-    report.passed.push('Audit-1 P1-3: 慢速 PDF 乱序晚返回被销毁隔离，标题/页数/正文/笔记/整篇发送文件完全一致');
+    report.passed.push(
+      'Audit-1 P1-3: 慢速 PDF 乱序晚返回被销毁隔离，标题/页数/正文/笔记/整篇发送文件完全一致'
+    );
 
     // =========================================================================
     // 7. Audit-1 P1-4, P2-3, P2-6 & Real Corrupted WAL Library Refresh Warning Rendering
@@ -901,10 +946,7 @@ async function runAllSuites() {
     aiManager.navigate(`${aiSrv.baseUrl}/login-no-input`);
     await aiManager._waitForViewReady('chatgpt', 5000);
     isolatedClipboard.writeText('DO_NOT_CLOBBER_CLIPBOARD');
-    await assert.rejects(
-      aiManager.pasteTextToAi('ABORT_ME'),
-      /登录或非对话页面/
-    );
+    await assert.rejects(aiManager.pasteTextToAi('ABORT_ME'), /登录或非对话页面/);
     assert.equal(isolatedClipboard.readText(), 'DO_NOT_CLOBBER_CLIPBOARD');
 
     aiManager.navigate(`${aiSrv.baseUrl}/no-input-page`);
@@ -957,9 +999,15 @@ async function runAllSuites() {
       })()`);
       if (walUiRendered.visible) break;
     }
-    assert.equal(walUiRendered.visible, true, 'Real corrupted WAL must render warning banner via production refresh pipeline');
+    assert.equal(
+      walUiRendered.visible,
+      true,
+      'Real corrupted WAL must render warning banner via production refresh pipeline'
+    );
     assert.match(walUiRendered.text, /WAL/);
-    report.passed.push('Audit-1 P1-4, P2-1, P2-3, P2-6: 会话解绑/后台隔离、缺失输入框保护、有效拖拽图标及真实损坏 WAL 告警渲染');
+    report.passed.push(
+      'Audit-1 P1-4, P2-1, P2-3, P2-6: 会话解绑/后台隔离、缺失输入框保护、有效拖拽图标及真实损坏 WAL 告警渲染'
+    );
 
     // =========================================================================
     // 8. Audit-1 P2-4 & P2-5: 1520px @ 200% Zoom Left Edge, 1024px Narrow Window, & Page/Custom Zoom Persistence
@@ -1006,7 +1054,9 @@ async function runAllSuites() {
       };
     })()`);
     assert.ok(Math.round(narrow1024.rightEdge) <= narrow1024.winW);
-    assert.ok(narrow1024.btnLeft >= narrow1024.centerLeft && narrow1024.btnRight <= narrow1024.centerRight);
+    assert.ok(
+      narrow1024.btnLeft >= narrow1024.centerLeft && narrow1024.btnRight <= narrow1024.centerRight
+    );
 
     // Jump to Page 3 + click zoom-out (2.0 -> 1.8) -> switch to A -> reopen C
     await wc.executeJavaScript(`(async () => {
@@ -1033,7 +1083,9 @@ async function runAllSuites() {
     assert.equal(restoredProgress.page, 3);
     assert.equal(restoredProgress.scale, '1.8');
     assert.equal(restoredProgress.selectVal, '1.8');
-    report.passed.push('Audit-1 P2-4 & P2-5: 200% 缩放左边缘可滚回、1024px 窄窗口零溢出、跳页与自定义加减缩放持久化');
+    report.passed.push(
+      'Audit-1 P2-4 & P2-5: 200% 缩放左边缘可滚回、1024px 窄窗口零溢出、跳页与自定义加减缩放持久化'
+    );
 
     // =========================================================================
     // 8B (Suite 9/10). Audit-3 (1.1.1 Re-Audit) Full Verification:
@@ -1068,9 +1120,21 @@ async function runAllSuites() {
       retryVisible: !document.getElementById('btn-retry-bound-session').classList.contains('hidden'),
       switchNewVisible: !document.getElementById('btn-switch-new-session').classList.contains('hidden'),
     })`);
-    assert.equal(goneStateSnap.contextReady, false, '302 redirect from bound thread to /app must NOT be contextReady');
-    assert.equal(goneStateSnap.boundInvalid, true, '302 redirect from bound thread to /app must flag boundSessionInvalid');
-    assert.equal(goneStateSnap.sendDisabled, true, 'Send PDF button must stay disabled when bound thread fell back to home');
+    assert.equal(
+      goneStateSnap.contextReady,
+      false,
+      '302 redirect from bound thread to /app must NOT be contextReady'
+    );
+    assert.equal(
+      goneStateSnap.boundInvalid,
+      true,
+      '302 redirect from bound thread to /app must flag boundSessionInvalid'
+    );
+    assert.equal(
+      goneStateSnap.sendDisabled,
+      true,
+      'Send PDF button must stay disabled when bound thread fell back to home'
+    );
     assert.equal(goneStateSnap.retryVisible, true);
     assert.equal(goneStateSnap.switchNewVisible, true);
 
@@ -1131,9 +1195,15 @@ async function runAllSuites() {
     const bindBtnDisabledMidSwitch = await wc.executeJavaScript(
       `document.getElementById('btn-bind-session').disabled`
     );
-    assert.equal(bindBtnDisabledMidSwitch, true, '#btn-bind-session must be disabled during paper switch load');
+    assert.equal(
+      bindBtnDisabledMidSwitch,
+      true,
+      '#btn-bind-session must be disabled during paper switch load'
+    );
     await assert.rejects(
-      wc.executeJavaScript(`window.scholarDock.bindCurrentAiUrl({ paperId: ${JSON.stringify(paperB.id)} })`)
+      wc.executeJavaScript(
+        `window.scholarDock.bindCurrentAiUrl({ paperId: ${JSON.stringify(paperB.id)} })`
+      )
     );
     await sleep(620);
     hooks.httpDelayMsByPath.delete('/app');
@@ -1196,7 +1266,11 @@ async function runAllSuites() {
       retryBtnVisible: !document.getElementById('btn-retry-screenshot-note').classList.contains('hidden'),
     })`);
     assert.match(noteErrUi.statusText, /截图入笔记失败/);
-    assert.equal(noteErrUi.retryBtnVisible, true, 'Retry local screenshot save button must appear on noteError');
+    assert.equal(
+      noteErrUi.retryBtnVisible,
+      true,
+      'Retry local screenshot save button must appear on noteError'
+    );
 
     // Remove regular file blocker, restore assets dir if backed up, and click `#btn-retry-screenshot-note`
     fs.unlinkSync(assetsBlockerFile);
@@ -1258,7 +1332,11 @@ async function runAllSuites() {
       status: document.getElementById('note-save-status').textContent,
     })`);
     assert.equal(lockedOnReloadErr.disabled, true, 'Editor must lock read-only on reload failure');
-    assert.equal(lockedOnReloadErr.val, '', 'Old note text must not stay editable after failed dir switch');
+    assert.equal(
+      lockedOnReloadErr.val,
+      '',
+      'Old note text must not stay editable after failed dir switch'
+    );
     assert.match(lockedOnReloadErr.status, /加载失败/);
     storage.loadOrInitNote = origLoadOrInit;
 
@@ -1275,7 +1353,9 @@ async function runAllSuites() {
     );
     await aiManager._waitForViewReady('gemini', 5000);
     await sleep(100);
-    report.passed.push('Audit-3 (1.1.1 复审): 失效绑定拦截/同线程查询参数重定向、切换中禁绑、同篇草稿保留、截图写笔记失败单重试、渲染零未处理拒绝、重载失败只读锁定');
+    report.passed.push(
+      'Audit-3 (1.1.1 复审): 失效绑定拦截/同线程查询参数重定向、切换中禁绑、同篇草稿保留、截图写笔记失败单重试、渲染零未处理拒绝、重载失败只读锁定'
+    );
 
     // =========================================================================
     // 8C (Suite 10/11). Audit-4 (1.1.2 第四轮审查) Additional Edge Cases:
@@ -1359,7 +1439,11 @@ async function runAllSuites() {
       })`);
       assert.equal(unlockedAfterSaveErr.isSaving, false);
       assert.equal(unlockedAfterSaveErr.isSwitching, false);
-      assert.equal(unlockedAfterSaveErr.editorDisabled, false, 'Editor must unlock on settings save failure');
+      assert.equal(
+        unlockedAfterSaveErr.editorDisabled,
+        false,
+        'Editor must unlock on settings save failure'
+      );
       assert.equal(unlockedAfterSaveErr.saveBtnDisabled, false);
       assert.equal(unlockedAfterSaveErr.cancelBtnDisabled, false);
       assert.equal(unlockedAfterSaveErr.notesDir, notesDirThird);
@@ -1369,7 +1453,9 @@ async function runAllSuites() {
     } finally {
       storage.changeNotesDirectory = origChangeNotesDir;
     }
-    report.passed.push('Audit-4 (1.1.2 第四轮审查补充): 未绑定首页中途切入新线程阻断说明文字串会话且保留本地笔记、目录切换异常返回完整解锁');
+    report.passed.push(
+      'Audit-4 (1.1.2 第四轮审查补充): 未绑定首页中途切入新线程阻断说明文字串会话且保留本地笔记、目录切换异常返回完整解锁'
+    );
 
     // =========================================================================
     // 8D (Suite 11/12). Audit-5 (1.1.3 第五轮审查) Additional Edge Cases:
@@ -1415,13 +1501,16 @@ async function runAllSuites() {
     })()`);
     await sleep(120);
 
-    const feedbackValAfterAbort = await aiManager.views
-      .get('gemini')
-      .webContents.executeJavaScript(`(() => {
+    const feedbackValAfterAbort = await aiManager.views.get('gemini').webContents
+      .executeJavaScript(`(() => {
         const fb = document.getElementById('feedback');
         return fb ? fb.value : null;
       })()`);
-    assert.equal(feedbackValAfterAbort, '', 'Caption must NEVER paste into #feedback when main composer vanished');
+    assert.equal(
+      feedbackValAfterAbort,
+      '',
+      'Caption must NEVER paste into #feedback when main composer vanished'
+    );
     assert.equal(
       isolatedClipboard.getState().kind,
       'image',
@@ -1511,7 +1600,9 @@ async function runAllSuites() {
       'Subsequent edit after cancel must preserve completed screenshot link without conflict'
     );
     assert.ok(noteCAfterCancelFlush.includes('AFTER_CANCEL_USER_EDIT'));
-    report.passed.push('Audit-5 (1.1.3 第五轮审查补充): 主输入框移除时阻断说明贴入其他文本框、等待期取消同步合并已落盘截图且无伪冲突');
+    report.passed.push(
+      'Audit-5 (1.1.3 第五轮审查补充): 主输入框移除时阻断说明贴入其他文本框、等待期取消同步合并已落盘截图且无伪冲突'
+    );
 
     // =========================================================================
     // 9. Audit-2 Static Gap 1: Close-Window Renderer Flush Timeout Blocks Silent Exit & Prompts User, Then Flushes on Retry/Close
@@ -1541,7 +1632,11 @@ async function runAllSuites() {
     await sleep(420);
 
     // Window MUST still be alive (NOT silently closed on timeout!) and timeout warning dialog MUST have been shown
-    assert.equal(mainWindow.isDestroyed(), false, 'Window must NOT close silently when renderer flush times out');
+    assert.equal(
+      mainWindow.isDestroyed(),
+      false,
+      'Window must NOT close silently when renderer flush times out'
+    );
     assert.equal(hooks.dialogCalls.length, 1, 'Timeout warning dialog must be presented to user');
     assert.match(hooks.dialogCalls[0].message, /超时/);
 
@@ -1570,8 +1665,14 @@ async function runAllSuites() {
       0,
       'Automated tests must never invoke OS system clipboard write methods'
     );
-    assert.equal(unhandledRejections.length, 0, `Expected 0 unhandledRejections, got: ${unhandledRejections.join('; ')}`);
-    report.passed.push('Audit-2 关窗超时与测试隔离: 渲染器刷盘超时阻断静默退出并弹窗确认，恢复后完整落盘且系统剪贴板零写入');
+    assert.equal(
+      unhandledRejections.length,
+      0,
+      `Expected 0 unhandledRejections, got: ${unhandledRejections.join('; ')}`
+    );
+    report.passed.push(
+      'Audit-2 关窗超时与测试隔离: 渲染器刷盘超时阻断静默退出并弹窗确认，恢复后完整落盘且系统剪贴板零写入'
+    );
 
     fs.writeFileSync(resultFile, JSON.stringify({ ok: true, report }, null, 2), 'utf8');
   } catch (err) {

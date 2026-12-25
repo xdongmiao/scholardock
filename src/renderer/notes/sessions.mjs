@@ -600,12 +600,26 @@ export function createNoteSessions({ state, api, el, showToast, renderNotePrevie
     const hasUnsavedErrorDraft = Boolean(
       existingDraft && existingDraft.dirty && existingDraft.notesDirEpoch === openDirEpoch
     );
+    const keepConflictSession = Boolean(
+      note.conflictCopyPath &&
+        (!existingDraft ||
+          (existingDraft.notesDirEpoch === openDirEpoch &&
+            (!existingDraft.conflictCopyPath ||
+              normalizePathForCompare(existingDraft.conflictCopyPath) ===
+                normalizePathForCompare(note.conflictCopyPath))))
+    );
     state.notePath = note.notePath;
 
-    let resolvedContent = hasUnsavedErrorDraft ? existingDraft.content : note.content;
+    let resolvedContent = hasUnsavedErrorDraft
+      ? existingDraft.content
+      : keepConflictSession
+        ? note.content
+        : note.content;
     const initialBaseVer = hasUnsavedErrorDraft
-      ? existingDraft.baseDiskVersion || note.diskVersion || ''
-      : note.diskVersion || '';
+      ? existingDraft.baseDiskVersion || note.conflictCopyVersion || note.diskVersion || ''
+      : keepConflictSession
+        ? note.conflictCopyVersion || existingDraft.conflictCopyVersion || note.diskVersion || ''
+        : note.diskVersion || '';
     const drained = drainQueuedBlocksForNotePath(
       paper.id,
       note.notePath,
@@ -620,8 +634,19 @@ export function createNoteSessions({ state, api, el, showToast, renderNotePrevie
       notesDirEpoch: openDirEpoch,
       content: resolvedContent,
       baseDiskVersion: drained.diskVersion || note.diskVersion || '',
-      resetClean: !hasUnsavedErrorDraft,
+      resetClean: !hasUnsavedErrorDraft && !keepConflictSession,
     });
+    if (keepConflictSession && activeDraft) {
+      activeDraft.conflictCopyPath = note.conflictCopyPath;
+      activeDraft.conflictCopyVersion =
+        note.conflictCopyVersion || existingDraft?.conflictCopyVersion || '';
+      activeDraft.conflictMessage = existingDraft?.conflictMessage || '当前编辑的是外部修改后的冲突副本';
+      if (!hasUnsavedErrorDraft) {
+        activeDraft.content = resolvedContent;
+        activeDraft.dirty = false;
+        activeDraft.persistedRev = activeDraft.editRev;
+      }
+    }
     if (
       !hasUnsavedErrorDraft &&
       activeDraft &&
