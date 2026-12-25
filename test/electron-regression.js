@@ -146,16 +146,30 @@ function createIsolatedClipboardAdapter(hooks) {
 function startOfflineAiServer(hooks) {
   const server = http.createServer(async (req, res) => {
     const reqUrl = req.url || '/';
+    hooks.httpHitCountByPath.set(reqUrl, (hooks.httpHitCountByPath.get(reqUrl) || 0) + 1);
+
     const routeDelay = hooks.httpDelayMsByPath.get(reqUrl) || 0;
     if (routeDelay > 0) {
       await sleep(routeDelay);
     }
     if (res.writableEnded || res.destroyed) return;
 
-    if (reqUrl.startsWith('/login-no-input')) {
+    if (reqUrl === '/app/gone') {
+      res.writeHead(302, { Location: '/app' });
+      res.end();
+      return;
+    }
+
+    if (reqUrl === '/app/queryThread') {
+      res.writeHead(302, { Location: '/app/queryThread?hl=zh-CN&pli=1' });
+      res.end();
+      return;
+    }
+
+    if (reqUrl.startsWith('/login-no-input') || reqUrl.startsWith('/no-input-page')) {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(`<!DOCTYPE html><html><head><title>Sign In Required</title></head>
-        <body><h1>Please sign in</h1><button id="login-btn">Sign in</button></body></html>`);
+      res.end(`<!DOCTYPE html><html><head><title>No Input Page</title></head>
+        <body><h1>Page without prompt textarea</h1><button id="login-btn">Action</button></body></html>`);
       return;
     }
 
@@ -184,11 +198,21 @@ async function runAllSuites() {
   };
   process.on('unhandledRejection', onUnhandledRejection);
 
-  // Snapshot OS clipboard before starting so we can verify 0 side-effects (and restore if ever needed)
-  const initialOsClipboardText = osClipboard.readText();
+  // Guard OS clipboard write methods WITHOUT ever reading or writing/rolling back the user's real clipboard!
+  let osClipboardWriteCalls = 0;
+  const origOsClipFns = {};
+  for (const fnName of ['writeText', 'writeImage', 'writeBuffer', 'write', 'clear', 'writeHTML', 'writeRTF']) {
+    if (typeof osClipboard[fnName] === 'function') {
+      origOsClipFns[fnName] = osClipboard[fnName];
+      osClipboard[fnName] = () => {
+        osClipboardWriteCalls += 1;
+      };
+    }
+  }
 
   const hooks = {
     httpDelayMsByPath: new Map(),
+    httpHitCountByPath: new Map(),
     pdfReadDelayMsByPath: new Map(),
     screenshotNoteSaveDelayMs: 0,
     screenshotSaveGate: null,
@@ -316,6 +340,13 @@ async function runAllSuites() {
     aiManager.init();
 
     const wc = mainWindow.webContents;
+    await wc.executeJavaScript(`(() => {
+      window.__rendererUnhandledRejections = [];
+      window.addEventListener('unhandledrejection', (ev) => {
+        const r = ev && ev.reason;
+        window.__rendererUnhandledRejections.push(r ? (r.stack || r.message || String(r)) : 'unknown');
+      });
+    })()`);
     for (let i = 0; i < 60; i++) {
       if (await wc.executeJavaScript('Boolean(window.__scholarDockReady)')) break;
       await sleep(50);
@@ -863,12 +894,20 @@ async function runAllSuites() {
       'chatgpt'
     );
 
-    // Missing input box aborts paste without mutating isolated clipboard
+    // Auth page & missing input box both abort paste without mutating isolated clipboard
     aiManager.navigate(`${aiSrv.baseUrl}/login-no-input`);
     await aiManager._waitForViewReady('chatgpt', 5000);
     isolatedClipboard.writeText('DO_NOT_CLOBBER_CLIPBOARD');
     await assert.rejects(
       aiManager.pasteTextToAi('ABORT_ME'),
+      /登录或非对话页面/
+    );
+    assert.equal(isolatedClipboard.readText(), 'DO_NOT_CLOBBER_CLIPBOARD');
+
+    aiManager.navigate(`${aiSrv.baseUrl}/no-input-page`);
+    await aiManager._waitForViewReady('chatgpt', 5000);
+    await assert.rejects(
+      aiManager.pasteTextToAi('ABORT_ME_NO_DOM_INPUT'),
       /未在右侧 AI 页面找到可用的对话输入框/
     );
     assert.equal(isolatedClipboard.readText(), 'DO_NOT_CLOBBER_CLIPBOARD');
@@ -994,6 +1033,248 @@ async function runAllSuites() {
     report.passed.push('Audit-1 P2-4 & P2-5: 200% 缩放左边缘可滚回、1024px 窄窗口零溢出、跳页与自定义加减缩放持久化');
 
     // =========================================================================
+    // 8B (Suite 9/10). Audit-3 (1.1.1 Re-Audit) Full Verification:
+    //    - P1-2: Bound `/app/gone` 302 -> `/app` stays not-ready & blocks PDF paste; `/app/queryThread` 302 -> `?hl=zh-CN` hits once & enables send
+    //    - P2-3: Slow home load disables `#btn-bind-session` & blocks binding old conversation to new paper
+    //    - Finding 6A: Re-selecting same unbound paper preserves unsent draft text on home page
+    //    - P2-5: Regular file blocking `assets` surfaces `noteError` + 1-click local-only retry without duplicate AI paste
+    //    - Finding 6B: Empty clipboard `#btn-capture-ai-reply` produces 0 renderer `unhandledrejection`
+    //    - P1-1 Reload Error: `reloadPaperNote` failure locks editor read-only so old text cannot overwrite new directory
+    // =========================================================================
+    await wc.executeJavaScript(
+      `document.querySelector('.provider-tab[data-provider="gemini"]').click()`
+    );
+    await aiManager._waitForViewReady('gemini', 5000);
+    await sleep(80);
+
+    // (a) Bound `/app/gone` -> 302 -> `/app`
+    const goneUrl = `${aiSrv.baseUrl}/app/gone`;
+    storage.bindSessionUrl(paperA.id, 'gemini', goneUrl);
+    const fileHistLenBeforeGone = isolatedClipboard.getState().fileHistory.length;
+
+    await wc.executeJavaScript(
+      `window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperA)})`
+    );
+    await aiManager._waitForViewReady('gemini', 5000);
+    await sleep(120);
+
+    const goneStateSnap = await wc.executeJavaScript(`({
+      contextReady: window.__scholarDockDebug.getState().aiState.contextReady,
+      boundInvalid: window.__scholarDockDebug.getState().aiState.boundSessionInvalid,
+      sendDisabled: document.getElementById('btn-send-full-pdf').disabled,
+      retryVisible: !document.getElementById('btn-retry-bound-session').classList.contains('hidden'),
+      switchNewVisible: !document.getElementById('btn-switch-new-session').classList.contains('hidden'),
+    })`);
+    assert.equal(goneStateSnap.contextReady, false, '302 redirect from bound thread to /app must NOT be contextReady');
+    assert.equal(goneStateSnap.boundInvalid, true, '302 redirect from bound thread to /app must flag boundSessionInvalid');
+    assert.equal(goneStateSnap.sendDisabled, true, 'Send PDF button must stay disabled when bound thread fell back to home');
+    assert.equal(goneStateSnap.retryVisible, true);
+    assert.equal(goneStateSnap.switchNewVisible, true);
+
+    // Direct IPC call to sendFullPdfToAi must ALSO reject without writing PDF to clipboard!
+    await assert.rejects(
+      wc.executeJavaScript(
+        `window.scholarDock.sendFullPdfToAi({ pdfPath: ${JSON.stringify(pdfAPath)}, paperId: ${JSON.stringify(paperA.id)}, expectedProvider: 'gemini' })`
+      )
+    );
+    assert.equal(
+      isolatedClipboard.getState().fileHistory.length,
+      fileHistLenBeforeGone,
+      'Blocked paste on invalid bound session must NOT touch clipboard'
+    );
+
+    // Clicking "改用新会话" clears stale binding and makes blank home ready
+    await wc.executeJavaScript(`document.getElementById('btn-switch-new-session').click()`);
+    await aiManager._waitForViewReady('gemini', 5000);
+    await sleep(120);
+    assert.equal(storage.getBinding(paperA.id).sessions.gemini, undefined);
+    assert.equal(
+      await wc.executeJavaScript(`!document.getElementById('btn-send-full-pdf').disabled`),
+      true
+    );
+
+    // (b) Same-thread query-parameter redirect: `/app/queryThread` -> 302 -> `/app/queryThread?hl=zh-CN&pli=1`
+    hooks.httpHitCountByPath.set('/app/queryThread', 0);
+    const queryThreadUrl = `${aiSrv.baseUrl}/app/queryThread`;
+    storage.bindSessionUrl(paperA.id, 'gemini', queryThreadUrl);
+    await wc.executeJavaScript(
+      `window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperA)})`
+    );
+    await aiManager._waitForViewReady('gemini', 5000);
+    await sleep(120);
+
+    assert.equal(
+      hooks.httpHitCountByPath.get('/app/queryThread'),
+      1,
+      'Same-thread query-string redirect must hit /app/queryThread ONCE without reload loop'
+    );
+    const queryRedirectSnap = await wc.executeJavaScript(`({
+      contextReady: window.__scholarDockDebug.getState().aiState.contextReady,
+      boundInvalid: window.__scholarDockDebug.getState().aiState.boundSessionInvalid,
+      sendEnabled: !document.getElementById('btn-send-full-pdf').disabled,
+    })`);
+    assert.equal(queryRedirectSnap.contextReady, true);
+    assert.equal(queryRedirectSnap.boundInvalid, false);
+    assert.equal(queryRedirectSnap.sendEnabled, true);
+
+    // (c) Audit-3 P2-3: Manual bind button disabled & IPC blocked while switching to unbound Paper B (slow 600ms /app load)
+    storage.bindSessionUrl(paperB.id, 'gemini', null);
+    hooks.httpDelayMsByPath.set('/app', 600);
+    await wc.executeJavaScript(`(() => {
+      window.__openBWithSlowHome = window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperB)});
+    })()`);
+    await sleep(120);
+
+    const bindBtnDisabledMidSwitch = await wc.executeJavaScript(
+      `document.getElementById('btn-bind-session').disabled`
+    );
+    assert.equal(bindBtnDisabledMidSwitch, true, '#btn-bind-session must be disabled during paper switch load');
+    await assert.rejects(
+      wc.executeJavaScript(`window.scholarDock.bindCurrentAiUrl({ paperId: ${JSON.stringify(paperB.id)} })`)
+    );
+    await sleep(620);
+    hooks.httpDelayMsByPath.delete('/app');
+    await aiManager._waitForViewReady('gemini', 5000);
+    assert.equal(
+      storage.getBinding(paperB.id).sessions.gemini,
+      undefined,
+      'Previous conversation must NEVER be manually bound to new paper during slow home load'
+    );
+
+    // (d) Audit-3 Finding 6A: Unsent draft on unbound Paper B home page preserved on re-selecting same Paper B!
+    await aiManager.views.get('gemini').webContents.executeJavaScript(`(() => {
+      document.getElementById('prompt-textarea').value = 'KEEP_SAME_PAPER_DRAFT_123';
+    })()`);
+    await wc.executeJavaScript(
+      `window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperB)})`
+    );
+    await aiManager._waitForViewReady('gemini', 5000);
+    await sleep(100);
+    const preservedSamePaperDraft = await aiManager.views
+      .get('gemini')
+      .webContents.executeJavaScript(`document.getElementById('prompt-textarea').value`);
+    assert.equal(
+      preservedSamePaperDraft,
+      'KEEP_SAME_PAPER_DRAFT_123',
+      'Re-selecting same unbound paper must preserve unsent home-page draft'
+    );
+
+    // (e) Audit-3 P2-5: Regular file blocking `assets` -> AI paste succeeds, noteError surfaced, 1-click retry saves local note ONLY!
+    const assetsBlockerFile = path.join(notesDirThird, 'assets');
+    // Move existing `assets` directory temporarily if present, and place a regular file at `notesDirThird/assets`
+    const assetsBackupDir = path.join(tmpRoot, 'assets-backup-temp');
+    if (fs.existsSync(assetsBlockerFile)) {
+      fs.renameSync(assetsBlockerFile, assetsBackupDir);
+    }
+    fs.writeFileSync(assetsBlockerFile, 'REGULAR_FILE_BLOCKING_MKDIR', 'utf8');
+
+    const attBeforeBlock = await aiManager.views
+      .get('gemini')
+      .webContents.executeJavaScript(`document.querySelectorAll('[data-attachment]').length`);
+
+    await wc.executeJavaScript(`(() => {
+      const st = window.__scholarDockDebug.getState();
+      return window.__scholarDockDebug.dispatchScreenshotForPaper({
+        originPaper: { ...st.activePaper },
+        originOpenSeq: st.paperOpenSeq,
+        pageNum: 1,
+        dataUrl: ${JSON.stringify(onePxPng)},
+        alsoSaveToNote: true,
+      });
+    })()`);
+
+    const attAfterBlockedSave = await aiManager.views
+      .get('gemini')
+      .webContents.executeJavaScript(`document.querySelectorAll('[data-attachment]').length`);
+    assert.equal(attAfterBlockedSave, attBeforeBlock + 1, 'AI image paste must have succeeded');
+
+    const noteErrUi = await wc.executeJavaScript(`({
+      statusText: document.getElementById('note-save-status').textContent,
+      retryBtnVisible: !document.getElementById('btn-retry-screenshot-note').classList.contains('hidden'),
+    })`);
+    assert.match(noteErrUi.statusText, /截图入笔记失败/);
+    assert.equal(noteErrUi.retryBtnVisible, true, 'Retry local screenshot save button must appear on noteError');
+
+    // Remove regular file blocker, restore assets dir if backed up, and click `#btn-retry-screenshot-note`
+    fs.unlinkSync(assetsBlockerFile);
+    if (fs.existsSync(assetsBackupDir)) {
+      fs.renameSync(assetsBackupDir, assetsBlockerFile);
+    }
+
+    await wc.executeJavaScript(`document.getElementById('btn-retry-screenshot-note').click()`);
+    await sleep(160);
+
+    const attAfterLocalRetry = await aiManager.views
+      .get('gemini')
+      .webContents.executeJavaScript(`document.querySelectorAll('[data-attachment]').length`);
+    assert.equal(
+      attAfterLocalRetry,
+      attAfterBlockedSave,
+      'Retrying local note save must NOT re-paste image into AI chat'
+    );
+    const noteBAfterRetry = fs.readFileSync(storage.resolveNotePath(paperB, notesDirThird), 'utf8');
+    assert.ok(noteBAfterRetry.includes('📸 截图摘录'), 'Local note must contain retried screenshot');
+    const retryHiddenAfterFix = await wc.executeJavaScript(
+      `document.getElementById('btn-retry-screenshot-note').classList.contains('hidden')`
+    );
+    assert.equal(retryHiddenAfterFix, true);
+
+    // (f) Audit-3 Finding 6B: Empty clipboard capture produces 0 renderer unhandledrejection
+    isolatedClipboard.writeText('');
+    await wc.executeJavaScript(`document.getElementById('btn-capture-ai-reply').click()`);
+    await sleep(120);
+    const rendererRejections = await wc.executeJavaScript(`window.__rendererUnhandledRejections`);
+    assert.deepEqual(
+      rendererRejections,
+      [],
+      'Empty clipboard capture must produce 0 renderer unhandledrejections'
+    );
+
+    // (g) Audit-3 P1-1 Reload Failure Lock: If `loadOrInitNote` fails on dir switch, editor locks read-only!
+    const notesDirBroken = path.join(tmpRoot, 'notes-broken-reload');
+    fs.mkdirSync(notesDirBroken, { recursive: true });
+    const origLoadOrInit = storage.loadOrInitNote.bind(storage);
+    let failOnce = true;
+    storage.loadOrInitNote = async (...args) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('SIMULATED_NEW_DIR_READ_FAILURE');
+      }
+      return origLoadOrInit(...args);
+    };
+    await wc.executeJavaScript(`(() => {
+      document.getElementById('btn-open-settings').click();
+      document.getElementById('cfg-notes-dir').value = ${JSON.stringify(notesDirBroken)};
+      document.getElementById('cfg-migrate-notes').checked = false;
+      document.getElementById('btn-save-settings').click();
+    })()`);
+    await sleep(220);
+    const lockedOnReloadErr = await wc.executeJavaScript(`({
+      disabled: document.getElementById('note-editor').disabled,
+      val: document.getElementById('note-editor').value,
+      status: document.getElementById('note-save-status').textContent,
+    })`);
+    assert.equal(lockedOnReloadErr.disabled, true, 'Editor must lock read-only on reload failure');
+    assert.equal(lockedOnReloadErr.val, '', 'Old note text must not stay editable after failed dir switch');
+    assert.match(lockedOnReloadErr.status, /加载失败/);
+    storage.loadOrInitNote = origLoadOrInit;
+
+    // Switch back cleanly to notesDirThird and open Paper C for Suite 9 close-window guard test
+    await wc.executeJavaScript(`(() => {
+      document.getElementById('btn-open-settings').click();
+      document.getElementById('cfg-notes-dir').value = ${JSON.stringify(notesDirThird)};
+      document.getElementById('cfg-migrate-notes').checked = false;
+      document.getElementById('btn-save-settings').click();
+    })()`);
+    await sleep(220);
+    await wc.executeJavaScript(
+      `window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperC)})`
+    );
+    await aiManager._waitForViewReady('gemini', 5000);
+    await sleep(100);
+    report.passed.push('Audit-3 (1.1.1 复审): 失效绑定拦截/同线程查询参数重定向、切换中禁绑、同篇草稿保留、截图写笔记失败单重试、渲染零未处理拒绝、重载失败只读锁定');
+
+    // =========================================================================
     // 9. Audit-2 Static Gap 1: Close-Window Renderer Flush Timeout Blocks Silent Exit & Prompts User, Then Flushes on Retry/Close
     // =========================================================================
     const noteCPathThird = storage.resolveNotePath(paperC, notesDirThird);
@@ -1034,6 +1315,8 @@ async function runAllSuites() {
       ed.value = ed.value + 'FINAL_CLEAN_CLOSE_FLUSH\\n';
       ed.dispatchEvent(new Event('input'));
     })()`);
+    const finalRendererRejections = await wc.executeJavaScript(`window.__rendererUnhandledRejections`);
+    assert.deepEqual(finalRendererRejections, []);
     mainWindow.close();
     await closedPromise;
     mainWindow = null;
@@ -1042,14 +1325,14 @@ async function runAllSuites() {
     assert.ok(finalDiskC.includes('CLOSE_TIMEOUT_GUARDED_DRAFT'));
     assert.ok(finalDiskC.includes('FINAL_CLEAN_CLOSE_FLUSH'));
 
-    // Verify OS clipboard remained 100% untouched throughout the entire test run
+    // Assert zero calls to OS system clipboard write APIs (without ever reading or rolling back OS clipboard!)
     assert.equal(
-      osClipboard.readText(),
-      initialOsClipboardText,
-      'OS system clipboard must not be polluted by automated tests'
+      osClipboardWriteCalls,
+      0,
+      'Automated tests must never invoke OS system clipboard write methods'
     );
     assert.equal(unhandledRejections.length, 0, `Expected 0 unhandledRejections, got: ${unhandledRejections.join('; ')}`);
-    report.passed.push('Audit-2 关窗超时与测试隔离: 渲染器刷盘超时阻断静默退出并弹窗确认，恢复后完整落盘且系统剪贴板零污染');
+    report.passed.push('Audit-2 关窗超时与测试隔离: 渲染器刷盘超时阻断静默退出并弹窗确认，恢复后完整落盘且系统剪贴板零写入');
 
     fs.writeFileSync(resultFile, JSON.stringify({ ok: true, report }, null, 2), 'utf8');
   } catch (err) {
@@ -1061,11 +1344,9 @@ async function runAllSuites() {
     fs.writeFileSync(resultFile, JSON.stringify({ ok: false, report }, null, 2), 'utf8');
   } finally {
     process.removeListener('unhandledRejection', onUnhandledRejection);
-    try {
-      if (osClipboard.readText() !== initialOsClipboardText) {
-        osClipboard.writeText(initialOsClipboardText);
-      }
-    } catch (_) {}
+    for (const [fnName, origFn] of Object.entries(origOsClipFns)) {
+      osClipboard[fnName] = origFn;
+    }
     try {
       if (aiManager) aiManager.destroy();
     } catch (_) {}

@@ -574,6 +574,26 @@ html, body {
   font-weight: 600;
 }
 
+.warn-sm-btn {
+  background: #b45309 !important;
+  color: #fffbeb !important;
+}
+.warn-sm-btn:hover {
+  background: #d97706 !important;
+}
+
+.bind-badge.invalid {
+  background: rgba(239, 68, 68, 0.16);
+  color: #fca5a5;
+  border: 1px solid rgba(248, 113, 113, 0.4);
+}
+
+.link-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+  text-decoration: none;
+}
+
 .notes-actions {
   display: flex;
   flex-wrap: wrap;

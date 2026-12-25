@@ -1,7 +1,7 @@
 {
   "name": "scholardock",
   "productName": "ScholarDock",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "Zotero 文献管理 + PDF 划词引用/框选截图阅读器 + 原生网页端 Gemini/ChatGPT 三栏学术工作台",
   "main": "src/main/main.js",
   "scripts": {

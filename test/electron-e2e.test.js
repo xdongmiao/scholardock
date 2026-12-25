@@ -5,9 +5,26 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 
-test('Full Hidden-Window Electron 33 Regression Suite (P1-1..5 & P2-1..6)', async () => {
+test('Standalone Directory-Switch Race Audit Script (check-notes-dir.cjs) returns PASS', () => {
+  const rootDir = path.resolve(__dirname, '..');
+  const scriptPath = path.join(rootDir, 'check-notes-dir.cjs');
+  const res = spawnSync(process.execPath, [scriptPath, rootDir], {
+    cwd: rootDir,
+    encoding: 'utf8',
+    timeout: 30000,
+    windowsHide: true,
+  });
+  assert.equal(res.status, 0, `check-notes-dir.cjs exited with ${res.status}:\n${res.stdout}\n${res.stderr}`);
+  const parsed = JSON.parse(res.stdout.trim());
+  assert.equal(parsed.status, 'PASS');
+  assert.equal(parsed.newDisk, 'NEW');
+  assert.equal(parsed.editor, 'NEW');
+  assert.equal(parsed.oldDisk, 'OLD');
+});
+
+test('Full Hidden-Window Electron 33 Regression Suite (P1-1..5 & P2-1..6 & 1.1.1 Re-Audit)', async () => {
   const electronBin = require('electron');
   const rootDir = path.resolve(__dirname, '..');
   const runnerScript = path.join(__dirname, 'electron-regression.js');
@@ -56,5 +73,5 @@ test('Full Hidden-Window Electron 33 Regression Suite (P1-1..5 & P2-1..6)', asyn
     );
   }
 
-  assert.equal(parsed.report.passed.length, 9);
+  assert.equal(parsed.report.passed.length, 10);
 });

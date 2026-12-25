@@ -321,17 +321,55 @@ function registerIpcHandlers(deps = {}) {
     return { ok: false };
   });
 
-  ipcMain.handle('ai:bind-current-url', async (_event, { paperId }) => {
+  ipcMain.handle('ai:bind-current-url', async (_event, payload = {}) => {
     const curAi = getAi();
+    const paperId = typeof payload === 'string' ? payload : payload.paperId;
     if (!curAi || !paperId) throw new Error('请先在左侧选择一篇文献');
-    return curAi.bindCurrentUrlToPaper(paperId);
+    return curAi.bindCurrentUrlToPaper(paperId, {
+      expectedProvider: payload && payload.expectedProvider,
+      expectedEpoch: payload && payload.expectedEpoch,
+    });
   });
 
-  ipcMain.handle('ai:unbind-url', async (_event, { paperId }) => {
+  ipcMain.handle('ai:unbind-url', async (_event, payload = {}) => {
     const curAi = getAi();
+    const paperId = typeof payload === 'string' ? payload : payload.paperId;
     if (!curAi || !paperId) return null;
-    return curAi.unbindPaperSession(paperId);
+    return curAi.unbindPaperSession(paperId, {
+      startNewChat: Boolean(payload && payload.startNewChat),
+    });
   });
+
+  ipcMain.handle('ai:retry-bound-url', async (_event, payload = {}) => {
+    const curAi = getAi();
+    const paperId = typeof payload === 'string' ? payload : payload.paperId;
+    if (!curAi) return null;
+    return curAi.retryBoundSession(paperId);
+  });
+
+  ipcMain.handle('note:save-screenshot-only', async (_event, { paper, page, dataUrl, expectedNotePath, expectedNotesDir }) => {
+      const curStore = getStore();
+      if (!paper || !paper.id) throw new Error('无效的文献对象');
+      if (onBeforeScreenshotNoteSave) {
+        await onBeforeScreenshotNoteSave(paper);
+      }
+      const savedImg = curStore.saveCroppedImageAsset(paper, dataUrl, page || 1, {
+        expectedNotePath,
+        expectedNotesDir,
+      });
+      const mdBlock = `#### 📸 截图摘录 ([P.${page || 1}](#page=${page || 1}))\n![P.${page || 1} 截图](${savedImg.relMarkdownPath})\n`;
+      const noteRes = await curStore.appendToNote(paper, mdBlock, {
+        expectedNotePath,
+        expectedNotesDir,
+      });
+      return {
+        ok: true,
+        noteSaved: true,
+        asset: savedImg,
+        noteRes,
+      };
+    }
+  );
 
   ipcMain.handle('ai:send-quote', async (_event, { paper, page, selectedText, mode, expectedProvider }) => {
     const curAi = getAi();
@@ -400,7 +438,9 @@ function registerIpcHandlers(deps = {}) {
       provider: (pasteRes && pasteRes.provider) || curAi.activeProvider,
       status: pasteRes ? pasteRes.status : 'aborted',
       confirmed: Boolean(pasteRes && pasteRes.confirmed),
+      pasteConfirmed: Boolean(pasteRes && pasteRes.confirmed),
       pasteError,
+      noteSaved: Boolean(noteRes),
       noteRes,
       noteError,
     };

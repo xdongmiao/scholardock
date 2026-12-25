@@ -121,41 +121,165 @@ function getPdfDragIcon() {
   return nativeImage.createFromBuffer(buildValidPdfDragIconBuffer());
 }
 
+const KNOWN_AUTH_HOSTS = [
+  'accounts.google.com',
+  'accounts.youtube.com',
+  'auth.openai.com',
+  'auth0.openai.com',
+  'login.microsoftonline.com',
+  'login.live.com',
+  'appleid.apple.com',
+  'challenges.cloudflare.com',
+];
+
+const MAX_NAV_ENFORCE_RETRIES = 1;
+
+/**
+ * Parse a URL into `(provider, origin, trustedOrigin, isAuthPage, isHome, threadId)`
+ * so conversation matching ignores benign query parameters (`?hl=zh-CN`, `?model=...`)
+ * while strictly distinguishing blank home pages, login redirects, and distinct thread IDs.
+ */
+function extractConversationIdentity(provider, rawUrl, providersMap = AI_PROVIDERS) {
+  const empty = {
+    valid: false,
+    provider,
+    origin: '',
+    trustedOrigin: false,
+    isAuthPage: false,
+    isHome: false,
+    threadId: null,
+  };
+  if (!rawUrl || typeof rawUrl !== 'string') return empty;
+
+  let u;
+  try {
+    u = new URL(rawUrl);
+  } catch (_) {
+    return empty;
+  }
+
+  if (u.protocol === 'data:' || u.protocol === 'about:') {
+    return empty;
+  }
+
+  const host = (u.hostname || '').toLowerCase();
+  const cleanPath = (u.pathname || '/').replace(/\/+$/, '') || '/';
+
+  const isExternalAuthHost = KNOWN_AUTH_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
+  const isAuthPath =
+    /^\/(?:u\/\d+\/)?(?:login|login-no-input|signin|sign-in|auth|oauth|checkpoint)(?:\/|$)/i.test(
+      cleanPath
+    );
+  const isAuthPage = isExternalAuthHost || isAuthPath;
+
+  const meta = (providersMap && providersMap[provider]) || AI_PROVIDERS[provider] || AI_PROVIDERS.gemini;
+  let configuredOrigin = '';
+  let configuredHomePath = '/';
+  try {
+    const hu = new URL(meta.homeUrl);
+    configuredOrigin = hu.origin.toLowerCase();
+    configuredHomePath = (hu.pathname || '/').replace(/\/+$/, '') || '/';
+  } catch (_) {}
+
+  const isLoopbackOrTest =
+    host === '127.0.0.1' || host === 'localhost' || u.protocol === 'scholardock-test:';
+
+  let isCanonicalProviderHost = false;
+  if (provider === 'gemini') {
+    isCanonicalProviderHost = host === 'gemini.google.com' || host.endsWith('.gemini.google.com');
+  } else if (provider === 'chatgpt') {
+    isCanonicalProviderHost =
+      host === 'chatgpt.com' ||
+      host.endsWith('.chatgpt.com') ||
+      host === 'chat.openai.com' ||
+      host.endsWith('.chat.openai.com');
+  } else if (provider === 'claude') {
+    isCanonicalProviderHost = host === 'claude.ai' || host.endsWith('.claude.ai');
+  }
+
+  const trustedOrigin =
+    !isExternalAuthHost &&
+    (u.origin.toLowerCase() === configuredOrigin || isCanonicalProviderHost || isLoopbackOrTest);
+
+  if (!trustedOrigin || isAuthPage) {
+    return {
+      valid: true,
+      provider,
+      origin: u.origin,
+      trustedOrigin: false,
+      isAuthPage,
+      isHome: false,
+      threadId: null,
+    };
+  }
+
+  let threadId = null;
+  const reservedSegments = new Set(['settings', 'updates', 'history', 'download', 'pricing', 'faq']);
+
+  if (provider === 'gemini' || isLoopbackOrTest) {
+    const appMatch = cleanPath.match(/^(?:\/u\/\d+)?\/app\/([A-Za-z0-9_-]{3,})$/);
+    const gemMatch = cleanPath.match(/^(?:\/u\/\d+)?\/gem\/([^/]+)\/([A-Za-z0-9_-]{3,})$/);
+    if (appMatch && !reservedSegments.has(appMatch[1].toLowerCase())) {
+      threadId = `app:${appMatch[1]}`;
+    } else if (gemMatch) {
+      threadId = `gem:${gemMatch[1]}:${gemMatch[2]}`;
+    }
+  }
+  if (!threadId && (provider === 'chatgpt' || isLoopbackOrTest)) {
+    const chatMatch = cleanPath.match(/^(?:\/g\/[^/]+)?\/c\/([A-Za-z0-9_-]{3,})$/);
+    if (chatMatch) {
+      threadId = `c:${chatMatch[1]}`;
+    }
+  }
+  if (!threadId && (provider === 'claude' || isLoopbackOrTest)) {
+    const claudeMatch = cleanPath.match(/^\/chat\/([A-Za-z0-9_-]{3,})$/);
+    if (claudeMatch) {
+      threadId = `chat:${claudeMatch[1]}`;
+    }
+  }
+
+  const isHome =
+    !threadId &&
+    (cleanPath === configuredHomePath ||
+      cleanPath === '/' ||
+      /^\/(?:u\/\d+\/)?app$/i.test(cleanPath) ||
+      cleanPath === '/new' ||
+      cleanPath === '/chats');
+
+  return {
+    valid: true,
+    provider,
+    origin: u.origin,
+    trustedOrigin: true,
+    isAuthPage: false,
+    isHome,
+    threadId,
+  };
+}
+
 /**
  * Determine whether a URL points to a specific saved conversation thread rather than a blank home page.
  */
-function isSpecificConversationUrl(provider, rawUrl) {
-  if (!rawUrl || typeof rawUrl !== 'string') return false;
-  try {
-    const u = new URL(rawUrl);
-    if (provider === 'gemini' && u.hostname.includes('gemini.google.com')) {
-      return (
-        /^\/app\/[a-zA-Z0-9_-]{5,}/.test(u.pathname) ||
-        /^\/gem\/[^/]+\/[a-zA-Z0-9_-]{5,}/.test(u.pathname)
-      );
-    }
-    if (
-      provider === 'chatgpt' &&
-      (u.hostname.includes('chatgpt.com') || u.hostname.includes('chat.openai.com'))
-    ) {
-      return /\/c\/[a-zA-Z0-9-]{8,}/.test(u.pathname);
-    }
-    if (provider === 'claude' && u.hostname.includes('claude.ai')) {
-      return /^\/chat\/[a-zA-Z0-9-]{8,}/.test(u.pathname);
-    }
-    if (
-      u.hostname === '127.0.0.1' ||
-      u.hostname === 'localhost' ||
-      u.protocol === 'scholardock-test:'
-    ) {
-      return (
-        /^\/app\/[a-zA-Z0-9_-]{4,}/.test(u.pathname) ||
-        /^\/c\/[a-zA-Z0-9_-]{4,}/.test(u.pathname) ||
-        /^\/chat\/[a-zA-Z0-9_-]{4,}/.test(u.pathname)
-      );
-    }
-  } catch (_) {}
-  return false;
+function isSpecificConversationUrl(provider, rawUrl, providersMap = AI_PROVIDERS) {
+  const id = extractConversationIdentity(provider, rawUrl, providersMap);
+  return Boolean(id.trustedOrigin && !id.isAuthPage && id.threadId);
+}
+
+/**
+ * Determine whether two URLs refer to the exact same specific conversation thread
+ * on a trusted origin for `provider` (tolerant to benign query-string additions such as `?hl=zh-CN`).
+ */
+function isSameConversationTarget(provider, actualUrl, expectedUrl, providersMap = AI_PROVIDERS) {
+  const a = extractConversationIdentity(provider, actualUrl, providersMap);
+  const b = extractConversationIdentity(provider, expectedUrl, providersMap);
+  return Boolean(
+    a.trustedOrigin &&
+      b.trustedOrigin &&
+      !a.isAuthPage &&
+      !b.isAuthPage &&
+      a.threadId &&
+      a.threadId === b.threadId
+  );
 }
 
 function normalizeComparableUrl(rawUrl) {
@@ -292,14 +416,34 @@ class AiWebViewManager {
         isTransitioning: false,
         pendingTargetUrl: '',
         transitionToken: 0,
-        activeLoad: null, // { token, targetUrl, paperId, epoch, provider, kind }
+        activeLoad: null, // { token, targetUrl, paperId, epoch, provider, kind, retryCount }
         confirmedContextEpoch: 0,
         confirmedPaperId: null,
+        boundSessionInvalid: false,
+        boundSessionExpectedUrl: '',
+        boundSessionActualUrl: '',
+        boundSessionReason: '',
         readyPromise: Promise.resolve(),
         resolveReady: null,
       });
     }
     return this.viewStates.get(provider);
+  }
+
+  _clearBoundSessionInvalid(st) {
+    if (!st) return;
+    st.boundSessionInvalid = false;
+    st.boundSessionExpectedUrl = '';
+    st.boundSessionActualUrl = '';
+    st.boundSessionReason = '';
+  }
+
+  _suppressionTokenForUrl(provider, rawUrl) {
+    const id = extractConversationIdentity(provider, rawUrl, this.providers);
+    if (id.trustedOrigin && id.threadId) {
+      return `${id.origin.toLowerCase()}#${id.threadId}`;
+    }
+    return normalizeComparableUrl(rawUrl);
   }
 
   _suppressKey(paperId, provider) {
@@ -308,7 +452,7 @@ class AiWebViewManager {
 
   _suppressUrlForPaper(paperId, provider, rawUrl) {
     if (!paperId || !provider || !rawUrl) return;
-    const norm = normalizeComparableUrl(rawUrl);
+    const norm = this._suppressionTokenForUrl(provider, rawUrl);
     if (!norm) return;
     const key = this._suppressKey(paperId, provider);
     if (!this.suppressedAutoBind.has(key)) {
@@ -325,7 +469,7 @@ class AiWebViewManager {
     if (!rawUrl) {
       set.clear();
     } else {
-      set.delete(normalizeComparableUrl(rawUrl));
+      set.delete(this._suppressionTokenForUrl(provider, rawUrl));
     }
   }
 
@@ -333,7 +477,7 @@ class AiWebViewManager {
     if (!paperId || !provider || !rawUrl) return false;
     const set = this.suppressedAutoBind.get(this._suppressKey(paperId, provider));
     if (!set) return false;
-    return set.has(normalizeComparableUrl(rawUrl));
+    return set.has(this._suppressionTokenForUrl(provider, rawUrl));
   }
 
   async applyProxyConfig() {
@@ -396,6 +540,7 @@ class AiWebViewManager {
       st.resolveReady = null;
       prevResolve();
     }
+    this._clearBoundSessionInvalid(st);
     st.transitionToken += 1;
     const token = st.transitionToken;
     st.isTransitioning = true;
@@ -407,6 +552,7 @@ class AiWebViewManager {
       epoch: metaContext.epoch !== undefined ? metaContext.epoch : this.paperContextEpoch,
       provider,
       kind: metaContext.kind || 'manual',
+      retryCount: Number(metaContext.retryCount || 0),
     };
 
     let resolver = null;
@@ -442,9 +588,109 @@ class AiWebViewManager {
     }
   }
 
+  /**
+   * Unified settlement & target verification for completed page loads (`did-stop-loading` & `loadURL().then()`):
+   * - `blank`: requires landing on a trusted non-auth blank home page (`!threadId`).
+   * - `bound`: requires hitting the exact `(trustedOrigin, threadId)` target (`isSameConversationTarget`,
+   *   allowing benign query-string redirects like `?hl=zh-CN` while flagging redirects back to `/app` or `/login`
+   *   as `boundSessionInvalid = true` with `contextReady = false`!).
+   */
+  _evaluateAndSettleLoad(provider, view, loadInfo, currentUrl) {
+    const st = this._ensureViewState(provider);
+    const token = loadInfo ? loadInfo.token : st.transitionToken;
+    if (loadInfo && st.transitionToken !== loadInfo.token) {
+      return;
+    }
+
+    const actualId = extractConversationIdentity(provider, currentUrl, this.providers);
+    const isCurrentEpoch = !loadInfo || loadInfo.epoch === this.paperContextEpoch;
+
+    if (loadInfo && loadInfo.kind === 'bound') {
+      const hitBoundTarget = isSameConversationTarget(
+        provider,
+        currentUrl,
+        loadInfo.targetUrl,
+        this.providers
+      );
+      this._markTransitionSettled(provider, token);
+      if (st.activeLoad && st.activeLoad.token === token) {
+        st.activeLoad = null;
+      }
+      if (isCurrentEpoch) {
+        if (hitBoundTarget) {
+          this._clearBoundSessionInvalid(st);
+          st.confirmedContextEpoch = this.paperContextEpoch;
+          st.confirmedPaperId = this.currentPaperId;
+        } else {
+          st.confirmedContextEpoch = -1;
+          st.confirmedPaperId = null;
+          st.boundSessionInvalid = true;
+          st.boundSessionExpectedUrl = loadInfo.targetUrl || '';
+          st.boundSessionActualUrl = currentUrl || '';
+          st.boundSessionReason =
+            actualId.isAuthPage || !actualId.trustedOrigin
+              ? 'auth-required'
+              : actualId.threadId
+              ? 'wrong-thread'
+              : 'redirected-home';
+        }
+      }
+      return;
+    }
+
+    if (loadInfo && loadInfo.kind === 'blank') {
+      const hitCleanBlank = Boolean(
+        actualId.trustedOrigin && !actualId.isAuthPage && !actualId.threadId
+      );
+      this._markTransitionSettled(provider, token);
+      if (st.activeLoad && st.activeLoad.token === token) {
+        st.activeLoad = null;
+      }
+      if (isCurrentEpoch && hitCleanBlank) {
+        this._clearBoundSessionInvalid(st);
+        st.confirmedContextEpoch = this.paperContextEpoch;
+        st.confirmedPaperId = this.currentPaperId;
+      } else if (isCurrentEpoch) {
+        st.confirmedContextEpoch = -1;
+        st.confirmedPaperId = null;
+      }
+      return;
+    }
+
+    // Manual or passive load
+    this._markTransitionSettled(provider, token);
+    if (loadInfo && st.activeLoad && st.activeLoad.token === token) {
+      st.activeLoad = null;
+    }
+    if (isCurrentEpoch) {
+      const cfg = this.storage.getConfig();
+      const boundUrl =
+        this.currentPaperId &&
+        this.storage.getBinding(this.currentPaperId).sessions &&
+        this.storage.getBinding(this.currentPaperId).sessions[provider];
+
+      if (
+        boundUrl &&
+        cfg.autoSwitchPaperSession !== false &&
+        !isSameConversationTarget(provider, currentUrl, boundUrl, this.providers)
+      ) {
+        st.confirmedContextEpoch = -1;
+        st.confirmedPaperId = null;
+        st.boundSessionInvalid = true;
+        st.boundSessionExpectedUrl = boundUrl;
+        st.boundSessionActualUrl = currentUrl || '';
+        st.boundSessionReason =
+          actualId.isAuthPage || !actualId.trustedOrigin ? 'auth-required' : 'redirected-home';
+      } else if (actualId.trustedOrigin && !actualId.isAuthPage) {
+        this._clearBoundSessionInvalid(st);
+        st.confirmedContextEpoch = this.paperContextEpoch;
+        st.confirmedPaperId = this.currentPaperId;
+      }
+    }
+  }
+
   _loadUrlTracked(provider, view, targetUrl, metaContext = {}) {
     if (!view || view.webContents.isDestroyed()) return;
-    // Always stop any stale in-flight navigation before starting the new target load
     if (view.webContents.isLoading()) {
       try {
         view.webContents.stop();
@@ -457,27 +703,12 @@ class AiWebViewManager {
         const st = this._ensureViewState(provider);
         if (st.transitionToken !== loadInfo.token || view.webContents.isDestroyed()) return;
         const currentUrl = view.webContents.getURL() || targetUrl;
-        const validForBlank =
-          loadInfo.kind !== 'blank' || !isSpecificConversationUrl(provider, currentUrl);
-        const validForBound =
-          loadInfo.kind !== 'bound' ||
-          normalizeComparableUrl(currentUrl) === normalizeComparableUrl(loadInfo.targetUrl) ||
-          !isSpecificConversationUrl(provider, currentUrl);
-
-        this._markTransitionSettled(provider, loadInfo.token);
-        if (st.activeLoad && st.activeLoad.token === loadInfo.token) {
-          st.activeLoad = null;
-        }
-        if (loadInfo.epoch === this.paperContextEpoch && validForBlank && validForBound) {
-          st.confirmedContextEpoch = this.paperContextEpoch;
-          st.confirmedPaperId = this.currentPaperId;
-        }
+        this._evaluateAndSettleLoad(provider, view, loadInfo, currentUrl);
         if (provider === this.activeProvider) {
           this.onStateChange(this._buildPublicState(provider, view));
         }
       })
       .catch(() => {
-        // Ignore ERR_ABORTED when superseded by a newer navigation; settle only if token still current
         this._markTransitionSettled(provider, loadInfo.token);
       });
   }
@@ -575,58 +806,69 @@ class AiWebViewManager {
       const isCommittedNavigation =
         eventType === 'did-navigate' || eventType === 'did-navigate-in-page';
 
-      // Guard 1: If a stale thread navigation somehow committed while we are transitioning to a blank or different target,
-      // reject it immediately and re-enforce the activeLoad target URL!
+      // Guard 1: If a stale DIFFERENT thread navigation committed while transitioning, suppress & re-enforce with strict retry cap.
+      // Same-thread query-parameter redirects (`isSameConversationTarget`) are accepted without re-requesting;
+      // server redirects from a bound thread back to home/login (`!isSpecificConversationUrl`) settle once into `boundSessionInvalid`.
       if (
         isCommittedNavigation &&
         st.isTransitioning &&
         activeLoad &&
         activeLoad.epoch === this.paperContextEpoch
       ) {
-        const expectedNorm = normalizeComparableUrl(activeLoad.targetUrl);
-        const actualNorm = normalizeComparableUrl(currentUrl);
         if (
           activeLoad.kind === 'blank' &&
-          expectedNorm &&
-          actualNorm !== expectedNorm &&
-          isSpecificConversationUrl(provider, currentUrl)
+          isSpecificConversationUrl(provider, currentUrl, this.providers)
         ) {
           this._suppressUrlForPaper(this.currentPaperId, provider, currentUrl);
-          this._loadUrlTracked(provider, view, activeLoad.targetUrl, activeLoad);
-          return;
+          if ((activeLoad.retryCount || 0) < MAX_NAV_ENFORCE_RETRIES) {
+            this._loadUrlTracked(provider, view, activeLoad.targetUrl, {
+              ...activeLoad,
+              retryCount: (activeLoad.retryCount || 0) + 1,
+            });
+            return;
+          }
         }
         if (
           activeLoad.kind === 'bound' &&
-          expectedNorm &&
-          actualNorm !== expectedNorm &&
-          isSpecificConversationUrl(provider, currentUrl)
+          !isSameConversationTarget(provider, currentUrl, activeLoad.targetUrl, this.providers) &&
+          isSpecificConversationUrl(provider, currentUrl, this.providers)
         ) {
           this._suppressUrlForPaper(this.currentPaperId, provider, currentUrl);
-          this._loadUrlTracked(provider, view, activeLoad.targetUrl, activeLoad);
-          return;
+          if ((activeLoad.retryCount || 0) < MAX_NAV_ENFORCE_RETRIES) {
+            this._loadUrlTracked(provider, view, activeLoad.targetUrl, {
+              ...activeLoad,
+              retryCount: (activeLoad.retryCount || 0) + 1,
+            });
+            return;
+          }
         }
       }
 
-      // Guard 2: Confirm context readiness ONLY when loading stops for the CURRENT paperContextEpoch on a matching page
+      // Guard 2: Unified settlement when loading stops
       if (eventType === 'did-stop-loading' && !view.webContents.isLoading()) {
         if (!activeLoad || activeLoad.epoch === this.paperContextEpoch) {
-          const validForBlank =
-            !activeLoad ||
-            activeLoad.kind !== 'blank' ||
-            !isSpecificConversationUrl(provider, currentUrl);
-          const validForBound =
-            !activeLoad ||
-            activeLoad.kind !== 'bound' ||
-            normalizeComparableUrl(currentUrl) === normalizeComparableUrl(activeLoad.targetUrl) ||
-            !isSpecificConversationUrl(provider, currentUrl);
+          this._evaluateAndSettleLoad(provider, view, activeLoad, currentUrl);
+        }
+      }
 
-          if (validForBlank && validForBound) {
-            const settleToken = activeLoad ? activeLoad.token : st.transitionToken;
-            this._markTransitionSettled(provider, settleToken);
-            st.activeLoad = null;
-            st.confirmedContextEpoch = this.paperContextEpoch;
-            st.confirmedPaperId = this.currentPaperId;
-          }
+      // Guard 3: If an already-settled bound paper navigates away (e.g. SPA redirect to home or login), invalidate readiness immediately
+      if (isCommittedNavigation && !st.isTransitioning && this.currentPaperId) {
+        const cfgCheck = this.storage.getConfig();
+        const bCheck = this.storage.getBinding(this.currentPaperId);
+        const boundCheckUrl = bCheck && bCheck.sessions && bCheck.sessions[provider];
+        if (
+          boundCheckUrl &&
+          cfgCheck.autoSwitchPaperSession !== false &&
+          !isSameConversationTarget(provider, currentUrl, boundCheckUrl, this.providers)
+        ) {
+          const liveId = extractConversationIdentity(provider, currentUrl, this.providers);
+          st.confirmedContextEpoch = -1;
+          st.confirmedPaperId = null;
+          st.boundSessionInvalid = true;
+          st.boundSessionExpectedUrl = boundCheckUrl;
+          st.boundSessionActualUrl = currentUrl;
+          st.boundSessionReason =
+            liveId.isAuthPage || !liveId.trustedOrigin ? 'auth-required' : 'redirected-home';
         }
       }
 
@@ -638,12 +880,6 @@ class AiWebViewManager {
       let autoBound = false;
       const cfg = this.storage.getConfig();
 
-      // Auto-bind ONLY when:
-      // 1) Foreground view committed a URL navigation (`did-navigate` / `did-navigate-in-page`)
-      // 2) No programmatic transition is in flight (`!st.isTransitioning`)
-      // 3) The current paper's blank/initial context for THIS exact `paperContextEpoch` was ALREADY confirmed ready
-      //    (prevents an older paper's slow navigation from ever binding to a newly selected paper!)
-      // 4) The committed URL is a specific thread and not suppressed for this paper.
       if (
         isCommittedNavigation &&
         !st.isTransitioning &&
@@ -651,7 +887,7 @@ class AiWebViewManager {
         st.confirmedContextEpoch === this.paperContextEpoch &&
         st.confirmedPaperId === this.currentPaperId &&
         cfg.autoBindNewSession &&
-        isSpecificConversationUrl(provider, currentUrl) &&
+        isSpecificConversationUrl(provider, currentUrl, this.providers) &&
         !this._isUrlSuppressedForPaper(this.currentPaperId, provider, currentUrl)
       ) {
         const binding = this.storage.getBinding(this.currentPaperId);
@@ -727,25 +963,53 @@ class AiWebViewManager {
     const st = this._ensureViewState(provider);
     const currentUrl = wc.getURL() || this._getMeta(provider).homeUrl;
     const isErrorPage = String(currentUrl || '').startsWith('data:text/html');
+    const liveId = extractConversationIdentity(provider, currentUrl, this.providers);
+
+    let boundMismatch = false;
+    let boundUrl = '';
+    if (this.currentPaperId) {
+      const binding = this.storage.getBinding(this.currentPaperId);
+      boundUrl = (binding && binding.sessions && binding.sessions[provider]) || '';
+      if (
+        boundUrl &&
+        this.storage.getConfig().autoSwitchPaperSession !== false &&
+        !isSameConversationTarget(provider, currentUrl, boundUrl, this.providers)
+      ) {
+        boundMismatch = true;
+      }
+    }
+
     const epochMatches =
       !this.currentPaperId ||
       (st.confirmedContextEpoch === this.paperContextEpoch &&
         st.confirmedPaperId === this.currentPaperId);
+    const isLoading = wc.isLoading() || st.isTransitioning;
+    const boundSessionInvalid = Boolean(
+      this.currentPaperId && !isLoading && (st.boundSessionInvalid || boundMismatch)
+    );
     const contextReady = Boolean(
-      !st.isTransitioning && !wc.isLoading() && !isErrorPage && epochMatches
+      !isLoading &&
+        !isErrorPage &&
+        liveId.trustedOrigin &&
+        !liveId.isAuthPage &&
+        !boundSessionInvalid &&
+        epochMatches
     );
 
     return {
       provider,
       url: currentUrl,
       title: wc.getTitle(),
-      isLoading: wc.isLoading() || st.isTransitioning,
+      isLoading,
       contextReady,
+      boundSessionInvalid,
+      boundSessionExpectedUrl: st.boundSessionExpectedUrl || boundUrl || '',
+      boundSessionReason: st.boundSessionReason || (boundMismatch ? 'redirected-home' : ''),
       paperContextEpoch: this.paperContextEpoch,
       confirmedPaperId: st.confirmedPaperId,
       canGoBack: wc.navigationHistory ? wc.navigationHistory.canGoBack() : wc.canGoBack(),
       canGoForward: wc.navigationHistory ? wc.navigationHistory.canGoForward() : wc.canGoForward(),
-      isSpecificThread: isSpecificConversationUrl(provider, currentUrl),
+      isSpecificThread: isSpecificConversationUrl(provider, currentUrl, this.providers),
       autoBound,
       paperId: this.currentPaperId,
     };
@@ -857,8 +1121,9 @@ class AiWebViewManager {
     for (const candidatePriorUrl of [existingUrl, pendingUrl]) {
       if (
         candidatePriorUrl &&
-        isSpecificConversationUrl(provider, candidatePriorUrl) &&
-        normalizeComparableUrl(candidatePriorUrl) !== normalizeComparableUrl(boundUrl || '')
+        isSpecificConversationUrl(provider, candidatePriorUrl, this.providers) &&
+        (!boundUrl ||
+          !isSameConversationTarget(provider, candidatePriorUrl, boundUrl, this.providers))
       ) {
         this._suppressUrlForPaper(paperId, provider, candidatePriorUrl);
       }
@@ -874,6 +1139,7 @@ class AiWebViewManager {
         this._cancelInFlightNavigation(provider, existingView);
       }
       if (existingView && !existingView.webContents.isLoading() && !st.isTransitioning) {
+        this._clearBoundSessionInvalid(st);
         st.confirmedContextEpoch = epoch;
         st.confirmedPaperId = paperId;
       }
@@ -900,9 +1166,11 @@ class AiWebViewManager {
       const settledOnBoundUrl =
         !st.isTransitioning &&
         !view.webContents.isLoading() &&
-        normalizeComparableUrl(view.webContents.getURL()) === normalizeComparableUrl(boundUrl);
+        !st.boundSessionInvalid &&
+        isSameConversationTarget(provider, view.webContents.getURL(), boundUrl, this.providers);
 
       if (settledOnBoundUrl) {
+        this._clearBoundSessionInvalid(st);
         st.confirmedContextEpoch = epoch;
         st.confirmedPaperId = paperId;
         this.onStateChange(this._buildPublicState(provider, view));
@@ -934,16 +1202,24 @@ class AiWebViewManager {
       return { switched: true, mode: 'blank', url: homeUrl, paperContextEpoch: epoch };
     }
 
+    // Re-selecting the SAME already-confirmed unbound paper preserves any unsent draft text/attachments on its blank home page,
+    // while switching between DIFFERENT papers (`prevPaperId !== paperId`) always reloads a clean blank home page.
+    const curIdentity = extractConversationIdentity(
+      provider,
+      view.webContents.getURL(),
+      this.providers
+    );
     const isSamePaperReconfirm =
       prevPaperId === paperId &&
-      reason === 'provider-switch' &&
       st.confirmedPaperId === paperId &&
       !st.isTransitioning &&
       !view.webContents.isLoading() &&
-      !isSpecificConversationUrl(provider, view.webContents.getURL()) &&
-      normalizeComparableUrl(view.webContents.getURL()) === normalizeComparableUrl(homeUrl);
+      curIdentity.trustedOrigin &&
+      !curIdentity.isAuthPage &&
+      !curIdentity.threadId;
 
     if (isSamePaperReconfirm) {
+      this._clearBoundSessionInvalid(st);
       st.confirmedContextEpoch = epoch;
       st.confirmedPaperId = paperId;
       this.onStateChange(this._buildPublicState(provider, view));
@@ -962,11 +1238,42 @@ class AiWebViewManager {
     return { switched: true, mode: 'blank', url: homeUrl, paperContextEpoch: epoch };
   }
 
-  bindCurrentUrlToPaper(paperId) {
+  bindCurrentUrlToPaper(paperId, options = {}) {
+    if (!paperId) {
+      throw new Error('请先在左侧选择一篇文献');
+    }
+    if (paperId !== this.currentPaperId) {
+      throw new Error('当前文献上下文正在切换中，请等待加载稳定后再绑定');
+    }
     const provider = this.activeProvider;
-    const url = this.getCurrentUrl();
+    if (options.expectedProvider && options.expectedProvider !== provider) {
+      throw new Error('AI 服务标签已切换，请重新确认当前对话后再绑定');
+    }
+    if (
+      options.expectedEpoch !== undefined &&
+      Number(options.expectedEpoch) !== this.paperContextEpoch
+    ) {
+      throw new Error('文献会话上下文已更新，请等待页面就绪后再绑定');
+    }
+
+    const view = this.views.get(provider);
+    const st = this._ensureViewState(provider);
+    if (!view || view.webContents.isDestroyed() || st.isTransitioning || view.webContents.isLoading()) {
+      throw new Error('右侧页面正在加载或切换中，无法将未就绪页面绑定给当前文献');
+    }
+    if (st.confirmedContextEpoch !== this.paperContextEpoch || st.confirmedPaperId !== paperId) {
+      throw new Error('右侧页面尚未与当前文献确认同步，无法绑定上一篇残留对话');
+    }
+
+    const url = view.webContents.getURL();
+    if (!isSpecificConversationUrl(provider, url, this.providers)) {
+      throw new Error('当前页面是空白对话首页或登录页，请先发送一条消息生成具体对话链接后再绑定');
+    }
+
     this._clearSuppressedUrlForPaper(paperId, provider, url);
+    this._clearBoundSessionInvalid(st);
     const binding = this.storage.bindSessionUrl(paperId, provider, url);
+    this.onStateChange(this._buildPublicState(provider, view));
     return {
       binding,
       allBindings: this.storage.getAllBindings(),
@@ -975,25 +1282,65 @@ class AiWebViewManager {
     };
   }
 
-  unbindPaperSession(paperId) {
+  unbindPaperSession(paperId, { startNewChat = false } = {}) {
     const provider = this.activeProvider;
     const prevBinding = this.storage.getBinding(paperId);
     const prevBoundUrl = prevBinding && prevBinding.sessions && prevBinding.sessions[provider];
     const currentUrl = this.getCurrentUrl();
+    const view = this.views.get(provider);
+    const st = this._ensureViewState(provider);
 
     if (prevBoundUrl) {
       this._suppressUrlForPaper(paperId, provider, prevBoundUrl);
     }
-    if (currentUrl && isSpecificConversationUrl(provider, currentUrl)) {
+    if (currentUrl && isSpecificConversationUrl(provider, currentUrl, this.providers)) {
       this._suppressUrlForPaper(paperId, provider, currentUrl);
     }
 
     const binding = this.storage.bindSessionUrl(paperId, provider, null);
+    this._clearBoundSessionInvalid(st);
+
+    if (view && !view.webContents.isDestroyed() && paperId === this.currentPaperId) {
+      if (startNewChat) {
+        this.navigate('new-chat');
+      } else {
+        const curId = extractConversationIdentity(provider, currentUrl, this.providers);
+        if (
+          !st.isTransitioning &&
+          !view.webContents.isLoading() &&
+          curId.trustedOrigin &&
+          !curId.isAuthPage
+        ) {
+          st.confirmedContextEpoch = this.paperContextEpoch;
+          st.confirmedPaperId = paperId;
+        }
+        this.onStateChange(this._buildPublicState(provider, view));
+      }
+    }
+
     return {
       binding,
       allBindings: this.storage.getAllBindings(),
       provider,
     };
+  }
+
+  retryBoundSession(paperId = this.currentPaperId) {
+    const targetPaperId = paperId || this.currentPaperId;
+    if (!targetPaperId) return null;
+    const provider = this.activeProvider;
+    const binding = this.storage.getBinding(targetPaperId);
+    const boundUrl = binding && binding.sessions && binding.sessions[provider];
+    if (!boundUrl) return null;
+    const view = this._getOrCreateView(provider);
+    this._cancelInFlightNavigation(provider, view);
+    this._loadUrlTracked(provider, view, boundUrl, {
+      paperId: this.currentPaperId,
+      epoch: this.paperContextEpoch,
+      kind: 'bound',
+    });
+    this.onStateChange(this._buildPublicState(provider, view));
+    return { url: boundUrl, provider };
   }
 
   navigate(actionOrUrl) {
@@ -1050,6 +1397,36 @@ class AiWebViewManager {
     }
   }
 
+  _assertLivePageMatchesPaperBinding(provider, view) {
+    const st = this._ensureViewState(provider);
+    const wc = view.webContents;
+    const currentUrl = wc.getURL();
+    if (!currentUrl || currentUrl === 'about:blank' || currentUrl.startsWith('data:text/html')) {
+      throw new Error('右侧 AI 页面尚未就绪或连接异常，请等待页面加载完成后重试');
+    }
+
+    const liveId = extractConversationIdentity(provider, currentUrl, this.providers);
+    if (!liveId.trustedOrigin || liveId.isAuthPage) {
+      throw new Error('右侧 AI 页面处于登录或非对话页面，请先完成登录并进入对话界面后再发送');
+    }
+
+    if (st.boundSessionInvalid) {
+      throw new Error(
+        '已绑定的历史对话未能打开（已跳转回首页或登录页），请点击右侧「重试原对话」或「解绑 / 改用新会话」'
+      );
+    }
+
+    if (this.currentPaperId && this.storage.getConfig().autoSwitchPaperSession !== false) {
+      const binding = this.storage.getBinding(this.currentPaperId);
+      const boundUrl = binding && binding.sessions && binding.sessions[provider];
+      if (boundUrl && !isSameConversationTarget(provider, currentUrl, boundUrl, this.providers)) {
+        throw new Error(
+          '当前页面与本文献绑定的目标对话不一致（可能已退回首页或登录页），请重新打开原对话或解绑后改用新会话'
+        );
+      }
+    }
+  }
+
   async _prepareAndFocusPromptInput(provider, expectedContext = {}) {
     const callContext = {
       ...expectedContext,
@@ -1071,17 +1448,13 @@ class AiWebViewManager {
     if (st.isTransitioning || wc.isLoading()) {
       throw new Error('右侧目标对话仍在加载中，请等待页面就绪后重试');
     }
+    this._assertLivePageMatchesPaperBinding(provider, view);
     if (
       this.currentPaperId &&
       (st.confirmedContextEpoch !== this.paperContextEpoch ||
         st.confirmedPaperId !== this.currentPaperId)
     ) {
       throw new Error('右侧目标文献对话上下文尚未确认就绪，请稍候重试');
-    }
-
-    const currentUrl = wc.getURL();
-    if (!currentUrl || currentUrl === 'about:blank' || currentUrl.startsWith('data:text/html')) {
-      throw new Error('右侧 AI 页面尚未就绪或连接异常，请等待页面加载完成后重试');
     }
 
     wc.focus();
@@ -1167,6 +1540,7 @@ class AiWebViewManager {
 
     await new Promise((r) => setTimeout(r, 35));
     this._assertTargetContextMatches(callContext);
+    this._assertLivePageMatchesPaperBinding(provider, view);
     return { view, probe, callContext };
   }
 
@@ -1336,7 +1710,9 @@ class AiWebViewManager {
 module.exports = {
   AiWebViewManager,
   AI_PROVIDERS,
+  extractConversationIdentity,
   isSpecificConversationUrl,
+  isSameConversationTarget,
   normalizeComparableUrl,
   isAuthOrSameAppPopup,
   buildCleanChromeUserAgent,

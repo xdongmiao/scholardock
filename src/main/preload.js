@@ -30,14 +30,29 @@ contextBridge.exposeInMainWorld('scholarDock', {
     ipcRenderer.invoke('note:append', { paper, markdownBlock, options }),
   captureClipboardToNote: (paper, page, options) =>
     ipcRenderer.invoke('note:capture-clipboard', { paper, page, options }),
+  saveScreenshotToNoteOnly: (payload) =>
+    ipcRenderer.invoke('note:save-screenshot-only', payload),
 
   setAiBounds: (rect) => ipcRenderer.invoke('ai:set-bounds', rect),
   setAiVisible: (visible) => ipcRenderer.invoke('ai:set-visible', visible),
   switchAiProvider: (provider) => ipcRenderer.invoke('ai:switch-provider', provider),
   navigateAi: (actionOrUrl) => ipcRenderer.invoke('ai:navigate', actionOrUrl),
   openAiExternal: () => ipcRenderer.invoke('ai:open-external'),
-  bindCurrentAiUrl: (paperId) => ipcRenderer.invoke('ai:bind-current-url', { paperId }),
-  unbindAiUrl: (paperId) => ipcRenderer.invoke('ai:unbind-url', { paperId }),
+  bindCurrentAiUrl: (paperIdOrPayload) =>
+    ipcRenderer.invoke(
+      'ai:bind-current-url',
+      typeof paperIdOrPayload === 'string' ? { paperId: paperIdOrPayload } : paperIdOrPayload
+    ),
+  unbindAiUrl: (paperIdOrPayload) =>
+    ipcRenderer.invoke(
+      'ai:unbind-url',
+      typeof paperIdOrPayload === 'string' ? { paperId: paperIdOrPayload } : paperIdOrPayload
+    ),
+  retryBoundAiUrl: (paperIdOrPayload) =>
+    ipcRenderer.invoke(
+      'ai:retry-bound-url',
+      typeof paperIdOrPayload === 'string' ? { paperId: paperIdOrPayload } : paperIdOrPayload || {}
+    ),
 
   sendQuoteToAi: (payload) => ipcRenderer.invoke('ai:send-quote', payload),
   sendScreenshotToAi: (payload) => ipcRenderer.invoke('ai:send-screenshot', payload),

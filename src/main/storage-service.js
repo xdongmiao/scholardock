@@ -47,6 +47,62 @@ function normalizeDirKey(dirPath) {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
+function compareFileNames(a, b) {
+  const s1 = String(a || '');
+  const s2 = String(b || '');
+  return process.platform === 'win32' ? s1.toLowerCase() === s2.toLowerCase() : s1 === s2;
+}
+
+/**
+ * Fast 1KB header reader to extract YAML front matter identity (`paper_id`, `title`, `doi`)
+ * without loading entire large Markdown files.
+ */
+function readMarkdownFrontMatterIdentity(filePath) {
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(1024);
+    const bytesRead = fs.readSync(fd, buf, 0, 1024, 0);
+    if (bytesRead <= 0) return { hasFrontMatter: false, paperId: '', title: '', doi: '' };
+    const head = buf.subarray(0, bytesRead).toString('utf8').replace(/^\uFEFF/, '');
+    if (!/^---\r?\n/.test(head)) {
+      return { hasFrontMatter: false, paperId: '', title: '', doi: '' };
+    }
+    const endMatch = head.slice(4).match(/\r?\n---(?:\r?\n|$)/);
+    if (!endMatch) {
+      return { hasFrontMatter: false, paperId: '', title: '', doi: '' };
+    }
+    const yamlBlock = head.slice(4, 4 + endMatch.index);
+    const parseField = (fieldName) => {
+      const re = new RegExp(`^${fieldName}:\\s*(.+)$`, 'm');
+      const m = yamlBlock.match(re);
+      if (!m) return '';
+      let val = m[1].trim();
+      if (
+        (val.startsWith('"') && val.endsWith('"')) ||
+        (val.startsWith("'") && val.endsWith("'"))
+      ) {
+        val = val.slice(1, -1).replace(/\\"/g, '"');
+      }
+      return val.trim();
+    };
+    return {
+      hasFrontMatter: true,
+      paperId: parseField('paper_id'),
+      title: parseField('title'),
+      doi: parseField('doi'),
+    };
+  } catch (_) {
+    return { hasFrontMatter: false, paperId: '', title: '', doi: '' };
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch (_) {}
+    }
+  }
+}
+
 class StorageService {
   constructor({ userDataDir, defaultZoteroInfo, defaultDocumentsDir }) {
     this.userDataDir = userDataDir;
@@ -291,53 +347,143 @@ class StorageService {
     return false;
   }
 
-  _findVerifiedLegacyNoteInDir(paper, legacyBinding, targetDir, targetPaperId) {
-    if (!targetDir || !fs.existsSync(targetDir)) return null;
-    const dirKey = normalizeDirKey(targetDir);
-    const candidates = [];
+  /**
+   * Build a single-pass directory index for `targetDir` (`O(files)` once instead of `O(items * files)`):
+   * - `filesByLower`: lowerCaseName -> actualName (regular `.md` files only)
+   * - `unscopedByLowerKey`: lowerCaseKey -> actualName[] for legacy `*_KEY.md` (excluding `_L<num>_KEY.md`)
+   */
+  _buildDirectoryMarkdownIndex(targetDir) {
+    const filesByLower = new Map();
+    const unscopedByLowerKey = new Map();
+    if (!targetDir || !fs.existsSync(targetDir)) {
+      return { filesByLower, unscopedByLowerKey };
+    }
+    try {
+      const entries = fs.readdirSync(targetDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.md')) continue;
+        const name = entry.name;
+        filesByLower.set(name.toLowerCase(), name);
 
+        const stem = name.slice(0, -3);
+        const lastUnderscore = stem.lastIndexOf('_');
+        if (lastUnderscore <= 0) continue;
+        const keySuffix = stem.slice(lastUnderscore + 1);
+        if (!keySuffix) continue;
+        const prefixBeforeKey = stem.slice(0, lastUnderscore);
+        if (/_L\d+$/i.test(prefixBeforeKey)) continue;
+
+        const lowerKey = keySuffix.toLowerCase();
+        if (!unscopedByLowerKey.has(lowerKey)) {
+          unscopedByLowerKey.set(lowerKey, []);
+        }
+        unscopedByLowerKey.get(lowerKey).push(name);
+      }
+    } catch (_) {}
+    return { filesByLower, unscopedByLowerKey };
+  }
+
+  _verifyLegacyCandidateFile(
+    candPath,
+    paper,
+    { legacyBinding = null, hasLegacyBinding = false, dirKey, targetPaperId }
+  ) {
+    if (!candPath || !fs.existsSync(candPath)) return false;
+    try {
+      if (!fs.statSync(candPath).isFile()) return false;
+    } catch (_) {
+      return false;
+    }
+
+    const candDirKey = normalizeDirKey(path.dirname(candPath));
+    if (candDirKey !== dirKey) return false;
+
+    const baseName = path.basename(candPath);
+    if (this._isNoteFileClaimedByOtherPaper(dirKey, baseName, targetPaperId)) {
+      return false;
+    }
+
+    const legacyId = paper && paper.key ? `zotero:${paper.key}` : '';
+    const fm = readMarkdownFrontMatterIdentity(candPath);
+
+    // 1. Explicit front-matter paper_id check: hard veto if it belongs to ANY other paper!
+    if (fm.paperId) {
+      return fm.paperId === targetPaperId || (Boolean(legacyId) && fm.paperId === legacyId);
+    }
+
+    // 2. Without explicit `paper_id` in front matter, NEVER auto-claim unless an actual binding existed!
+    if (!hasLegacyBinding) {
+      return false;
+    }
+
+    // 3. With an actual prior binding, verify filename matches explicit `legacyBinding.noteFile`
+    //    or the deterministic 1.0.0 filename (`buildLegacy100NoteFileName`) or title stem + key suffix.
     if (legacyBinding && legacyBinding.noteFile) {
-      candidates.push(
-        path.isAbsolute(legacyBinding.noteFile)
-          ? legacyBinding.noteFile
-          : path.join(targetDir, legacyBinding.noteFile)
-      );
+      const legacyBase = path.basename(legacyBinding.noteFile);
+      if (compareFileNames(baseName, legacyBase)) {
+        return true;
+      }
     }
 
     if (paper) {
-      candidates.push(path.join(targetDir, buildLegacy100NoteFileName(paper)));
+      const expectedLegacyName = buildLegacy100NoteFileName(paper);
+      if (compareFileNames(baseName, expectedLegacyName)) {
+        return true;
+      }
+      const titleSlug = sanitizeFilename(paper.title || '', 24).toLowerCase();
+      if (titleSlug && titleSlug !== 'untitled' && titleSlug !== 'paper') {
+        if (baseName.toLowerCase().includes(titleSlug)) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  _findVerifiedLegacyNoteInDir(
+    paper,
+    legacyBinding,
+    targetDir,
+    targetPaperId,
+    { hasLegacyBinding = false, dirIndex = null } = {}
+  ) {
+    if (!targetDir || !fs.existsSync(targetDir)) return null;
+    const dirKey = normalizeDirKey(targetDir);
+    const index = dirIndex || this._buildDirectoryMarkdownIndex(targetDir);
+    const candidateNames = [];
+
+    if (legacyBinding && legacyBinding.noteFile) {
+      const lbBase = path.basename(legacyBinding.noteFile);
+      const hit = index.filesByLower.get(lbBase.toLowerCase());
+      if (hit) candidateNames.push(hit);
+    }
+
+    if (paper) {
+      const expected100 = buildLegacy100NoteFileName(paper);
+      const hit = index.filesByLower.get(expected100.toLowerCase());
+      if (hit && !candidateNames.includes(hit)) candidateNames.push(hit);
     }
 
     const rawKey = sanitizeFilename((paper && paper.key) || '', 16);
     if (rawKey) {
-      try {
-        const suffix = `_${rawKey}.md`;
-        const scopedPattern = new RegExp(`_L\\d+_${rawKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.md$`, 'i');
-        const matchesOnDisk = fs
-          .readdirSync(targetDir)
-          .filter(
-            (name) =>
-              (process.platform === 'win32'
-                ? name.toLowerCase().endsWith(suffix.toLowerCase())
-                : name.endsWith(suffix)) && !scopedPattern.test(name)
-          );
-        if (matchesOnDisk.length === 1) {
-          candidates.push(path.join(targetDir, matchesOnDisk[0]));
-        }
-      } catch (_) {}
+      const suffixMatches = index.unscopedByLowerKey.get(rawKey.toLowerCase()) || [];
+      if (suffixMatches.length === 1 && !candidateNames.includes(suffixMatches[0])) {
+        candidateNames.push(suffixMatches[0]);
+      }
     }
 
-    for (const cand of candidates) {
-      if (!cand || !fs.existsSync(cand)) continue;
-      try {
-        if (!fs.statSync(cand).isFile()) continue;
-      } catch (_) {
-        continue;
-      }
-      const candDirKey = normalizeDirKey(path.dirname(cand));
-      const baseName = path.basename(cand);
-      if (candDirKey === dirKey && !this._isNoteFileClaimedByOtherPaper(dirKey, baseName, targetPaperId)) {
-        return cand;
+    for (const fileName of candidateNames) {
+      const candPath = path.join(targetDir, fileName);
+      if (
+        this._verifyLegacyCandidateFile(candPath, paper, {
+          legacyBinding,
+          hasLegacyBinding,
+          dirKey,
+          targetPaperId,
+        })
+      ) {
+        return candPath;
       }
     }
     return null;
@@ -346,8 +492,8 @@ class StorageService {
   /**
    * Auto-migrate legacy 1.0.0 single-key bindings ("zotero:<KEY>") to library-scoped IDs
    * ("zotero:<libraryID>:<KEY>") ONLY when <KEY> uniquely matches a single item across all loaded libraries.
-   * Also migrates verified existing 1.0.0 note file mappings (including non-1 libraryIDs such as libraryID=3)
-   * while preserving existing target mappings if both files already exist.
+   * Builds at most ONE directory index per invocation (`O(1)` lookup per item) and checks front-matter `paper_id`
+   * so unrelated files sharing a suffix (`OtherTopic_UNIQUE01.md`) are NEVER falsely claimed.
    */
   migrateLegacyZoteroBindings(zoteroItems = []) {
     const byKey = new Map();
@@ -360,7 +506,15 @@ class StorageService {
     let changed = false;
     const activeDir = this.config.notesDir;
     const activeDirKey = normalizeDirKey(activeDir);
+    let dirIndex = null;
+    const getDirIndex = () => {
+      if (!dirIndex) {
+        dirIndex = this._buildDirectoryMarkdownIndex(activeDir);
+      }
+      return dirIndex;
+    };
 
+    // Pass 1: Migrate explicit `zotero:<KEY>` legacy binding records
     for (const bindingKey of Object.keys(this.bindings)) {
       const m = bindingKey.match(/^zotero:([^:]+)$/);
       if (!m) continue;
@@ -389,11 +543,10 @@ class StorageService {
         },
       };
 
-      // Verify whether targetId already has an existing mapped file in activeDir; if not, carry over verified legacy file
       const targetMapped = merged.noteFilesByDir[activeDirKey];
+      const targetMappedBase = targetMapped ? path.basename(targetMapped) : '';
       const targetMappedExists = Boolean(
-        targetMapped &&
-          fs.existsSync(path.isAbsolute(targetMapped) ? targetMapped : path.join(activeDir, targetMapped))
+        targetMappedBase && getDirIndex().filesByLower.has(targetMappedBase.toLowerCase())
       );
 
       if (!targetMappedExists) {
@@ -401,7 +554,8 @@ class StorageService {
           matchedItem,
           legacyBinding,
           activeDir,
-          targetId
+          targetId,
+          { hasLegacyBinding: true, dirIndex: getDirIndex() }
         );
         if (verifiedLegacyPath) {
           const baseName = path.basename(verifiedLegacyPath);
@@ -415,32 +569,43 @@ class StorageService {
       changed = true;
     }
 
-    // Second pass: if a unique-key item (even in libraryID != 1) has no note mapping yet,
-    // check if an unclaimed 1.0.0 note file already exists in activeDir so it seamlessly continues.
-    for (const [itemKey, matches] of byKey.entries()) {
-      if (matches.length !== 1) continue;
-      const item = matches[0];
-      const b = this.bindings[item.id];
-      const mapped = b && b.noteFilesByDir && b.noteFilesByDir[activeDirKey];
-      const mappedExists = Boolean(
-        mapped && fs.existsSync(path.isAbsolute(mapped) ? mapped : path.join(activeDir, mapped))
-      );
-      if (mappedExists) continue;
+    // Pass 2: Single-index lookup for orphaned 1.0.0 Markdown files that explicitly carry
+    // `paper_id: "zotero:<KEY>"` or `paper_id: "zotero:<lib>:<KEY>"` in front matter (zero extra readdirSync calls!)
+    const idx = getDirIndex();
+    if (idx.unscopedByLowerKey.size > 0) {
+      for (const [itemKey, matches] of byKey.entries()) {
+        if (matches.length !== 1) continue;
+        const rawKey = sanitizeFilename(itemKey, 16);
+        if (!rawKey || !idx.unscopedByLowerKey.has(rawKey.toLowerCase())) continue;
 
-      const verifiedLegacyPath = this._findVerifiedLegacyNoteInDir(item, b, activeDir, item.id);
-      if (verifiedLegacyPath) {
-        const baseName = path.basename(verifiedLegacyPath);
-        const prev = this.getBinding(item.id);
-        this.bindings[item.id] = {
-          ...prev,
-          unambiguousLegacyKey: true,
-          noteFile: baseName,
-          noteFilesByDir: {
-            ...(prev.noteFilesByDir || {}),
-            [activeDirKey]: baseName,
-          },
-        };
-        changed = true;
+        const item = matches[0];
+        const b = this.bindings[item.id];
+        const mapped = b && b.noteFilesByDir && b.noteFilesByDir[activeDirKey];
+        const mappedBase = mapped ? path.basename(mapped) : '';
+        if (mappedBase && idx.filesByLower.has(mappedBase.toLowerCase())) continue;
+
+        const hasPriorLegacyFlag = Boolean(b && b.unambiguousLegacyKey);
+        const verifiedLegacyPath = this._findVerifiedLegacyNoteInDir(
+          item,
+          b,
+          activeDir,
+          item.id,
+          { hasLegacyBinding: hasPriorLegacyFlag, dirIndex: idx }
+        );
+        if (verifiedLegacyPath) {
+          const baseName = path.basename(verifiedLegacyPath);
+          const prev = this.getBinding(item.id);
+          this.bindings[item.id] = {
+            ...prev,
+            unambiguousLegacyKey: true,
+            noteFile: baseName,
+            noteFilesByDir: {
+              ...(prev.noteFilesByDir || {}),
+              [activeDirKey]: baseName,
+            },
+          };
+          changed = true;
+        }
       }
     }
 
@@ -522,6 +687,53 @@ class StorageService {
 
   // --- Markdown Linked Notes per Paper ---
 
+  _validateExplicitNoteTarget(paper, explicitPath, explicitDir) {
+    if (explicitPath && explicitDir) {
+      const pathParentKey = normalizeDirKey(path.dirname(path.resolve(explicitPath)));
+      const expectedDirKey = normalizeDirKey(explicitDir);
+      if (pathParentKey !== expectedDirKey) {
+        throw new Error('目标笔记文件路径与所属笔记目录不一致，已阻断跨目录写入');
+      }
+    }
+
+    const effectiveDir =
+      explicitDir ||
+      (explicitPath ? path.dirname(path.resolve(explicitPath)) : this.config.notesDir);
+    const dirKey = normalizeDirKey(effectiveDir);
+
+    if (explicitPath) {
+      const resolvedPath = path.resolve(explicitPath);
+      const baseName = path.basename(resolvedPath);
+      if (this._isNoteFileClaimedByOtherPaper(dirKey, baseName, paper.id)) {
+        throw new Error('目标笔记文件已归属其他文献，已拒绝覆盖写入');
+      }
+      const binding = this.getBinding(paper.id);
+      const mappedInDir = binding.noteFilesByDir && binding.noteFilesByDir[dirKey];
+      if (mappedInDir && !compareFileNames(path.basename(mappedInDir), baseName)) {
+        throw new Error('目标笔记文件与当前文献在该目录下的映射不一致，已拒绝写入');
+      }
+      if (fs.existsSync(resolvedPath)) {
+        let isRegularFile = false;
+        try {
+          isRegularFile = fs.statSync(resolvedPath).isFile();
+        } catch (_) {}
+        if (isRegularFile) {
+          const fm = readMarkdownFrontMatterIdentity(resolvedPath);
+          const legacyId = paper && paper.key ? `zotero:${paper.key}` : '';
+          if (
+            fm.paperId &&
+            fm.paperId !== paper.id &&
+            !(legacyId && fm.paperId === legacyId)
+          ) {
+            throw new Error(`目标笔记文件归属文献 (${fm.paperId}) 与当前文献 (${paper.id}) 不一致，已拒绝写入`);
+          }
+        }
+      }
+    }
+
+    return effectiveDir;
+  }
+
   resolveNotePath(paper, targetNotesDir = this.config.notesDir) {
     const dirKey = normalizeDirKey(targetNotesDir);
     const binding = this.getBinding(paper.id);
@@ -532,7 +744,7 @@ class StorageService {
       if (fs.existsSync(candidate)) return candidate;
     }
 
-    // Legacy single noteFile compatibility: allowed for libraryID=1 OR any uniquely migrated non-1 library record
+    // Legacy single noteFile compatibility: allowed for local items, libraryID=1, or uniquely migrated non-1 library record
     if (
       binding.noteFile &&
       (binding.unambiguousLegacyKey || !paper.libraryID || Number(paper.libraryID) === 1)
@@ -541,9 +753,12 @@ class StorageService {
         ? binding.noteFile
         : path.join(targetNotesDir, binding.noteFile);
       if (
-        fs.existsSync(legacyCandidate) &&
-        normalizeDirKey(path.dirname(legacyCandidate)) === dirKey &&
-        !this._isNoteFileClaimedByOtherPaper(dirKey, path.basename(legacyCandidate), paper.id)
+        this._verifyLegacyCandidateFile(legacyCandidate, paper, {
+          legacyBinding: binding,
+          hasLegacyBinding: true,
+          dirKey,
+          targetPaperId: paper.id,
+        })
       ) {
         this.updateBinding(paper.id, {
           noteFilesByDir: { [dirKey]: path.basename(legacyCandidate) },
@@ -557,7 +772,8 @@ class StorageService {
         paper,
         binding,
         targetNotesDir,
-        paper.id
+        paper.id,
+        { hasLegacyBinding: true }
       );
       if (verifiedInTarget) {
         const baseName = path.basename(verifiedInTarget);
@@ -578,7 +794,18 @@ class StorageService {
       slug,
     ].filter(Boolean);
 
-    const fileName = `${parts.join('_')}.md`;
+    let fileName = `${parts.join('_')}.md`;
+    // If an existing file at `fileName` has conflicting front-matter `paper_id`, disambiguate instead of overwriting!
+    const defaultPath = path.join(targetNotesDir, fileName);
+    if (fs.existsSync(defaultPath)) {
+      const fm = readMarkdownFrontMatterIdentity(defaultPath);
+      const legacyId = paper && paper.key ? `zotero:${paper.key}` : '';
+      if (fm.paperId && fm.paperId !== paper.id && !(legacyId && fm.paperId === legacyId)) {
+        const idHash = crypto.createHash('sha1').update(String(paper.id)).digest('hex').slice(0, 6);
+        fileName = `${parts.join('_')}_${idHash}.md`;
+      }
+    }
+
     this.updateBinding(paper.id, {
       noteFile: fileName,
       noteFilesByDir: { [dirKey]: fileName },
@@ -637,7 +864,7 @@ class StorageService {
         ? path.resolve(String(options.expectedNotesDir).trim())
         : '';
     return this._enqueueNoteOp(paper.id, async () => {
-      const targetDir = explicitDir || (explicitPath ? path.dirname(explicitPath) : this.config.notesDir);
+      const targetDir = this._validateExplicitNoteTarget(paper, explicitPath, explicitDir);
       const notePath = explicitPath || this.resolveNotePath(paper, targetDir);
       ensureDir(path.dirname(notePath));
       await fsp.writeFile(notePath, String(content ?? ''), 'utf8');
@@ -657,7 +884,7 @@ class StorageService {
         ? path.resolve(String(options.expectedNotesDir).trim())
         : '';
     return this._enqueueNoteOp(paper.id, async () => {
-      const activeDir = explicitDir || (explicitPath ? path.dirname(explicitPath) : this.config.notesDir);
+      const activeDir = this._validateExplicitNoteTarget(paper, explicitPath, explicitDir);
       ensureDir(activeDir);
       const notePath = explicitPath || this.resolveNotePath(paper, activeDir);
       ensureDir(path.dirname(notePath));

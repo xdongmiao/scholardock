@@ -169,6 +169,13 @@
             <span id="note-save-status" class="note-save-status"></span>
           </div>
           <div class="notes-actions">
+            <button
+              id="btn-retry-screenshot-note"
+              class="primary-sm-btn warn-sm-btn hidden"
+              title="仅重试将上一次截图写入本地 Markdown 笔记（不会向右侧 AI 重复粘贴）"
+            >
+              ↻ 重试截图入笔记
+            </button>
             <label class="checkbox-inline" title="框选截图问 AI 时，同时将高清图存入当前 Markdown 笔记">
               <input id="chk-save-crop-note" type="checkbox" checked />
               <span>截图同步入笔记</span>
@@ -216,7 +223,9 @@
             <span id="session-bind-indicator" class="bind-badge unbound">⚪ 未绑定文献会话</span>
           </div>
           <div class="session-actions">
-            <button id="btn-bind-session" class="link-btn" title="将右侧当前对话 URL 绑定到左侧正在读的文献">绑定当前对话</button>
+            <button id="btn-retry-bound-session" class="link-btn hidden" title="重新尝试打开已绑定的历史对话链接">↻ 重试原对话</button>
+            <button id="btn-switch-new-session" class="link-btn hidden" title="解除失效的历史绑定并直接启用新空白对话">改用新会话</button>
+            <button id="btn-bind-session" class="link-btn" title="将右侧当前具体对话 URL 绑定到左侧正在读的文献" disabled>绑定当前对话</button>
             <button id="btn-unbind-session" class="link-btn hidden" title="解除本文献绑定的对话链接">解绑</button>
           </div>
         </div>

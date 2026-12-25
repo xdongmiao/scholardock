@@ -14,7 +14,9 @@ const {
 } = require('../src/main/zotero-service');
 const { StorageService } = require('../src/main/storage-service');
 const {
+  extractConversationIdentity,
   isSpecificConversationUrl,
+  isSameConversationTarget,
   isAuthOrSameAppPopup,
   buildCleanChromeUserAgent,
 } = require('../src/main/ai-bridge');
@@ -224,6 +226,41 @@ test('ai-bridge URL & User-Agent helpers enforce OAuth hygiene and accurate thre
   assert.equal(isAuthOrSameAppPopup('https://accounts.google.com/o/oauth2/v2/auth'), true);
   assert.equal(isAuthOrSameAppPopup('https://auth.openai.com/authorize'), true);
   assert.equal(isAuthOrSameAppPopup('https://arxiv.org/abs/1706.03762'), false);
+
+  // Thread ID matching tolerates query-parameter redirects while rejecting home/login/untrusted redirects
+  assert.equal(
+    isSameConversationTarget(
+      'gemini',
+      'https://gemini.google.com/app/4b8f9a1c2d3e?hl=zh-CN&pli=1',
+      'https://gemini.google.com/app/4b8f9a1c2d3e'
+    ),
+    true
+  );
+  assert.equal(
+    isSameConversationTarget(
+      'gemini',
+      'https://gemini.google.com/app',
+      'https://gemini.google.com/app/4b8f9a1c2d3e'
+    ),
+    false
+  );
+  assert.equal(
+    isSameConversationTarget(
+      'gemini',
+      'https://accounts.google.com/ServiceLogin',
+      'https://gemini.google.com/app/4b8f9a1c2d3e'
+    ),
+    false
+  );
+  assert.equal(
+    extractConversationIdentity('gemini', 'https://gemini.google.com/login').isAuthPage,
+    true
+  );
+  assert.equal(
+    extractConversationIdentity('gemini', 'https://evil.example.com/app/4b8f9a1c2d3e')
+      .trustedOrigin,
+    false
+  );
 
   const ua = buildCleanChromeUserAgent();
   assert.equal(ua.includes('Electron'), false);

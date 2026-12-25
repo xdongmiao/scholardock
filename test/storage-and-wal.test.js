@@ -228,6 +228,117 @@ test('StorageService isolates cross-library same-key items and only auto-migrate
   const a2 = storage.saveCroppedImageAsset(itemLib2, png, 1);
   assert.notEqual(path.dirname(a1.absPath), path.dirname(a2.absPath));
 
+  // Cross-directory & wrong-mapping target rejection in saveNote / appendToNote (Audit-3 P1-1 storage guard)
+  const wrongDir = path.join(tmpRoot, 'other-notes-dir');
+  fs.mkdirSync(wrongDir, { recursive: true });
+  await assert.rejects(
+    storage.saveNote(itemLib1, 'BLOCKED', {
+      expectedNotePath: n1.notePath,
+      expectedNotesDir: wrongDir,
+    }),
+    /目录不一致/
+  );
+  await assert.rejects(
+    storage.saveNote(itemLib1, 'BLOCKED', {
+      expectedNotePath: path.join(path.dirname(n1.notePath), 'WrongMappedName.md'),
+      expectedNotesDir: path.dirname(n1.notePath),
+    }),
+    /映射不一致/
+  );
+
+  // Audit-3 P2-4: Never claim `OtherTopic_NEWKEY01.md` without legacy binding or with conflicting front-matter `paper_id`!
+  const activeNotesDir = storage.getConfig().notesDir;
+  const foreignFile = path.join(activeNotesDir, 'OtherTopic_NEWKEY01.md');
+  const foreignOriginal = [
+    '---',
+    'paper_id: "local:FOREIGN_OWNER"',
+    'title: "Other Topic Entirely"',
+    '---',
+    '',
+    '# Other Topic Content',
+    '',
+  ].join('\n');
+  fs.writeFileSync(foreignFile, foreignOriginal, 'utf8');
+
+  const newZoteroEntry = {
+    id: 'zotero:1:NEWKEY01',
+    source: 'zotero',
+    libraryID: 1,
+    key: 'NEWKEY01',
+    title: 'Brand New Paper',
+    authors: ['Alice'],
+    year: '2026',
+  };
+  storage.migrateLegacyZoteroBindings([itemLib1, itemLib2, itemUnique, newZoteroEntry]);
+  const newEntryNote = await storage.loadOrInitNote(newZoteroEntry);
+  assert.notEqual(newEntryNote.notePath, foreignFile);
+  await storage.appendToNote(newZoteroEntry, 'NEW_PAPER_EXCERPT');
+  assert.equal(
+    fs.readFileSync(foreignFile, 'utf8'),
+    foreignOriginal,
+    'Foreign file sharing _NEWKEY01.md suffix must remain 100% untouched'
+  );
+
+  // Conversely, an orphaned 1.0.0 note whose front-matter explicitly carries `paper_id: "zotero:ORPHAN77"` IS adopted
+  const orphan100File = path.join(activeNotesDir, 'CustomTitle_ORPHAN77.md');
+  fs.writeFileSync(
+    orphan100File,
+    '---\npaper_id: "zotero:ORPHAN77"\ntitle: "Orphan Paper"\n---\n\nORPHAN_BODY_OK\n',
+    'utf8'
+  );
+  const orphanItem = {
+    id: 'zotero:4:ORPHAN77',
+    source: 'zotero',
+    libraryID: 4,
+    key: 'ORPHAN77',
+    title: 'Orphan Paper',
+    authors: [],
+    year: '2025',
+  };
+  storage.migrateLegacyZoteroBindings([orphanItem]);
+  const openedOrphan = await storage.loadOrInitNote(orphanItem);
+  assert.equal(openedOrphan.notePath, orphan100File);
+  assert.ok(openedOrphan.content.includes('ORPHAN_BODY_OK'));
+
+  // Audit-3 P2-4 Performance: 1,000 unmapped items + 501 .md files across 2 consecutive migrations -> at most 2 readdirSync calls!
+  const perfDir = path.join(tmpRoot, 'perf-notes');
+  fs.mkdirSync(perfDir, { recursive: true });
+  for (let i = 0; i < 501; i++) {
+    fs.writeFileSync(
+      path.join(perfDir, `UnrelatedNote_${String(i).padStart(4, '0')}.md`),
+      `---\npaper_id: "local:PERF_${i}"\n---\nbody\n`,
+      'utf8'
+    );
+  }
+  storage.updateConfig({ notesDir: perfDir });
+  const items1000 = Array.from({ length: 1000 }, (_, idx) => ({
+    id: `zotero:1:ITEM${String(idx).padStart(4, '0')}`,
+    source: 'zotero',
+    libraryID: 1,
+    key: `ITEM${String(idx).padStart(4, '0')}`,
+    title: `Bulk Paper ${idx}`,
+    authors: [],
+    year: '2026',
+  }));
+
+  let readdirCalls = 0;
+  const origReaddirSync = fs.readdirSync;
+  fs.readdirSync = function (...args) {
+    readdirCalls += 1;
+    return origReaddirSync.apply(this, args);
+  };
+  try {
+    storage.migrateLegacyZoteroBindings(items1000);
+    storage.migrateLegacyZoteroBindings(items1000);
+  } finally {
+    fs.readdirSync = origReaddirSync;
+  }
+  assert.equal(
+    readdirCalls,
+    2,
+    `Expected single directory index per migration pass (2 calls total), got ${readdirCalls}`
+  );
+
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 });
 
