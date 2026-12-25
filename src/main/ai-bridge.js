@@ -31,7 +31,6 @@ const AI_PROVIDERS = {
 
 const PARTITION_NAME = 'persist:scholardock-ai-web';
 
-// Precomputed CRC32 table for generating a 100% valid decodable PNG icon for native OS file drag
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256);
   for (let n = 0; n < 256; n++) {
@@ -64,9 +63,6 @@ function makePngChunk(typeAscii, dataBuf) {
 
 let cachedDragPngBuffer = null;
 
-/**
- * Build a spec-valid 24x24 RGBA PDF badge PNG buffer guaranteed to decode with `!nativeImage.isEmpty()`.
- */
 function buildValidPdfDragIconBuffer() {
   if (cachedDragPngBuffer) return cachedDragPngBuffer;
   const width = 24;
@@ -76,17 +72,11 @@ function buildValidPdfDragIconBuffer() {
 
   for (let y = 0; y < height; y++) {
     const rowOffset = y * stride;
-    raw[rowOffset] = 0; // Filter type 0 (None)
+    raw[rowOffset] = 0;
     for (let x = 0; x < width; x++) {
       const px = rowOffset + 1 + x * 4;
       const insideCard = x >= 3 && x <= 20 && y >= 2 && y <= 21;
-      if (!insideCard) {
-        raw[px] = 0;
-        raw[px + 1] = 0;
-        raw[px + 2] = 0;
-        raw[px + 3] = 0;
-        continue;
-      }
+      if (!insideCard) continue;
       const isBorder = x === 3 || x === 20 || y === 2 || y === 21;
       const isFold = x >= 15 && y <= 7;
       const isTextLine =
@@ -114,11 +104,8 @@ function buildValidPdfDragIconBuffer() {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8; // bit depth 8
-  ihdr[9] = 6; // color type 6 (RGBA)
-  ihdr[10] = 0;
-  ihdr[11] = 0;
-  ihdr[12] = 0;
+  ihdr[8] = 8;
+  ihdr[9] = 6;
 
   const compressed = zlib.deflateSync(raw);
   cachedDragPngBuffer = Buffer.concat([
@@ -156,7 +143,6 @@ function isSpecificConversationUrl(provider, rawUrl) {
     if (provider === 'claude' && u.hostname.includes('claude.ai')) {
       return /^\/chat\/[a-zA-Z0-9-]{8,}/.test(u.pathname);
     }
-    // Support local/offline synthetic test thread URLs when testing AiWebViewManager offline
     if (
       u.hostname === '127.0.0.1' ||
       u.hostname === 'localhost' ||
@@ -183,9 +169,6 @@ function normalizeComparableUrl(rawUrl) {
   }
 }
 
-/**
- * Check if a popup URL is an authentication / OAuth flow that must open inside the same persistent session.
- */
 function isAuthOrSameAppPopup(rawUrl) {
   try {
     const u = new URL(rawUrl);
@@ -209,9 +192,6 @@ function isAuthOrSameAppPopup(rawUrl) {
   }
 }
 
-/**
- * Build a clean standard desktop Chrome User-Agent matching Electron's underlying Chromium version.
- */
 function buildCleanChromeUserAgent() {
   const chromeVer = process.versions.chrome || '130.0.0.0';
   if (process.platform === 'darwin') {
@@ -223,9 +203,6 @@ function buildCleanChromeUserAgent() {
   return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVer} Safari/537.36`;
 }
 
-/**
- * Put a local file onto the OS system FileDropList clipboard (CF_HDROP on Windows).
- */
 function writeFileToSystemClipboard(filePath) {
   if (!filePath || !fs.existsSync(filePath)) {
     throw new Error(`文件不存在: ${filePath}`);
@@ -255,6 +232,18 @@ function writeFileToSystemClipboard(filePath) {
   return { method: 'linux-uri-list', ok: true };
 }
 
+function createSystemClipboardAdapter() {
+  return {
+    readText: () => clipboard.readText(),
+    writeText: (text) => clipboard.writeText(String(text || '')),
+    writeImage: (img) => clipboard.writeImage(img),
+    writeFileDrop: (filePath) => writeFileToSystemClipboard(filePath),
+    pasteToWebContents: async (wc) => {
+      wc.paste();
+    },
+  };
+}
+
 class AiWebViewManager {
   constructor({
     mainWindow,
@@ -262,12 +251,16 @@ class AiWebViewManager {
     onStateChange,
     providers = AI_PROVIDERS,
     partitionName = PARTITION_NAME,
+    clipboardAdapter = null,
+    captionDelayMs = 120,
   }) {
     this.mainWindow = mainWindow;
     this.storage = storage;
     this.onStateChange = onStateChange || (() => {});
     this.providers = providers;
     this.partitionName = partitionName;
+    this.clipboardAdapter = clipboardAdapter || createSystemClipboardAdapter();
+    this.captionDelayMs = captionDelayMs;
 
     this.views = new Map(); // provider -> WebContentsView
     this.viewStates = new Map(); // provider -> internal tracking object
@@ -299,6 +292,9 @@ class AiWebViewManager {
         isTransitioning: false,
         pendingTargetUrl: '',
         transitionToken: 0,
+        activeLoad: null, // { token, targetUrl, paperId, epoch, provider, kind }
+        confirmedContextEpoch: 0,
+        confirmedPaperId: null,
         readyPromise: Promise.resolve(),
         resolveReady: null,
       });
@@ -344,11 +340,15 @@ class AiWebViewManager {
     const ses = session.fromPartition(this.partitionName);
     const rawRule = String((this.storage.getConfig() && this.storage.getConfig().aiProxyRules) || '').trim();
     if (!rawRule) {
-      await ses.setProxy({ mode: 'system' });
+      await ses.setProxy({ mode: 'system', proxyBypassRules: '<local>' });
     } else if (rawRule.toLowerCase() === 'direct') {
       await ses.setProxy({ mode: 'direct' });
     } else {
-      await ses.setProxy({ mode: 'fixed_servers', proxyRules: rawRule });
+      await ses.setProxy({
+        mode: 'fixed_servers',
+        proxyRules: rawRule,
+        proxyBypassRules: '<local>',
+      });
     }
   }
 
@@ -372,16 +372,42 @@ class AiWebViewManager {
     }
   }
 
-  _markTransitionStart(provider, targetUrl) {
+  _cancelInFlightNavigation(provider, view) {
+    const st = this._ensureViewState(provider);
+    if (view && !view.webContents.isDestroyed() && (st.isTransitioning || view.webContents.isLoading())) {
+      try {
+        view.webContents.stop();
+      } catch (_) {}
+    }
+    if (st.resolveReady) {
+      const fn = st.resolveReady;
+      st.resolveReady = null;
+      fn();
+    }
+    st.isTransitioning = false;
+    st.pendingTargetUrl = '';
+    st.activeLoad = null;
+  }
+
+  _markTransitionStart(provider, targetUrl, metaContext = {}) {
     const st = this._ensureViewState(provider);
     if (st.resolveReady) {
-      st.resolveReady();
+      const prevResolve = st.resolveReady;
       st.resolveReady = null;
+      prevResolve();
     }
     st.transitionToken += 1;
     const token = st.transitionToken;
     st.isTransitioning = true;
     st.pendingTargetUrl = targetUrl || '';
+    st.activeLoad = {
+      token,
+      targetUrl: targetUrl || '',
+      paperId: metaContext.paperId !== undefined ? metaContext.paperId : this.currentPaperId,
+      epoch: metaContext.epoch !== undefined ? metaContext.epoch : this.paperContextEpoch,
+      provider,
+      kind: metaContext.kind || 'manual',
+    };
 
     let resolver = null;
     st.readyPromise = new Promise((resolve) => {
@@ -398,10 +424,14 @@ class AiWebViewManager {
         r();
       }
     };
+    return st.activeLoad;
   }
 
-  _markTransitionSettled(provider) {
+  _markTransitionSettled(provider, expectedToken = null) {
     const st = this._ensureViewState(provider);
+    if (expectedToken !== null && st.transitionToken !== expectedToken) {
+      return;
+    }
     if (st.resolveReady) {
       const fn = st.resolveReady;
       st.resolveReady = null;
@@ -412,44 +442,82 @@ class AiWebViewManager {
     }
   }
 
-  _loadUrlTracked(provider, view, targetUrl) {
-    this._markTransitionStart(provider, targetUrl);
-    view.webContents.loadURL(targetUrl).catch(() => {
-      this._markTransitionSettled(provider);
-    });
+  _loadUrlTracked(provider, view, targetUrl, metaContext = {}) {
+    if (!view || view.webContents.isDestroyed()) return;
+    // Always stop any stale in-flight navigation before starting the new target load
+    if (view.webContents.isLoading()) {
+      try {
+        view.webContents.stop();
+      } catch (_) {}
+    }
+    const loadInfo = this._markTransitionStart(provider, targetUrl, metaContext);
+    view.webContents
+      .loadURL(targetUrl)
+      .then(() => {
+        const st = this._ensureViewState(provider);
+        if (st.transitionToken !== loadInfo.token || view.webContents.isDestroyed()) return;
+        const currentUrl = view.webContents.getURL() || targetUrl;
+        const validForBlank =
+          loadInfo.kind !== 'blank' || !isSpecificConversationUrl(provider, currentUrl);
+        const validForBound =
+          loadInfo.kind !== 'bound' ||
+          normalizeComparableUrl(currentUrl) === normalizeComparableUrl(loadInfo.targetUrl) ||
+          !isSpecificConversationUrl(provider, currentUrl);
+
+        this._markTransitionSettled(provider, loadInfo.token);
+        if (st.activeLoad && st.activeLoad.token === loadInfo.token) {
+          st.activeLoad = null;
+        }
+        if (loadInfo.epoch === this.paperContextEpoch && validForBlank && validForBound) {
+          st.confirmedContextEpoch = this.paperContextEpoch;
+          st.confirmedPaperId = this.currentPaperId;
+        }
+        if (provider === this.activeProvider) {
+          this.onStateChange(this._buildPublicState(provider, view));
+        }
+      })
+      .catch(() => {
+        // Ignore ERR_ABORTED when superseded by a newer navigation; settle only if token still current
+        this._markTransitionSettled(provider, loadInfo.token);
+      });
   }
 
   async _waitForViewReady(provider, timeoutMs = 8000) {
     const view = this._getOrCreateView(provider);
     const st = this._ensureViewState(provider);
-    if (!st.isTransitioning && !view.webContents.isLoading()) {
+    const wc = view.webContents;
+    if (!st.isTransitioning && !wc.isLoading()) {
       return;
     }
-    const waitLoad = new Promise((resolve) => {
-      const wc = view.webContents;
-      if (!st.isTransitioning && !wc.isLoading()) {
-        resolve();
-        return;
-      }
-      const cleanup = () => {
-        wc.removeListener('did-stop-loading', onDone);
-        wc.removeListener('did-fail-load', onDone);
-      };
-      const onDone = () => {
-        cleanup();
-        resolve();
-      };
-      wc.on('did-stop-loading', onDone);
-      wc.on('did-fail-load', onDone);
-    });
 
-    await Promise.race([
-      Promise.all([st.readyPromise, waitLoad]),
-      new Promise((r) => setTimeout(r, timeoutMs)),
-    ]);
+    await new Promise((resolve) => {
+      let done = false;
+      let timer = null;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        if (!wc.isDestroyed()) {
+          wc.removeListener('did-stop-loading', check);
+          wc.removeListener('did-fail-load', check);
+        }
+        resolve();
+      };
+      const check = () => {
+        if (wc.isDestroyed() || (!st.isTransitioning && !wc.isLoading())) {
+          finish();
+        }
+      };
+
+      wc.on('did-stop-loading', check);
+      wc.on('did-fail-load', check);
+      Promise.resolve(st.readyPromise).then(check, check);
+      timer = setTimeout(finish, timeoutMs);
+      check();
+    });
   }
 
-  _getOrCreateView(provider, { initialUrl } = {}) {
+  _getOrCreateView(provider, { initialUrl, paperId, epoch, kind } = {}) {
     if (this.views.has(provider)) {
       return this.views.get(provider);
     }
@@ -503,43 +571,93 @@ class AiWebViewManager {
       st.title = view.webContents.getTitle();
       st.isLoading = view.webContents.isLoading();
 
-      if (eventType === 'did-stop-loading') {
-        this._markTransitionSettled(provider);
+      const activeLoad = st.activeLoad;
+      const isCommittedNavigation =
+        eventType === 'did-navigate' || eventType === 'did-navigate-in-page';
+
+      // Guard 1: If a stale thread navigation somehow committed while we are transitioning to a blank or different target,
+      // reject it immediately and re-enforce the activeLoad target URL!
+      if (
+        isCommittedNavigation &&
+        st.isTransitioning &&
+        activeLoad &&
+        activeLoad.epoch === this.paperContextEpoch
+      ) {
+        const expectedNorm = normalizeComparableUrl(activeLoad.targetUrl);
+        const actualNorm = normalizeComparableUrl(currentUrl);
+        if (
+          activeLoad.kind === 'blank' &&
+          expectedNorm &&
+          actualNorm !== expectedNorm &&
+          isSpecificConversationUrl(provider, currentUrl)
+        ) {
+          this._suppressUrlForPaper(this.currentPaperId, provider, currentUrl);
+          this._loadUrlTracked(provider, view, activeLoad.targetUrl, activeLoad);
+          return;
+        }
+        if (
+          activeLoad.kind === 'bound' &&
+          expectedNorm &&
+          actualNorm !== expectedNorm &&
+          isSpecificConversationUrl(provider, currentUrl)
+        ) {
+          this._suppressUrlForPaper(this.currentPaperId, provider, currentUrl);
+          this._loadUrlTracked(provider, view, activeLoad.targetUrl, activeLoad);
+          return;
+        }
       }
 
-      // Background views ONLY update their own cached state and NEVER emit or auto-bind foreground state
+      // Guard 2: Confirm context readiness ONLY when loading stops for the CURRENT paperContextEpoch on a matching page
+      if (eventType === 'did-stop-loading' && !view.webContents.isLoading()) {
+        if (!activeLoad || activeLoad.epoch === this.paperContextEpoch) {
+          const validForBlank =
+            !activeLoad ||
+            activeLoad.kind !== 'blank' ||
+            !isSpecificConversationUrl(provider, currentUrl);
+          const validForBound =
+            !activeLoad ||
+            activeLoad.kind !== 'bound' ||
+            normalizeComparableUrl(currentUrl) === normalizeComparableUrl(activeLoad.targetUrl) ||
+            !isSpecificConversationUrl(provider, currentUrl);
+
+          if (validForBlank && validForBound) {
+            const settleToken = activeLoad ? activeLoad.token : st.transitionToken;
+            this._markTransitionSettled(provider, settleToken);
+            st.activeLoad = null;
+            st.confirmedContextEpoch = this.paperContextEpoch;
+            st.confirmedPaperId = this.currentPaperId;
+          }
+        }
+      }
+
+      // Background views ONLY update their own internal state and NEVER emit or auto-bind foreground state
       if (provider !== this.activeProvider) {
         return;
       }
 
       let autoBound = false;
-      const isCommittedNavigation =
-        eventType === 'did-navigate' || eventType === 'did-navigate-in-page';
       const cfg = this.storage.getConfig();
 
-      // Auto-bind ONLY on committed URL navigation in the active foreground view for an unsuppressed new thread
+      // Auto-bind ONLY when:
+      // 1) Foreground view committed a URL navigation (`did-navigate` / `did-navigate-in-page`)
+      // 2) No programmatic transition is in flight (`!st.isTransitioning`)
+      // 3) The current paper's blank/initial context for THIS exact `paperContextEpoch` was ALREADY confirmed ready
+      //    (prevents an older paper's slow navigation from ever binding to a newly selected paper!)
+      // 4) The committed URL is a specific thread and not suppressed for this paper.
       if (
         isCommittedNavigation &&
+        !st.isTransitioning &&
         this.currentPaperId &&
+        st.confirmedContextEpoch === this.paperContextEpoch &&
+        st.confirmedPaperId === this.currentPaperId &&
         cfg.autoBindNewSession &&
         isSpecificConversationUrl(provider, currentUrl) &&
         !this._isUrlSuppressedForPaper(this.currentPaperId, provider, currentUrl)
       ) {
-        // Ignore stale navigation events belonging to an aborted transition away from an old thread
-        const pendingNorm = normalizeComparableUrl(st.pendingTargetUrl);
-        const currentNorm = normalizeComparableUrl(currentUrl);
-        const isNavigatingToBlankHome =
-          st.isTransitioning &&
-          pendingNorm &&
-          pendingNorm !== currentNorm &&
-          !isSpecificConversationUrl(provider, st.pendingTargetUrl);
-
-        if (!isNavigatingToBlankHome) {
-          const binding = this.storage.getBinding(this.currentPaperId);
-          if (!binding.sessions || !binding.sessions[provider]) {
-            this.storage.bindSessionUrl(this.currentPaperId, provider, currentUrl);
-            autoBound = true;
-          }
+        const binding = this.storage.getBinding(this.currentPaperId);
+        if (!binding.sessions || !binding.sessions[provider]) {
+          this.storage.bindSessionUrl(this.currentPaperId, provider, currentUrl);
+          autoBound = true;
         }
       }
 
@@ -560,6 +678,7 @@ class AiWebViewManager {
       async (_ev, errorCode, errorDescription, validatedURL, isMainFrame) => {
         if (!isMainFrame || errorCode === -3) return;
         this._markTransitionSettled(provider);
+        st.activeLoad = null;
         if (String(validatedURL || '').startsWith('data:')) return;
         const targetUrl = validatedURL || meta.homeUrl;
         let resolvedProxy = 'SYSTEM';
@@ -595,18 +714,35 @@ class AiWebViewManager {
 
     this.views.set(provider, view);
     const startUrl = initialUrl || meta.homeUrl;
-    this._loadUrlTracked(provider, view, startUrl);
+    this._loadUrlTracked(provider, view, startUrl, {
+      paperId: paperId !== undefined ? paperId : this.currentPaperId,
+      epoch: epoch !== undefined ? epoch : this.paperContextEpoch,
+      kind: kind || 'blank',
+    });
     return view;
   }
 
   _buildPublicState(provider, view, { autoBound = false } = {}) {
     const wc = view.webContents;
+    const st = this._ensureViewState(provider);
     const currentUrl = wc.getURL() || this._getMeta(provider).homeUrl;
+    const isErrorPage = String(currentUrl || '').startsWith('data:text/html');
+    const epochMatches =
+      !this.currentPaperId ||
+      (st.confirmedContextEpoch === this.paperContextEpoch &&
+        st.confirmedPaperId === this.currentPaperId);
+    const contextReady = Boolean(
+      !st.isTransitioning && !wc.isLoading() && !isErrorPage && epochMatches
+    );
+
     return {
       provider,
       url: currentUrl,
       title: wc.getTitle(),
-      isLoading: wc.isLoading(),
+      isLoading: wc.isLoading() || st.isTransitioning,
+      contextReady,
+      paperContextEpoch: this.paperContextEpoch,
+      confirmedPaperId: st.confirmedPaperId,
       canGoBack: wc.navigationHistory ? wc.navigationHistory.canGoBack() : wc.canGoBack(),
       canGoForward: wc.navigationHistory ? wc.navigationHistory.canGoForward() : wc.canGoForward(),
       isSpecificThread: isSpecificConversationUrl(provider, currentUrl),
@@ -638,14 +774,17 @@ class AiWebViewManager {
       activeView.setBounds(this.bounds);
     }
 
-    // If a paper is already open, ensure pre-existing unrelated thread on this provider is suppressed or switched
     if (this.currentPaperId) {
-      this.setActivePaper(this.currentPaperId);
+      this.setActivePaper(this.currentPaperId, { reason: 'provider-switch' });
     }
 
     const publicState = this._buildPublicState(targetProvider, activeView);
     this.onStateChange(publicState);
-    return { provider: targetProvider, url: publicState.url };
+    return {
+      provider: targetProvider,
+      url: publicState.url,
+      contextReady: publicState.contextReady,
+    };
   }
 
   setBounds(rect) {
@@ -679,69 +818,150 @@ class AiWebViewManager {
   }
 
   /**
-   * Switch active paper context.
-   * - Never lets an unbound paper inherit the previous paper's open thread.
-   * - When `autoSwitchPaperSession` is true:
-   *   - Bound paper -> navigates to `boundUrl` if not already there.
-   *   - Unbound paper -> navigates to blank `homeUrl` if currently on a specific thread (or uninitialized)
-   *     and tracks readiness so subsequent paste calls wait until the blank conversation is ready.
+   * Switch active paper context with strict epoch & pending-navigation isolation:
+   * - Immediately stops any mismatched in-flight navigation from an earlier paper.
+   * - Suppresses both current URL and any pending in-flight thread URL from auto-binding to the new paper.
+   * - Always reloads a clean `homeUrl` when switching between different papers into an unbound paper
+   *   so unsent input drafts, pasted attachments, and uncommitted navigations never leak across papers.
    */
-  setActivePaper(paperId) {
+  setActivePaper(paperId, { reason = 'paper-switch' } = {}) {
+    const prevPaperId = this.currentPaperId;
     this.paperContextEpoch += 1;
+    const epoch = this.paperContextEpoch;
     this.currentPaperId = paperId || null;
-    if (!paperId) return { switched: false };
+    if (!paperId) {
+      return { switched: false, paperContextEpoch: epoch };
+    }
+
+    // Cancel any mismatched in-flight navigation on background provider views as well
+    for (const [bgProv, bgView] of this.views.entries()) {
+      if (bgProv === this.activeProvider) continue;
+      const bgSt = this._ensureViewState(bgProv);
+      if (bgSt.activeLoad && bgSt.activeLoad.paperId && bgSt.activeLoad.paperId !== paperId) {
+        this._cancelInFlightNavigation(bgProv, bgView);
+      }
+    }
 
     const provider = this.activeProvider;
     const meta = this._getMeta(provider);
+    const st = this._ensureViewState(provider);
     const cfg = this.storage.getConfig();
     const binding = this.storage.getBinding(paperId);
     const boundUrl = binding.sessions && binding.sessions[provider];
 
     const existingView = this.views.get(provider);
     const existingUrl = existingView ? existingView.webContents.getURL() : '';
+    const pendingUrl =
+      st.pendingTargetUrl || (st.activeLoad && st.activeLoad.targetUrl) || '';
 
-    // Any specific conversation already open before switching to an unbound (or differently bound) paper
-    // belongs to prior context and must NEVER auto-bind to this paper automatically.
-    if (
-      existingUrl &&
-      isSpecificConversationUrl(provider, existingUrl) &&
-      normalizeComparableUrl(existingUrl) !== normalizeComparableUrl(boundUrl || '')
-    ) {
-      this._suppressUrlForPaper(paperId, provider, existingUrl);
+    for (const candidatePriorUrl of [existingUrl, pendingUrl]) {
+      if (
+        candidatePriorUrl &&
+        isSpecificConversationUrl(provider, candidatePriorUrl) &&
+        normalizeComparableUrl(candidatePriorUrl) !== normalizeComparableUrl(boundUrl || '')
+      ) {
+        this._suppressUrlForPaper(paperId, provider, candidatePriorUrl);
+      }
     }
 
     if (!cfg.autoSwitchPaperSession) {
-      return { switched: false, boundUrl: boundUrl || null };
+      if (
+        existingView &&
+        st.activeLoad &&
+        st.activeLoad.paperId &&
+        st.activeLoad.paperId !== paperId
+      ) {
+        this._cancelInFlightNavigation(provider, existingView);
+      }
+      if (existingView && !existingView.webContents.isLoading() && !st.isTransitioning) {
+        st.confirmedContextEpoch = epoch;
+        st.confirmedPaperId = paperId;
+      }
+      if (existingView) {
+        this.onStateChange(this._buildPublicState(provider, existingView));
+      }
+      return { switched: false, boundUrl: boundUrl || null, paperContextEpoch: epoch };
     }
 
     if (boundUrl) {
-      const view = this._getOrCreateView(provider, { initialUrl: boundUrl });
-      if (normalizeComparableUrl(view.webContents.getURL()) !== normalizeComparableUrl(boundUrl)) {
-        this._loadUrlTracked(provider, view, boundUrl);
+      const hadView = this.views.has(provider);
+      const view = this._getOrCreateView(provider, {
+        initialUrl: boundUrl,
+        paperId,
+        epoch,
+        kind: 'bound',
+      });
+
+      if (!hadView) {
+        this.onStateChange(this._buildPublicState(provider, view));
+        return { switched: true, mode: 'bound', url: boundUrl, paperContextEpoch: epoch };
       }
-      return { switched: true, mode: 'bound', url: boundUrl };
+
+      const settledOnBoundUrl =
+        !st.isTransitioning &&
+        !view.webContents.isLoading() &&
+        normalizeComparableUrl(view.webContents.getURL()) === normalizeComparableUrl(boundUrl);
+
+      if (settledOnBoundUrl) {
+        st.confirmedContextEpoch = epoch;
+        st.confirmedPaperId = paperId;
+        this.onStateChange(this._buildPublicState(provider, view));
+        return { switched: false, mode: 'bound-ready', url: boundUrl, paperContextEpoch: epoch };
+      }
+
+      this._cancelInFlightNavigation(provider, view);
+      this._loadUrlTracked(provider, view, boundUrl, {
+        paperId,
+        epoch,
+        kind: 'bound',
+      });
+      this.onStateChange(this._buildPublicState(provider, view));
+      return { switched: true, mode: 'bound', url: boundUrl, paperContextEpoch: epoch };
     }
 
-    // Unbound paper with autoSwitchPaperSession=true -> ensure blank home conversation
+    // Unbound paper with autoSwitchPaperSession=true
     const homeUrl = meta.homeUrl;
-    const view = this._getOrCreateView(provider, { initialUrl: homeUrl });
-    const currentUrl = view.webContents.getURL();
-    const alreadyOnBlankHome =
-      currentUrl &&
-      !isSpecificConversationUrl(provider, currentUrl) &&
-      normalizeComparableUrl(currentUrl) === normalizeComparableUrl(homeUrl);
+    const hadView = this.views.has(provider);
+    const view = this._getOrCreateView(provider, {
+      initialUrl: homeUrl,
+      paperId,
+      epoch,
+      kind: 'blank',
+    });
 
-    if (!alreadyOnBlankHome) {
-      this._loadUrlTracked(provider, view, homeUrl);
-      return { switched: true, mode: 'blank', url: homeUrl };
+    if (!hadView) {
+      this.onStateChange(this._buildPublicState(provider, view));
+      return { switched: true, mode: 'blank', url: homeUrl, paperContextEpoch: epoch };
     }
 
-    return { switched: false, mode: 'blank-ready', boundUrl: null, url: homeUrl };
+    const isSamePaperReconfirm =
+      prevPaperId === paperId &&
+      reason === 'provider-switch' &&
+      st.confirmedPaperId === paperId &&
+      !st.isTransitioning &&
+      !view.webContents.isLoading() &&
+      !isSpecificConversationUrl(provider, view.webContents.getURL()) &&
+      normalizeComparableUrl(view.webContents.getURL()) === normalizeComparableUrl(homeUrl);
+
+    if (isSamePaperReconfirm) {
+      st.confirmedContextEpoch = epoch;
+      st.confirmedPaperId = paperId;
+      this.onStateChange(this._buildPublicState(provider, view));
+      return { switched: false, mode: 'blank-ready', boundUrl: null, url: homeUrl, paperContextEpoch: epoch };
+    }
+
+    // Force-cancel any pending navigation (e.g. slowA) AND reload a fresh blank home page
+    // so zero uncommitted navigations, unsent prompt drafts, or pasted attachments leak to this unbound paper!
+    this._cancelInFlightNavigation(provider, view);
+    this._loadUrlTracked(provider, view, homeUrl, {
+      paperId,
+      epoch,
+      kind: 'blank',
+    });
+    this.onStateChange(this._buildPublicState(provider, view));
+    return { switched: true, mode: 'blank', url: homeUrl, paperContextEpoch: epoch };
   }
 
-  /**
-   * Explicitly bind the foreground view's current URL to `paperId` and lift any suppression on that URL.
-   */
   bindCurrentUrlToPaper(paperId) {
     const provider = this.activeProvider;
     const url = this.getCurrentUrl();
@@ -755,10 +975,6 @@ class AiWebViewManager {
     };
   }
 
-  /**
-   * Explicitly unbind `paperId` on the active provider and suppress the unbound URL (and current URL)
-   * so `did-start-loading` / title events / reloads on that old conversation never re-bind it.
-   */
   unbindPaperSession(paperId) {
     const provider = this.activeProvider;
     const prevBinding = this.storage.getBinding(paperId);
@@ -793,7 +1009,6 @@ class AiWebViewManager {
     } else if (actionOrUrl === 'reload') {
       wc.reload();
     } else if (actionOrUrl === 'home' || actionOrUrl === 'new-chat') {
-      // Suppress current thread URL for current unbound paper during transition to new-chat
       const curUrl = wc.getURL();
       if (this.currentPaperId && isSpecificConversationUrl(provider, curUrl)) {
         const b = this.storage.getBinding(this.currentPaperId);
@@ -801,9 +1016,19 @@ class AiWebViewManager {
           this._suppressUrlForPaper(this.currentPaperId, provider, curUrl);
         }
       }
-      this._loadUrlTracked(provider, view, meta.homeUrl);
+      this._cancelInFlightNavigation(provider, view);
+      this._loadUrlTracked(provider, view, meta.homeUrl, {
+        paperId: this.currentPaperId,
+        epoch: this.paperContextEpoch,
+        kind: 'blank',
+      });
     } else if (typeof actionOrUrl === 'string' && /^(https?:|file:|data:|scholardock-test:)/i.test(actionOrUrl)) {
-      this._loadUrlTracked(provider, view, actionOrUrl);
+      this._cancelInFlightNavigation(provider, view);
+      this._loadUrlTracked(provider, view, actionOrUrl, {
+        paperId: this.currentPaperId,
+        epoch: this.paperContextEpoch,
+        kind: 'manual',
+      });
     }
     return { url: wc.getURL() };
   }
@@ -813,7 +1038,10 @@ class AiWebViewManager {
     return view ? view.webContents.getURL() : this._getMeta(this.activeProvider).homeUrl;
   }
 
-  _assertTargetContextMatches({ expectedPaperId, expectedProvider } = {}) {
+  _assertTargetContextMatches({ expectedPaperId, expectedProvider, expectedEpoch } = {}) {
+    if (expectedEpoch !== undefined && expectedEpoch !== this.paperContextEpoch) {
+      throw new Error('当前阅读文献或会话上下文已切换，已取消向旧页面粘贴');
+    }
     if (expectedProvider && expectedProvider !== this.activeProvider) {
       throw new Error('右侧 AI 服务标签已切换，已取消向旧页面粘贴');
     }
@@ -822,19 +1050,35 @@ class AiWebViewManager {
     }
   }
 
-  /**
-   * Verify page readiness and focus a real, visible prompt input element inside the active AI webpage.
-   * Returns `{ found: false }` instead of ignoring missing input boxes!
-   */
   async _prepareAndFocusPromptInput(provider, expectedContext = {}) {
+    const callContext = {
+      ...expectedContext,
+      expectedEpoch:
+        expectedContext.expectedEpoch !== undefined
+          ? expectedContext.expectedEpoch
+          : this.paperContextEpoch,
+    };
+
     await this._waitForViewReady(provider, 8000);
-    this._assertTargetContextMatches(expectedContext);
+    this._assertTargetContextMatches(callContext);
 
     const view = this._getOrCreateView(provider);
+    const st = this._ensureViewState(provider);
     const wc = view.webContents;
     if (wc.isDestroyed()) {
       throw new Error('右侧 AI 视图已销毁');
     }
+    if (st.isTransitioning || wc.isLoading()) {
+      throw new Error('右侧目标对话仍在加载中，请等待页面就绪后重试');
+    }
+    if (
+      this.currentPaperId &&
+      (st.confirmedContextEpoch !== this.paperContextEpoch ||
+        st.confirmedPaperId !== this.currentPaperId)
+    ) {
+      throw new Error('右侧目标文献对话上下文尚未确认就绪，请稍候重试');
+    }
+
     const currentUrl = wc.getURL();
     if (!currentUrl || currentUrl === 'about:blank' || currentUrl.startsWith('data:text/html')) {
       throw new Error('右侧 AI 页面尚未就绪或连接异常，请等待页面加载完成后重试');
@@ -922,8 +1166,8 @@ class AiWebViewManager {
     }
 
     await new Promise((r) => setTimeout(r, 35));
-    this._assertTargetContextMatches(expectedContext);
-    return { view, probe };
+    this._assertTargetContextMatches(callContext);
+    return { view, probe, callContext };
   }
 
   async _inspectPostPasteStatus(view, { expectAttachment = false, expectTextSnippet = '', beforeProbe }) {
@@ -975,20 +1219,18 @@ class AiWebViewManager {
     }
   }
 
-  /**
-   * Paste formatted quote / prompt text natively into the active AI webpage input box.
-   */
   async pasteTextToAi(text, options = {}) {
     const provider = options.expectedProvider || this.activeProvider;
     const expectedContext = {
       expectedPaperId: options.expectedPaperId || this.currentPaperId,
       expectedProvider: provider,
+      expectedEpoch: this.paperContextEpoch,
     };
     const { view, probe } = await this._prepareAndFocusPromptInput(provider, expectedContext);
 
     const textStr = String(text || '');
-    clipboard.writeText(textStr);
-    view.webContents.paste();
+    this.clipboardAdapter.writeText(textStr);
+    await this.clipboardAdapter.pasteToWebContents(view.webContents);
 
     const verify = await this._inspectPostPasteStatus(view, {
       expectAttachment: false,
@@ -1004,9 +1246,6 @@ class AiWebViewManager {
     };
   }
 
-  /**
-   * Paste a cropped high-DPI screenshot PNG natively into the active AI webpage attachment bar.
-   */
   async pasteImageToAi(dataUrl, captionText = '', options = {}) {
     const img = nativeImage.createFromDataURL(dataUrl);
     if (img.isEmpty()) {
@@ -1017,11 +1256,15 @@ class AiWebViewManager {
     const expectedContext = {
       expectedPaperId: options.expectedPaperId || this.currentPaperId,
       expectedProvider: provider,
+      expectedEpoch: this.paperContextEpoch,
     };
-    const { view, probe } = await this._prepareAndFocusPromptInput(provider, expectedContext);
+    const { view, probe, callContext } = await this._prepareAndFocusPromptInput(
+      provider,
+      expectedContext
+    );
 
-    clipboard.writeImage(img);
-    view.webContents.paste();
+    this.clipboardAdapter.writeImage(img, dataUrl);
+    await this.clipboardAdapter.pasteToWebContents(view.webContents);
 
     const imgVerify = await this._inspectPostPasteStatus(view, {
       expectAttachment: true,
@@ -1029,10 +1272,10 @@ class AiWebViewManager {
     });
 
     if (captionText) {
-      await new Promise((r) => setTimeout(r, 120));
-      this._assertTargetContextMatches(expectedContext);
-      clipboard.writeText(captionText);
-      view.webContents.paste();
+      await new Promise((r) => setTimeout(r, this.captionDelayMs));
+      this._assertTargetContextMatches(callContext);
+      this.clipboardAdapter.writeText(captionText);
+      await this.clipboardAdapter.pasteToWebContents(view.webContents);
     }
 
     return {
@@ -1043,9 +1286,6 @@ class AiWebViewManager {
     };
   }
 
-  /**
-   * Put the full PDF file onto the OS FileDropList clipboard (CF_HDROP on Windows) and natively paste it.
-   */
   async pastePdfFileToAi(pdfPath, options = {}) {
     if (!pdfPath || !fs.existsSync(pdfPath)) {
       throw new Error(`文件不存在: ${pdfPath}`);
@@ -1054,11 +1294,12 @@ class AiWebViewManager {
     const expectedContext = {
       expectedPaperId: options.expectedPaperId || this.currentPaperId,
       expectedProvider: provider,
+      expectedEpoch: this.paperContextEpoch,
     };
     const { view, probe } = await this._prepareAndFocusPromptInput(provider, expectedContext);
 
-    const clipRes = writeFileToSystemClipboard(pdfPath);
-    view.webContents.paste();
+    const clipRes = this.clipboardAdapter.writeFileDrop(pdfPath);
+    await this.clipboardAdapter.pasteToWebContents(view.webContents);
 
     const verify = await this._inspectPostPasteStatus(view, {
       expectAttachment: true,
@@ -1068,7 +1309,7 @@ class AiWebViewManager {
     return {
       ok: true,
       provider,
-      method: clipRes.method,
+      method: clipRes && clipRes.method,
       status: verify.status,
       confirmed: verify.confirmed,
     };
@@ -1076,7 +1317,7 @@ class AiWebViewManager {
 
   destroy() {
     for (const [provider, v] of this.views.entries()) {
-      this._markTransitionSettled(provider);
+      this._cancelInFlightNavigation(provider, v);
       try {
         if (this.mainWindow && !this.mainWindow.isDestroyed()) {
           this.mainWindow.contentView.removeChildView(v);
@@ -1096,8 +1337,10 @@ module.exports = {
   AiWebViewManager,
   AI_PROVIDERS,
   isSpecificConversationUrl,
+  normalizeComparableUrl,
   isAuthOrSameAppPopup,
   buildCleanChromeUserAgent,
   buildValidPdfDragIconBuffer,
   getPdfDragIcon,
+  createSystemClipboardAdapter,
 };

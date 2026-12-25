@@ -153,18 +153,28 @@ function walChecksumSlice(buf, start, end, s0, s1, littleEndian) {
   return [s0, s1];
 }
 
+function downgradeWalHeaderBytes(buf) {
+  if (!buf) return buf;
+  const copy = Buffer.from(buf);
+  if (copy.length >= 100 && copy.subarray(0, 15).toString('ascii') === 'SQLite format 3') {
+    copy[18] = 1;
+    copy[19] = 1;
+  }
+  return copy;
+}
+
 /**
  * Replay committed SQLite WAL frames (`zotero.sqlite-wal`) onto an in-memory snapshot of `zotero.sqlite`
  * so `sql.js` sees 100% of uncheckpointed inserts, updates, attachments, and deletions cleanly.
  */
 function mergeSqliteWalSnapshot(dbBuf, walBuf) {
   if (!walBuf || walBuf.length === 0) {
-    return { snapshot: dbBuf, committedTransactions: 0, walWarning: null };
+    return { snapshot: downgradeWalHeaderBytes(dbBuf), committedTransactions: 0, walWarning: null };
   }
 
   if (walBuf.length < 32) {
     return {
-      snapshot: dbBuf,
+      snapshot: downgradeWalHeaderBytes(dbBuf),
       committedTransactions: 0,
       walWarning: '检测到 Zotero WAL 日志头不完整，当前显示最近一次检查点快照，部分最新变更可能暂未同步。',
     };
@@ -173,7 +183,7 @@ function mergeSqliteWalSnapshot(dbBuf, walBuf) {
   const magic = walBuf.readUInt32BE(0);
   if (magic !== 0x377f0682 && magic !== 0x377f0683) {
     return {
-      snapshot: dbBuf,
+      snapshot: downgradeWalHeaderBytes(dbBuf),
       committedTransactions: 0,
       walWarning: `检测到未知的 Zotero WAL 日志格式 (0x${magic.toString(16)})，当前回退至检查点快照。`,
     };
@@ -183,7 +193,7 @@ function mergeSqliteWalSnapshot(dbBuf, walBuf) {
   const pageSize = walBuf.readUInt32BE(8);
   if (!pageSize || pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) !== 0) {
     return {
-      snapshot: dbBuf,
+      snapshot: downgradeWalHeaderBytes(dbBuf),
       committedTransactions: 0,
       walWarning: `检测到异常的 Zotero WAL 页大小 (${pageSize})，当前回退至检查点快照。`,
     };
@@ -197,7 +207,7 @@ function mergeSqliteWalSnapshot(dbBuf, walBuf) {
 
   if (calcH1 !== hSum1 || calcH2 !== hSum2) {
     return {
-      snapshot: dbBuf,
+      snapshot: downgradeWalHeaderBytes(dbBuf),
       committedTransactions: 0,
       walWarning: '检测到 Zotero WAL 日志头校验和不匹配，当前回退至检查点快照，最新修改将在 Zotero 检查点后可见。',
     };
@@ -312,7 +322,7 @@ function readConsistentSqliteSnapshot(sqlitePath) {
       walBuf = readFileBytesWithShareFallback(walPath);
     } catch (err) {
       walWarning = `无法读取 Zotero WAL 实时日志 (${err.message || err})，当前仅显示最近一次检查点数据。`;
-      return { bytes: dbBuf, walWarning, walReplayedTransactions: 0 };
+      return { bytes: downgradeWalHeaderBytes(dbBuf), walWarning, walReplayedTransactions: 0 };
     }
 
     let statAfter = null;
@@ -340,7 +350,7 @@ function readConsistentSqliteSnapshot(sqlitePath) {
 
   const fallbackBuf = readFileBytesWithShareFallback(sqlitePath);
   return {
-    bytes: fallbackBuf,
+    bytes: downgradeWalHeaderBytes(fallbackBuf),
     walWarning: 'Zotero 正在高频写入检查点，当前使用主库快照。',
     walReplayedTransactions: 0,
   };
@@ -745,7 +755,7 @@ function fetchLocalZoteroJson(apiPath, timeoutMs = 1200) {
   });
 }
 
-function probeZoteroLocalApi(timeoutMs = 800) {
+function probeZoteroLocalApi(timeoutMs = 450) {
   return new Promise((resolve) => {
     const req = http.get(
       {
@@ -775,14 +785,25 @@ function probeZoteroLocalApi(timeoutMs = 800) {
  * Fallback Local API overlay used ONLY when WAL replay emitted a `walWarning`
  * (for example if OS permissions prevented reading `zotero.sqlite-wal`).
  */
-async function overlayRecentItemsFromLocalApi(sqliteLib, { dataDir, attachmentBaseDir = '' }) {
-  if (!sqliteLib || !sqliteLib.walWarning) {
+async function overlayRecentItemsFromLocalApi(
+  sqliteLib,
+  { dataDir, attachmentBaseDir = '', profileDataDir = null }
+) {
+  if (!sqliteLib || !sqliteLib.walWarning || !dataDir) {
+    return sqliteLib;
+  }
+  const activeProfileDir = profileDataDir || detectZoteroPathsFromProfile().dataDir || '';
+  if (
+    !activeProfileDir ||
+    path.resolve(dataDir).toLowerCase() !== path.resolve(activeProfileDir).toLowerCase()
+  ) {
+    // Never overlay items from the running Zotero Local API onto a different custom Zotero directory
     return sqliteLib;
   }
   try {
     const recentTop = await fetchLocalZoteroJson(
-      '/api/users/0/items/top?limit=50&sort=dateModified&direction=desc',
-      1500
+      '/api/users/0/items/top?limit=25&sort=dateModified&direction=desc',
+      1000
     );
     if (!Array.isArray(recentTop) || recentTop.length === 0) return sqliteLib;
 

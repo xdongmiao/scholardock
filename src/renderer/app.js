@@ -61,6 +61,9 @@ const state = {
 
   // Per-paper versioned note draft ledger: paperId -> DraftEntry
   noteDrafts: new Map(),
+  notesDirEpoch: 0,
+  pendingNoteMutations: new Set(),
+  pendingReconcileBlocks: new Map(), // paperId -> Array<{ notePath, notesDirEpoch, appendedBlock }>
   notePath: '',
   notePreviewMode: false,
 
@@ -68,6 +71,8 @@ const state = {
     provider: 'gemini',
     url: '',
     isSpecificThread: false,
+    contextReady: false,
+    paperId: null,
   },
 };
 
@@ -320,14 +325,47 @@ function setupSplitters() {
 }
 
 // ==================== PER-PAPER VERSIONED NOTE DRAFT QUEUE ====================
-function ensureNoteDraft(paper, { notePath = '', content = '', resetClean = false } = {}) {
+function normalizePathForCompare(filePath) {
+  const cleaned = String(filePath || '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  return cleaned.toLowerCase();
+}
+
+function trackNoteMutation(promise) {
+  state.pendingNoteMutations.add(promise);
+  promise.finally(() => {
+    state.pendingNoteMutations.delete(promise);
+  });
+  return promise;
+}
+
+async function waitForPendingNoteMutations() {
+  while (state.pendingNoteMutations.size > 0) {
+    await Promise.allSettled([...state.pendingNoteMutations]);
+  }
+}
+
+function ensureNoteDraft(
+  paper,
+  {
+    notePath = '',
+    notesDir = state.config.notesDir || '',
+    notesDirEpoch = state.notesDirEpoch,
+    content = '',
+    resetClean = false,
+  } = {}
+) {
   if (!paper || !paper.id) return null;
+  // Never resurrect or mutate drafts from an outdated notesDir epoch
+  if (notesDirEpoch !== state.notesDirEpoch) return null;
+
   let draft = state.noteDrafts.get(paper.id);
-  if (!draft) {
+  if (!draft || draft.notesDirEpoch !== state.notesDirEpoch) {
     draft = {
       paperId: paper.id,
       paperSnapshot: { ...paper },
       notePath: notePath || '',
+      notesDir: notesDir || (notePath ? notePath.replace(/[/\\][^/\\]+$/, '') : ''),
+      notesDirEpoch: state.notesDirEpoch,
       content: content || '',
       editRev: 0,
       persistedRev: 0,
@@ -341,8 +379,11 @@ function ensureNoteDraft(paper, { notePath = '', content = '', resetClean = fals
   }
 
   draft.paperSnapshot = { ...paper };
-  if (notePath) {
+  if (notePath && (resetClean || !draft.notePath)) {
     draft.notePath = notePath;
+  }
+  if (notesDir && (resetClean || !draft.notesDir)) {
+    draft.notesDir = notesDir;
   }
   if (resetClean && !draft.dirty) {
     draft.content = content;
@@ -401,11 +442,13 @@ async function flushPaperNoteDraft(paperId) {
       const targetRev = draft.editRev;
       const contentToWrite = draft.content;
       const expectedNotePath = draft.notePath || undefined;
+      const expectedNotesDir = draft.notesDir || undefined;
       try {
         const res = await api.saveNote(draft.paperSnapshot, contentToWrite, {
           expectedNotePath,
+          expectedNotesDir,
         });
-        if (res && res.notePath && !draft.notePath) {
+        if (res && res.notePath && !draft.notePath && draft.notesDirEpoch === state.notesDirEpoch) {
           draft.notePath = res.notePath;
         }
         draft.lastSaveError = null;
@@ -413,11 +456,15 @@ async function flushPaperNoteDraft(paperId) {
           draft.persistedRev = targetRev;
         }
         draft.dirty = draft.editRev > draft.persistedRev;
-        updateNoteSaveStatusUi(draft);
+        if (draft.notesDirEpoch === state.notesDirEpoch) {
+          updateNoteSaveStatusUi(draft);
+        }
       } catch (err) {
         draft.dirty = true;
         draft.lastSaveError = err.message || String(err);
-        updateNoteSaveStatusUi(draft);
+        if (draft.notesDirEpoch === state.notesDirEpoch) {
+          updateNoteSaveStatusUi(draft);
+        }
         showToast(`⚠️ 笔记保存失败，未落盘草稿已保留: ${draft.lastSaveError}`, 4500);
         return { ok: false, error: draft.lastSaveError };
       }
@@ -427,11 +474,13 @@ async function flushPaperNoteDraft(paperId) {
 
   const prev = draft.inFlightFlush || Promise.resolve({ ok: true });
   const next = prev.catch(() => ({ ok: false })).then(() => runLoop());
-  const tracked = next.finally(() => {
-    if (draft.inFlightFlush === tracked) {
-      draft.inFlightFlush = null;
-    }
-  });
+  const tracked = trackNoteMutation(
+    next.finally(() => {
+      if (draft.inFlightFlush === tracked) {
+        draft.inFlightFlush = null;
+      }
+    })
+  );
   draft.inFlightFlush = tracked;
   return next;
 }
@@ -449,74 +498,136 @@ async function flushAllDirtyNoteDrafts() {
 }
 
 /**
- * Reconcile an async note-append response (quote-to-note, clipboard capture, or screenshot-to-note)
- * safely against `(originPaperId, originOpenSeq, originEditRev)`:
- * - Never writes into `el.noteEditor` if the user switched to another paper!
- * - If still on the exact same open paper and `editRev` hasn't changed, sets `noteRes.content`.
- * - If the user typed concurrently on the SAME paper while the async operation was in flight,
- *   merges `noteRes.appendedBlock` onto the end of the user's newer editor text and flushes immediately.
+ * Reconcile an async note-append response safely across:
+ * 1) Notes directory switches (`originNotesDirEpoch !== state.notesDirEpoch` -> ignore cleanly, never touch new dir draft/editor)
+ * 2) Different active paper (`state.activePaper.id !== originPaperId` -> update background draft only)
+ * 3) Same paper reopened before callback (`A -> B -> A` where `state.paperOpenSeq !== originOpenSeq`) OR concurrent typing
+ *    -> merge `noteRes.appendedBlock` without duplicate appends and sync editor + disk!
  */
 async function reconcileAppendedNoteResponse({
   originPaper,
   originOpenSeq,
   originEditRev,
+  originNotePath,
+  originNotesDir,
+  originNotesDirEpoch,
   noteRes,
 }) {
   if (!originPaper || !originPaper.id || !noteRes) return;
-  const originPaperId = originPaper.id;
-  const draft = ensureNoteDraft(originPaper, {
-    notePath: noteRes.notePath || '',
-  });
 
-  const isSameActiveView = Boolean(
-    state.activePaper &&
-      state.activePaper.id === originPaperId &&
-      state.paperOpenSeq === originOpenSeq
+  // Guard 1: Reject cross-directory-epoch callbacks BEFORE touching any draft or UI state!
+  if (
+    originNotesDirEpoch !== undefined &&
+    originNotesDirEpoch !== state.notesDirEpoch
+  ) {
+    return;
+  }
+  if (
+    originNotePath &&
+    noteRes.notePath &&
+    normalizePathForCompare(originNotePath) !== normalizePathForCompare(noteRes.notePath)
+  ) {
+    return;
+  }
+
+  const originPaperId = originPaper.id;
+  const block = String(noteRes.appendedBlock || '').trim();
+  const isSamePaperSelected = Boolean(
+    state.activePaper && state.activePaper.id === originPaperId
   );
 
-  if (!isSameActiveView) {
-    // User already switched away (e.g. A -> B): never overwrite B's editor!
-    if (draft) {
-      if (draft.editRev === originEditRev && !draft.dirty) {
-        draft.content = noteRes.content;
-        if (noteRes.notePath) draft.notePath = noteRes.notePath;
-      } else if (noteRes.appendedBlock) {
-        draft.content = appendMarkdownBlockCleanly(draft.content, noteRes.appendedBlock);
-        draft.editRev += 1;
-        draft.dirty = true;
+  // Guard 2: User is viewing a DIFFERENT paper (e.g. switched A -> B and stayed on B)
+  if (!isSamePaperSelected) {
+    const bgDraft = ensureNoteDraft(originPaper, {
+      notePath: originNotePath || noteRes.notePath || '',
+      notesDir: originNotesDir || state.config.notesDir || '',
+      notesDirEpoch: state.notesDirEpoch,
+    });
+    if (bgDraft) {
+      if (bgDraft.editRev === originEditRev && !bgDraft.dirty) {
+        bgDraft.content = noteRes.content;
+      } else if (block && !bgDraft.content.includes(block)) {
+        bgDraft.content = appendMarkdownBlockCleanly(bgDraft.content, block);
+        bgDraft.editRev += 1;
+        bgDraft.dirty = true;
         await flushPaperNoteDraft(originPaperId);
       }
     }
     return;
   }
 
-  // Still on the same paper open instance
-  if (draft.editRev === originEditRev && !draft.dirty) {
-    draft.content = noteRes.content;
-    if (noteRes.notePath) {
-      draft.notePath = noteRes.notePath;
-      state.notePath = noteRes.notePath;
+  // User IS currently on `originPaper` (either never left, or switched A -> B -> A faster than the callback!)
+  // If selectAndOpenPaper(originPaper) is still awaiting openPaper IPC (`el.noteEditor.disabled`),
+  // queue the appended block so openPaper applies it immediately upon populating the editor.
+  if (
+    el.noteEditor.disabled ||
+    (state.notePath &&
+      noteRes.notePath &&
+      normalizePathForCompare(state.notePath) !== normalizePathForCompare(noteRes.notePath))
+  ) {
+    if (block) {
+      const list = state.pendingReconcileBlocks.get(originPaperId) || [];
+      list.push({
+        notePath: noteRes.notePath || originNotePath || '',
+        notesDirEpoch: state.notesDirEpoch,
+        appendedBlock: block,
+      });
+      state.pendingReconcileBlocks.set(originPaperId, list);
     }
+    return;
+  }
+
+  const draft = ensureNoteDraft(originPaper, {
+    notePath: state.notePath || noteRes.notePath || '',
+    notesDir: state.config.notesDir || '',
+    notesDirEpoch: state.notesDirEpoch,
+  });
+  if (!draft) return;
+
+  const isExactSameOpenInstance = state.paperOpenSeq === originOpenSeq;
+  if (
+    isExactSameOpenInstance &&
+    draft.editRev === originEditRev &&
+    !draft.dirty &&
+    el.noteEditor.value === draft.content
+  ) {
+    draft.content = noteRes.content;
     el.noteEditor.value = noteRes.content;
     if (state.notePreviewMode) renderNotePreview();
     updateNoteSaveStatusUi(draft);
     return;
   }
 
-  // Concurrent typing happened on the same paper while the append was in flight -> ordered merge!
+  // Either same paper was reopened (`A -> B -> A` before callback finished) OR user typed concurrently!
+  if (!block) return;
+  const currentEditorText = el.noteEditor.value;
+  if (currentEditorText.includes(block)) {
+    // Already present in editor (e.g. openPaper read disk after appendToNote finished) -> prevent duplicate!
+    if (!draft.dirty) {
+      draft.content = currentEditorText;
+    }
+    updateNoteSaveStatusUi(draft);
+    return;
+  }
+
   const selStart = el.noteEditor.selectionStart;
   const selEnd = el.noteEditor.selectionEnd;
-  const merged = appendMarkdownBlockCleanly(el.noteEditor.value, noteRes.appendedBlock || '');
+  const merged = appendMarkdownBlockCleanly(currentEditorText, block);
   el.noteEditor.value = merged;
   try {
     el.noteEditor.setSelectionRange(selStart, selEnd);
   } catch (_) {}
 
   draft.content = merged;
-  draft.editRev += 1;
-  draft.dirty = true;
+  if (merged === noteRes.content && !draft.dirty) {
+    // Disk already matches `merged` byte-for-byte (e.g. A -> B -> A reopen with no intermediate edits yet)
+    updateNoteSaveStatusUi(draft);
+  } else {
+    draft.editRev += 1;
+    draft.dirty = true;
+    await flushPaperNoteDraft(originPaperId);
+  }
   if (state.notePreviewMode) renderNotePreview();
-  await flushPaperNoteDraft(originPaperId);
 }
 
 // ==================== LIBRARY & COLLECTIONS ====================
@@ -791,6 +902,35 @@ function persistReadingProgress({
 }
 
 // ==================== PDF.JS READER, QUOTE & CROP ====================
+function isAiSendReadyForActivePaper() {
+  if (!state.activePaper || state.readyPdfPaperId !== state.activePaper.id) {
+    return false;
+  }
+  if (!state.aiState || !state.aiState.contextReady) {
+    return false;
+  }
+  if (state.aiState.paperId && state.aiState.paperId !== state.activePaper.id) {
+    return false;
+  }
+  return true;
+}
+
+function syncAiSendControlsEnabled() {
+  const aiSendReady = isAiSendReadyForActivePaper();
+  el.btnSendFullPdf.disabled = !aiSendReady;
+  el.btnCropMode.disabled = !aiSendReady;
+  if (!aiSendReady && state.cropMode) {
+    setCropMode(false);
+  }
+  for (const btn of el.selectionToolbar.querySelectorAll('button[data-action]')) {
+    if (btn.dataset.action === 'note') {
+      btn.disabled = !(state.activePaper && state.readyPdfPaperId === state.activePaper.id);
+    } else {
+      btn.disabled = !aiSendReady;
+    }
+  }
+}
+
 function setReaderControlsEnabled(enabled) {
   el.btnPrevPage.disabled = !enabled;
   el.btnNextPage.disabled = !enabled;
@@ -798,8 +938,7 @@ function setReaderControlsEnabled(enabled) {
   el.btnZoomOut.disabled = !enabled;
   el.btnZoomIn.disabled = !enabled;
   el.zoomSelect.disabled = !enabled;
-  el.btnCropMode.disabled = !enabled;
-  el.btnSendFullPdf.disabled = !enabled;
+  syncAiSendControlsEnabled();
 }
 
 function clearPdfViewer() {
@@ -854,8 +993,16 @@ async function selectAndOpenPaper(paper) {
   const openReqId = ++state.paperOpenSeq;
 
   // Immediately reflect target paper selection and lock reader/send controls until ready
+  if (!prevPaper || prevPaper.id !== paper.id) {
+    state.notePath = '';
+  }
   state.activePaper = paper;
   state.readyPdfPaperId = null;
+  state.aiState = {
+    ...state.aiState,
+    contextReady: false,
+    paperId: paper.id,
+  };
   renderPaperList();
   hideSelectionToolbar();
   clearPdfViewer();
@@ -878,20 +1025,44 @@ async function selectAndOpenPaper(paper) {
     state.bindings = openRes.allBindings || state.bindings;
 
     // 2. Load note into editor (preferring any unpersisted in-memory error draft for this paper!)
+    const openDirEpoch = state.notesDirEpoch;
     const existingDraft = state.noteDrafts.get(paper.id);
-    const hasUnsavedErrorDraft = Boolean(existingDraft && existingDraft.dirty);
+    const hasUnsavedErrorDraft = Boolean(
+      existingDraft &&
+        existingDraft.dirty &&
+        existingDraft.notesDirEpoch === openDirEpoch
+    );
     state.notePath = openRes.note.notePath;
+
+    let resolvedContent = hasUnsavedErrorDraft ? existingDraft.content : openRes.note.content;
+    const queuedBlocks = state.pendingReconcileBlocks.get(paper.id) || [];
+    if (queuedBlocks.length > 0) {
+      state.pendingReconcileBlocks.delete(paper.id);
+      for (const item of queuedBlocks) {
+        if (
+          item.notesDirEpoch === openDirEpoch &&
+          (!item.notePath ||
+            normalizePathForCompare(item.notePath) === normalizePathForCompare(openRes.note.notePath)) &&
+          item.appendedBlock &&
+          !resolvedContent.includes(item.appendedBlock)
+        ) {
+          resolvedContent = appendMarkdownBlockCleanly(resolvedContent, item.appendedBlock);
+        }
+      }
+    }
 
     const activeDraft = ensureNoteDraft(paper, {
       notePath: openRes.note.notePath,
-      content: openRes.note.content,
+      notesDir: openRes.note.notesDir || state.config.notesDir || '',
+      notesDirEpoch: openDirEpoch,
+      content: resolvedContent,
       resetClean: !hasUnsavedErrorDraft,
     });
 
     el.noteFileLabel.textContent = openRes.note.notePath.split(/[/\\]/).pop();
     el.noteFileLabel.title = openRes.note.notePath;
     el.noteEditor.disabled = false;
-    el.noteEditor.value = hasUnsavedErrorDraft ? activeDraft.content : openRes.note.content;
+    el.noteEditor.value = resolvedContent;
     el.btnCaptureAiReply.disabled = false;
     el.btnToggleNotePreview.disabled = false;
     el.btnRevealNote.disabled = false;
@@ -900,7 +1071,15 @@ async function selectAndOpenPaper(paper) {
       renderNotePreview();
     }
 
+    if (openRes.aiSwitch && !openRes.aiSwitch.switched && openRes.aiSwitch.mode && openRes.aiSwitch.mode.endsWith('-ready')) {
+      state.aiState = {
+        ...state.aiState,
+        contextReady: true,
+        paperId: paper.id,
+      };
+    }
     updateSessionBindUi();
+    syncAiSendControlsEnabled();
     if (openRes.aiSwitch && openRes.aiSwitch.switched && openRes.aiSwitch.mode === 'bound') {
       showToast('🔗 右侧已自动切换到本文献上次绑定的专属 AI 会话');
     }
@@ -1344,9 +1523,15 @@ el.selectionToolbar.addEventListener('click', async (e) => {
     const preFlush = await flushPaperNoteDraft(originPaper.id);
     if (!preFlush.ok) return;
 
-    const draft = ensureNoteDraft(originPaper);
+    const originNotesDirEpoch = state.notesDirEpoch;
+    const originNotesDir = state.config.notesDir || '';
+    const draft = ensureNoteDraft(originPaper, {
+      notePath: state.notePath,
+      notesDir: originNotesDir,
+      notesDirEpoch: originNotesDirEpoch,
+    });
     const originEditRev = draft ? draft.editRev : 0;
-    const expectedNotePath = draft ? draft.notePath : undefined;
+    const originNotePath = draft ? draft.notePath : state.notePath || undefined;
 
     const quoted = text
       .split(/\r?\n/)
@@ -1354,17 +1539,30 @@ el.selectionToolbar.addEventListener('click', async (e) => {
       .join('\n');
     const block = `#### 📌 原文摘录 ([P.${page}](#page=${page}))\n${quoted}\n`;
     try {
-      const res = await api.appendNote(originPaper, block, { expectedNotePath });
+      const res = await trackNoteMutation(
+        api.appendNote(originPaper, block, {
+          expectedNotePath: originNotePath,
+          expectedNotesDir: originNotesDir,
+        })
+      );
       await reconcileAppendedNoteResponse({
         originPaper,
         originOpenSeq,
         originEditRev,
+        originNotePath,
+        originNotesDir,
+        originNotesDirEpoch,
         noteRes: res,
       });
       showToast(`📝 已摘录第 ${page} 页片段到底部 Markdown 笔记`);
     } catch (err) {
       showToast(`写入摘录失败: ${err.message || err}`);
     }
+    return;
+  }
+
+  if (!isAiSendReadyForActivePaper()) {
+    showToast('右侧目标对话页面正在切换或尚未就绪，请稍候重试');
     return;
   }
 
@@ -1507,18 +1705,26 @@ async function dispatchScreenshotForPaper({
     if (!preFlush.ok) return;
   }
 
-  const draft = ensureNoteDraft(originPaper);
+  const originNotesDirEpoch = state.notesDirEpoch;
+  const originNotesDir = state.config.notesDir || '';
+  const draft = ensureNoteDraft(originPaper, {
+    notePath:
+      state.activePaper && state.activePaper.id === originPaper.id ? state.notePath : '',
+    notesDir: originNotesDir,
+    notesDirEpoch: originNotesDirEpoch,
+  });
   const originEditRev = draft ? draft.editRev : 0;
-  const expectedNotePath = draft ? draft.notePath : undefined;
+  const originNotePath = draft && draft.notePath ? draft.notePath : undefined;
   const expectedProvider = state.aiState.provider;
 
-  try {
+  const opPromise = (async () => {
     const res = await api.sendScreenshotToAi({
       paper: originPaper,
       page: pageNum,
       dataUrl,
       alsoSaveToNote,
-      expectedNotePath,
+      expectedNotePath: originNotePath,
+      expectedNotesDir: originNotesDir || undefined,
       expectedProvider,
     });
 
@@ -1527,10 +1733,29 @@ async function dispatchScreenshotForPaper({
         originPaper,
         originOpenSeq,
         originEditRev,
+        originNotePath,
+        originNotesDir,
+        originNotesDirEpoch,
         noteRes: res.noteRes,
       });
     }
+    return res;
+  })();
 
+  if (alsoSaveToNote) {
+    trackNoteMutation(opPromise);
+  }
+
+  try {
+    const res = await opPromise;
+    if (res && res.pasteError) {
+      if (res.noteRes) {
+        showToast(`📸 截图已存入《${originPaper.title}》笔记（右侧粘贴已取消：${res.pasteError}）`, 3800);
+      } else {
+        showToast(`截图粘贴失败: ${res.pasteError}`);
+      }
+      return;
+    }
     if (res && res.confirmed) {
       showToast(`📸 第 ${pageNum} 页高清截图附件已在右侧 AI 输入框就绪，按回车即可发送`);
     } else {
@@ -1617,18 +1842,30 @@ el.btnCaptureAiReply.addEventListener('click', async () => {
   const preFlush = await flushPaperNoteDraft(originPaper.id);
   if (!preFlush.ok) return;
 
-  const draft = ensureNoteDraft(originPaper);
+  const originNotesDirEpoch = state.notesDirEpoch;
+  const originNotesDir = state.config.notesDir || '';
+  const draft = ensureNoteDraft(originPaper, {
+    notePath: state.notePath,
+    notesDir: originNotesDir,
+    notesDirEpoch: originNotesDirEpoch,
+  });
   const originEditRev = draft ? draft.editRev : 0;
-  const expectedNotePath = draft ? draft.notePath : undefined;
+  const originNotePath = draft ? draft.notePath : state.notePath || undefined;
 
   try {
-    const res = await api.captureClipboardToNote(originPaper, capturePage, {
-      expectedNotePath,
-    });
+    const res = await trackNoteMutation(
+      api.captureClipboardToNote(originPaper, capturePage, {
+        expectedNotePath: originNotePath,
+        expectedNotesDir: originNotesDir,
+      })
+    );
     await reconcileAppendedNoteResponse({
       originPaper,
       originOpenSeq,
       originEditRev,
+      originNotePath,
+      originNotesDir,
+      originNotesDirEpoch,
       noteRes: res,
     });
     showToast(`📋 已将剪贴板中的 AI 回复归档至笔记（已关联 [P.${capturePage}]）`);
@@ -1641,9 +1878,10 @@ el.btnRevealNote.addEventListener('click', () => {
   if (state.notePath) api.revealFile(state.notePath);
 });
 
-// Flush all dirty notes & pending progress before window close!
+// Flush all dirty notes, in-flight appends, & pending progress before window close!
 api.onFlushBeforeClose(async () => {
   try {
+    await waitForPendingNoteMutations();
     const [noteRes] = await Promise.all([
       flushAllDirtyNoteDrafts(),
       state.pendingProgressPromise.catch(() => {}),
@@ -1689,12 +1927,18 @@ for (const tab of el.providerTabs) {
   tab.addEventListener('click', async () => {
     const provider = tab.dataset.provider;
     state.aiState.provider = provider;
+    state.aiState.contextReady = false;
     updateProviderTabsUi(provider);
     updateSessionBindUi();
+    syncAiSendControlsEnabled();
     const res = await api.switchAiProvider(provider);
     if (res && res.provider === state.aiState.provider) {
       state.aiState.url = res.url;
+      if (typeof res.contextReady === 'boolean') {
+        state.aiState.contextReady = res.contextReady;
+      }
       updateSessionBindUi();
+      syncAiSendControlsEnabled();
     }
   });
 }
@@ -1743,6 +1987,7 @@ api.onAiStateChanged((nextState) => {
     }
   }
   updateSessionBindUi();
+  syncAiSendControlsEnabled();
 });
 
 // ==================== TOOLBAR BUTTONS & FULL-PDF CONTEXT BRIDGE ====================
@@ -1783,7 +2028,7 @@ el.btnCropMode.addEventListener('click', () => setCropMode(!state.cropMode));
 
 el.btnSendFullPdf.addEventListener('click', async () => {
   const targetPaper = state.activePaper;
-  if (!targetPaper || !targetPaper.pdfPath || state.readyPdfPaperId !== targetPaper.id) return;
+  if (!targetPaper || !targetPaper.pdfPath || !isAiSendReadyForActivePaper()) return;
   try {
     const res = await api.sendFullPdfToAi({
       pdfPath: targetPaper.pdfPath,
@@ -1805,7 +2050,7 @@ el.btnSendFullPdf.addEventListener('dragstart', (e) => {
   if (
     state.activePaper &&
     state.activePaper.pdfPath &&
-    state.readyPdfPaperId === state.activePaper.id
+    isAiSendReadyForActivePaper()
   ) {
     api.startPdfNativeDrag(state.activePaper.pdfPath);
   }
@@ -1946,18 +2191,28 @@ el.btnSaveSettings.addEventListener('click', async () => {
     return;
   }
 
-  // 1. Always commit & await uncommitted edits to the OLD directory BEFORE switching directories!
+  const oldNotesDir = state.config.notesDir || '';
+  const dirChanged = normalizePathForCompare(nextNotesDir) !== normalizePathForCompare(oldNotesDir);
+  let migrationSummary = null;
+
+  // 1. Always commit & await uncommitted typed edits to the OLD directory first!
+  //    When migration is checked, also wait for in-flight screenshot/append operations before copying;
+  //    when migration is unchecked, switch immediately while in-flight operations write strictly to their anchored old directory.
   const flushRes = await flushAllDirtyNoteDrafts();
   if (!flushRes.ok) {
     return;
   }
-
-  const oldNotesDir = state.config.notesDir || '';
-  const dirChanged = nextNotesDir !== oldNotesDir;
-  let migrationSummary = null;
+  if (dirChanged && el.cfgMigrateNotes.checked) {
+    await waitForPendingNoteMutations();
+  }
 
   try {
     if (dirChanged) {
+      // Advance directory epoch immediately so any late async callback from an older epoch cannot touch new dir drafts
+      state.notesDirEpoch += 1;
+      state.noteDrafts.clear();
+      state.pendingReconcileBlocks.clear();
+
       migrationSummary = await api.changeNotesDir({
         newNotesDir: nextNotesDir,
         migrate: el.cfgMigrateNotes.checked,
@@ -1979,30 +2234,35 @@ el.btnSaveSettings.addEventListener('click', async () => {
 
   closeSettingsModal();
 
-  // 2. If notesDir changed, clear old-directory drafts and immediately reload active paper's note from the new directory!
-  if (dirChanged) {
-    state.noteDrafts.clear();
-    if (state.activePaper) {
-      const targetPaper = state.activePaper;
-      const openSeqSnapshot = state.paperOpenSeq;
-      try {
-        const reloaded = await api.reloadPaperNote(targetPaper);
-        if (state.activePaper && state.activePaper.id === targetPaper.id && state.paperOpenSeq === openSeqSnapshot) {
-          state.notePath = reloaded.notePath;
-          const freshDraft = ensureNoteDraft(targetPaper, {
-            notePath: reloaded.notePath,
-            content: reloaded.content,
-            resetClean: true,
-          });
-          el.noteFileLabel.textContent = reloaded.notePath.split(/[/\\]/).pop();
-          el.noteFileLabel.title = reloaded.notePath;
-          el.noteEditor.value = reloaded.content;
-          updateNoteSaveStatusUi(freshDraft);
-          if (state.notePreviewMode) renderNotePreview();
-        }
-      } catch (err) {
-        showToast(`重新加载新目录笔记失败: ${err.message || err}`);
+  // 2. If notesDir changed, immediately reload active paper's note from the new directory!
+  if (dirChanged && state.activePaper) {
+    const targetPaper = state.activePaper;
+    const openSeqSnapshot = state.paperOpenSeq;
+    const newDirEpoch = state.notesDirEpoch;
+    try {
+      const reloaded = await api.reloadPaperNote(targetPaper);
+      if (
+        state.activePaper &&
+        state.activePaper.id === targetPaper.id &&
+        state.paperOpenSeq === openSeqSnapshot &&
+        state.notesDirEpoch === newDirEpoch
+      ) {
+        state.notePath = reloaded.notePath;
+        const freshDraft = ensureNoteDraft(targetPaper, {
+          notePath: reloaded.notePath,
+          notesDir: reloaded.notesDir || nextNotesDir,
+          notesDirEpoch: newDirEpoch,
+          content: reloaded.content,
+          resetClean: true,
+        });
+        el.noteFileLabel.textContent = reloaded.notePath.split(/[/\\]/).pop();
+        el.noteFileLabel.title = reloaded.notePath;
+        el.noteEditor.value = reloaded.content;
+        updateNoteSaveStatusUi(freshDraft);
+        if (state.notePreviewMode) renderNotePreview();
       }
+    } catch (err) {
+      showToast(`重新加载新目录笔记失败: ${err.message || err}`);
     }
   }
 

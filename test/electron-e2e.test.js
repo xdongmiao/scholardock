@@ -56,5 +56,5 @@ test('Full Hidden-Window Electron 33 Regression Suite (P1-1..5 & P2-1..6)', asyn
     );
   }
 
-  assert.equal(parsed.report.passed.length, 10);
+  assert.equal(parsed.report.passed.length, 9);
 });

@@ -90,6 +90,32 @@ test('StorageService rejects empty notesDir, serializes per-paper note writes, a
   assert.equal(reloadedInDir2.notePath, dir2ExistingPath);
   assert.ok(reloadedInDir2.content.includes('DO NOT CLOBBER'));
 
+  // 4) Real filesystem write failure (EISDIR) inside _enqueueNoteOp must reject cleanly to caller
+  //    with ZERO secondary unhandledRejection events, and allow subsequent queued writes to continue
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const dirAsFileTarget = path.join(tmpRoot, 'not-a-regular-file-dir');
+    fs.mkdirSync(dirAsFileTarget, { recursive: true });
+    await assert.rejects(
+      storage.saveNote(paper, 'SHOULD_FAIL_WITH_EISDIR', {
+        expectedNotePath: dirAsFileTarget,
+      }),
+      /EISDIR|illegal operation on a directory/i
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(unhandled.length, 0, 'Failed queued write must not emit unhandledRejection');
+
+    // Queue for `paper` must remain healthy after rejection
+    await storage.saveNote(paper, '# RECOVERED_AFTER_EISDIR\n', {
+      expectedNotePath: dir2ExistingPath,
+    });
+    assert.equal(fs.readFileSync(dir2ExistingPath, 'utf8'), '# RECOVERED_AFTER_EISDIR\n');
+  } finally {
+    process.removeListener('unhandledRejection', onUnhandled);
+  }
+
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 });
 
@@ -145,23 +171,41 @@ test('StorageService isolates cross-library same-key items and only auto-migrate
     year: '2024',
   };
   const itemUnique = {
-    id: 'zotero:1:UNIQUE01',
+    id: 'zotero:3:UNIQUE01',
     source: 'zotero',
-    libraryID: 1,
+    libraryID: 3,
     key: 'UNIQUE01',
-    title: 'Unique Paper',
-    authors: ['Author U'],
-    year: '2023',
+    title: 'Paper',
+    authors: [],
+    year: '',
   };
+
+  // Pre-seed a real 1.0.0 note file ("Paper_UNIQUE01.md") for non-1 libraryID=3 before migration
+  const legacyLib3NotePath = path.join(storage.getConfig().notesDir, 'Paper_UNIQUE01.md');
+  fs.writeFileSync(
+    legacyLib3NotePath,
+    '# Legacy 1.0.0 Non-Default Library Note\nPRESERVED_LIB3_CONTENT\n',
+    'utf8'
+  );
 
   storage.migrateLegacyZoteroBindings([itemLib1, itemLib2, itemUnique]);
 
-  // Unique key migrated cleanly
+  // Unique key in libraryID=3 migrated cleanly AND continues using existing Paper_UNIQUE01.md!
   assert.equal(
-    storage.getBinding('zotero:1:UNIQUE01').sessions.gemini,
+    storage.getBinding('zotero:3:UNIQUE01').sessions.gemini,
     'https://gemini.google.com/app/unique_thread'
   );
+  assert.equal(storage.getBinding('zotero:3:UNIQUE01').lastPage, 7);
   assert.equal(storage.getAllBindings()['zotero:UNIQUE01'], undefined);
+
+  const openedUniqueLib3 = await storage.loadOrInitNote(itemUnique);
+  assert.equal(openedUniqueLib3.notePath, legacyLib3NotePath);
+  assert.ok(openedUniqueLib3.content.includes('PRESERVED_LIB3_CONTENT'));
+  assert.equal(
+    fs.existsSync(path.join(storage.getConfig().notesDir, 'Paper_L3_UNIQUE01.md')),
+    false,
+    'Must continue legacy Paper_UNIQUE01.md instead of creating duplicate Paper_L3_UNIQUE01.md'
+  );
 
   // Ambiguous key across library 1 and library 2 must NOT be auto-assigned to either
   assert.equal(storage.getBinding('zotero:1:EXAMPLE1').sessions.gemini, undefined);

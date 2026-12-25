@@ -1,8 +1,9 @@
 'use strict';
 
 /**
- * Full Hidden-Window Electron 33 Integration & Regression Runner
- * Dynamically verifies all P1 (1–5) and P2 (1–6) scenarios from the ScholarDock 1.0.0 code review.
+ * Production-IPC Hidden-Window Electron 33 Integration & Regression Suite
+ * Exercises real `registerIpcHandlers` & `attachWindowCloseFlushGuard` from `src/main/main.js`
+ * and real `AiWebViewManager` + `StorageService`, isolating only local HTTP & an in-memory clipboard adapter.
  */
 
 process.env.SCHOLARDOCK_SKIP_AUTO_BOOT = '1';
@@ -12,29 +13,28 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const http = require('node:http');
-const { app, BrowserWindow, ipcMain, clipboard } = require('electron');
+const initSqlJs = require('sql.js');
+const { app, BrowserWindow, clipboard: osClipboard } = require('electron');
 
 const { StorageService } = require('../src/main/storage-service');
 const { AiWebViewManager, getPdfDragIcon } = require('../src/main/ai-bridge');
-const { buildQuotePrompt } = require('../src/main/main');
+const {
+  registerIpcHandlers,
+  attachWindowCloseFlushGuard,
+} = require('../src/main/main');
 
 const resultFile = process.argv[2] || path.join(os.tmpdir(), 'scholardock-e2e-result.json');
-
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/**
- * Build a minimal, 100% standards-compliant multi-page A4 PDF (595 x 842 pt)
- * with selectable Helvetica text on each page so PDF.js renders real canvases & textLayers.
- */
 function buildSyntheticPdfBuffer(pageTexts) {
   const objects = [];
   const addObj = (body) => {
     objects.push(body);
-    return objects.length; // 1-based object ID
+    return objects.length;
   };
 
   const fontId = addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
-  const pagesPlaceholderId = addObj(''); // filled once kids are known
+  const pagesPlaceholderId = addObj('');
   const kidIds = [];
 
   for (const rawText of pageTexts) {
@@ -73,11 +73,85 @@ function buildSyntheticPdfBuffer(pageTexts) {
 }
 
 /**
- * Start a strictly local offline HTTP server simulating Gemini, ChatGPT, and a login page without input box.
+ * Isolated in-memory clipboard + WebContents paste adapter so automated tests NEVER touch
+ * the user's Windows system clipboard while exercising real AiWebViewManager paste pipelines.
  */
-function startOfflineAiServer() {
-  const server = http.createServer((req, res) => {
+function createIsolatedClipboardAdapter(hooks) {
+  const state = {
+    kind: 'empty',
+    text: '',
+    imageDataUrl: '',
+    filePath: '',
+    fileHistory: [],
+  };
+
+  return {
+    getState: () => ({ ...state, fileHistory: [...state.fileHistory] }),
+    readText: () => (state.kind === 'text' ? state.text : ''),
+    writeText: (text) => {
+      state.kind = 'text';
+      state.text = String(text ?? '');
+    },
+    writeImage: (_img, dataUrl = '') => {
+      state.kind = 'image';
+      state.imageDataUrl = String(dataUrl || 'data:image/png;base64,isolated');
+    },
+    writeFileDrop: (filePath) => {
+      if (!filePath || !fs.existsSync(filePath)) {
+        throw new Error(`文件不存在: ${filePath}`);
+      }
+      state.kind = 'file';
+      state.filePath = filePath;
+      state.fileHistory.push(filePath);
+      return { method: 'isolated-file-drop', ok: true };
+    },
+    pasteToWebContents: async (wc) => {
+      if (hooks.pasteDelayMs > 0) {
+        await sleep(hooks.pasteDelayMs);
+      }
+      if (!wc || wc.isDestroyed()) return;
+      const snap = { ...state };
+      await wc.executeJavaScript(
+        `(() => {
+          const payload = ${JSON.stringify(snap)};
+          const active = document.activeElement;
+          if (payload.kind === 'text') {
+            if (active && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT')) {
+              const start = active.selectionStart ?? active.value.length;
+              const end = active.selectionEnd ?? active.value.length;
+              active.value = active.value.slice(0, start) + payload.text + active.value.slice(end);
+              active.dispatchEvent(new Event('input', { bubbles: true }));
+            } else if (active && active.isContentEditable) {
+              active.innerText = (active.innerText || '') + payload.text;
+              active.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+          } else if (payload.kind === 'image' || payload.kind === 'file') {
+            const host = document.getElementById('attachments') || document.body;
+            const chip = document.createElement('div');
+            chip.setAttribute('data-attachment', '1');
+            chip.dataset.kind = payload.kind;
+            chip.textContent = payload.kind === 'file' ? payload.filePath : 'pasted-image';
+            host.appendChild(chip);
+          }
+        })();`,
+        true
+      );
+    },
+  };
+}
+
+/**
+ * Local offline AI server supporting delayed routes (e.g. `/app/slowA` taking 700ms).
+ */
+function startOfflineAiServer(hooks) {
+  const server = http.createServer(async (req, res) => {
     const reqUrl = req.url || '/';
+    const routeDelay = hooks.httpDelayMsByPath.get(reqUrl) || 0;
+    if (routeDelay > 0) {
+      await sleep(routeDelay);
+    }
+    if (res.writableEnded || res.destroyed) return;
+
     if (reqUrl.startsWith('/login-no-input')) {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(`<!DOCTYPE html><html><head><title>Sign In Required</title></head>
@@ -88,21 +162,9 @@ function startOfflineAiServer() {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(`<!DOCTYPE html><html><head><title>Offline AI (${reqUrl})</title></head>
       <body style="margin:0;padding:16px;background:#111;color:#eee;">
+        <div id="route-banner">${reqUrl}</div>
         <div id="attachments"></div>
         <textarea id="prompt-textarea" style="width:300px;height:100px;display:block;"></textarea>
-        <script>
-          document.addEventListener('paste', (e) => {
-            const items = (e.clipboardData && e.clipboardData.items) || [];
-            for (const it of items) {
-              if (it.kind === 'file') {
-                const chip = document.createElement('div');
-                chip.setAttribute('data-attachment', '1');
-                chip.textContent = 'attached-file';
-                document.getElementById('attachments').appendChild(chip);
-              }
-            }
-          });
-        </script>
       </body></html>`);
   });
 
@@ -116,28 +178,49 @@ function startOfflineAiServer() {
 
 async function runAllSuites() {
   const report = { passed: [], failed: [] };
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-e2e-suite-'));
-  const aiSrv = await startOfflineAiServer();
-
-  // Configurable artificial delays & fault injection hooks for deterministic concurrency tests
-  const hooks = {
-    screenshotDelayMsByPaperId: new Map(),
-    pdfReadDelayMsByPath: new Map(),
-    failNextNoteSaveCount: 0,
-    lastSentFullPdf: null,
+  const unhandledRejections = [];
+  const onUnhandledRejection = (reason) => {
+    unhandledRejections.push(reason ? reason.stack || reason.message || String(reason) : 'unknown');
   };
+  process.on('unhandledRejection', onUnhandledRejection);
+
+  // Snapshot OS clipboard before starting so we can verify 0 side-effects (and restore if ever needed)
+  const initialOsClipboardText = osClipboard.readText();
+
+  const hooks = {
+    httpDelayMsByPath: new Map(),
+    pdfReadDelayMsByPath: new Map(),
+    screenshotNoteSaveDelayMs: 0,
+    screenshotSaveGate: null,
+    pasteDelayMs: 0,
+    dialogResponsesQueue: [],
+    dialogCalls: [],
+  };
+
+  const isolatedClipboard = createIsolatedClipboardAdapter(hooks);
+  const testDialogAdapter = {
+    showOpenDialog: async () => ({ canceled: true, filePaths: [] }),
+    showMessageBox: async (_win, opts) => {
+      hooks.dialogCalls.push({ title: opts.title, message: opts.message, buttons: opts.buttons });
+      const nextResp = hooks.dialogResponsesQueue.length ? hooks.dialogResponsesQueue.shift() : 1;
+      return { response: nextResp };
+    },
+  };
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-audit2-e2e-'));
+  const aiSrv = await startOfflineAiServer(hooks);
 
   let mainWindow = null;
   let aiManager = null;
-  let latestOpenSeq = 0;
-  let isWindowCloseConfirmed = false;
-  let pendingCloseFlushResolver = null;
+  let storage = null;
 
   try {
     const notesDirOld = path.join(tmpRoot, 'notes-old');
     const notesDirNew = path.join(tmpRoot, 'notes-new');
+    const notesDirThird = path.join(tmpRoot, 'notes-third');
     fs.mkdirSync(notesDirOld, { recursive: true });
     fs.mkdirSync(notesDirNew, { recursive: true });
+    fs.mkdirSync(notesDirThird, { recursive: true });
 
     const pdfAPath = path.join(tmpRoot, 'Paper_A_One_Page.pdf');
     const pdfBPath = path.join(tmpRoot, 'Paper_B_Two_Pages.pdf');
@@ -149,12 +232,12 @@ async function runAllSuites() {
       buildSyntheticPdfBuffer(['paper C page 1 body', 'paper C page 2 body', 'paper C page 3 body'])
     );
 
-    const storage = new StorageService({
+    storage = new StorageService({
       userDataDir: path.join(tmpRoot, 'userData'),
       defaultZoteroInfo: { dataDir: path.join(tmpRoot, 'NoZotero'), attachmentBaseDir: '' },
       defaultDocumentsDir: tmpRoot,
     });
-    storage.updateConfig({ notesDir: notesDirOld });
+    storage.updateConfig({ notesDir: notesDirOld, aiProxyRules: 'direct' });
 
     const imported = storage.importLocalPdfs([pdfAPath, pdfBPath, pdfCPath], { copyFile: false });
     const paperA = imported.find((p) => p.pdfPath === pdfAPath);
@@ -166,137 +249,29 @@ async function runAllSuites() {
       chatgpt: { id: 'chatgpt', name: 'ChatGPT', homeUrl: `${aiSrv.baseUrl}/` },
       claude: { id: 'claude', name: 'Claude', homeUrl: `${aiSrv.baseUrl}/new` },
     };
-    const testPartition = `persist:sd-test-${Date.now()}`;
+    const testPartition = `persist:sd-audit2-${Date.now()}`;
 
-    // Register IPC handlers mirroring main.js with controllable test delay hooks
-    ipcMain.handle('app:bootstrap', async () => ({
-      config: storage.getConfig(),
-      zoteroLibrary: { connected: false, collections: [], items: [], walWarning: null },
-      localLibrary: storage.getLocalLibrary(),
-      zoteroPing: { running: false },
-      bindings: storage.getAllBindings(),
-      aiState: {
-        provider: aiManager ? aiManager.activeProvider : 'gemini',
-        url: aiManager ? aiManager.getCurrentUrl() : testProviders.gemini.homeUrl,
+    // Register 100% PRODUCTION IPC handlers from src/main/main.js
+    registerIpcHandlers({
+      getMainWindow: () => mainWindow,
+      getStorage: () => storage,
+      getAiManager: () => aiManager,
+      clipboardAdapter: isolatedClipboard,
+      dialogAdapter: testDialogAdapter,
+      onBeforeReadPdf: async (pdfPath) => {
+        const d = hooks.pdfReadDelayMsByPath.get(pdfPath) || 0;
+        if (d > 0) await sleep(d);
       },
-    }));
-
-    ipcMain.on('app:close-flush-done', (_ev, payload) => {
-      if (pendingCloseFlushResolver) {
-        const r = pendingCloseFlushResolver;
-        pendingCloseFlushResolver = null;
-        r(payload || { ok: true });
-      }
-    });
-
-    ipcMain.handle('library:refresh', async () => ({
-      zoteroLibrary: { connected: false, collections: [], items: [], walWarning: null },
-      localLibrary: storage.getLocalLibrary(),
-      zoteroPing: { running: false },
-      bindings: storage.getAllBindings(),
-    }));
-
-    ipcMain.handle('pdf:read-bytes', async (_ev, pdfPath) => {
-      const delay = hooks.pdfReadDelayMsByPath.get(pdfPath) || 0;
-      if (delay > 0) await sleep(delay);
-      const buf = await fs.promises.readFile(pdfPath);
-      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-    });
-
-    ipcMain.handle('paper:open', async (_ev, payload) => {
-      const paper = payload && payload.paper ? payload.paper : payload;
-      const openSeq = payload && typeof payload.openSeq === 'number' ? payload.openSeq : ++latestOpenSeq;
-      if (openSeq >= latestOpenSeq) latestOpenSeq = openSeq;
-      storage.updateBinding(paper.id, { lastOpenedAt: new Date().toISOString() });
-      const note = await storage.loadOrInitNote(paper);
-      const binding = storage.getBinding(paper.id);
-      const aiSwitch =
-        aiManager && openSeq === latestOpenSeq
-          ? aiManager.setActivePaper(paper.id)
-          : { switched: false, stale: true };
-      return { note, binding, aiSwitch, allBindings: storage.getAllBindings() };
-    });
-
-    ipcMain.handle('paper:reload-note', async (_ev, paper) => storage.loadOrInitNote(paper));
-    ipcMain.handle('paper:update-progress', async (_ev, { paperId, lastPage, scale }) =>
-      storage.updateBinding(paperId, {
-        ...(lastPage != null ? { lastPage: Number(lastPage) } : {}),
-        ...(scale != null ? { scale: String(scale) } : {}),
-      })
-    );
-
-    ipcMain.handle('note:save', async (_ev, { paper, content, options }) => {
-      if (hooks.failNextNoteSaveCount > 0) {
-        hooks.failNextNoteSaveCount -= 1;
-        throw new Error('模拟磁盘只读写入失败 (EACCES)');
-      }
-      return storage.saveNote(paper, content, options || {});
-    });
-
-    ipcMain.handle('note:append', async (_ev, { paper, markdownBlock, options }) =>
-      storage.appendToNote(paper, markdownBlock, options || {})
-    );
-
-    ipcMain.handle('note:capture-clipboard', async (_ev, { paper, page, options }) => {
-      const clipText = clipboard.readText().trim();
-      if (!clipText) throw new Error('剪贴板为空');
-      const block = `### 🤖 Gemini 解析 · [P.${page || 1}](#page=${page || 1})\n\n${clipText}\n`;
-      return storage.appendToNote(paper, block, options || {});
-    });
-
-    ipcMain.handle('ai:set-bounds', async (_ev, rect) => {
-      if (aiManager) aiManager.setBounds(rect);
-      return { ok: true };
-    });
-    ipcMain.handle('ai:set-visible', async (_ev, v) => {
-      if (aiManager) aiManager.setVisible(v);
-      return { ok: true };
-    });
-    ipcMain.handle('ai:switch-provider', async (_ev, p) => aiManager.switchProvider(p));
-    ipcMain.handle('ai:navigate', async (_ev, act) => aiManager.navigate(act));
-    ipcMain.handle('ai:bind-current-url', async (_ev, { paperId }) =>
-      aiManager.bindCurrentUrlToPaper(paperId)
-    );
-    ipcMain.handle('ai:unbind-url', async (_ev, { paperId }) =>
-      aiManager.unbindPaperSession(paperId)
-    );
-
-    ipcMain.handle('ai:send-quote', async (_ev, { paper, page, selectedText, mode, expectedProvider }) => {
-      const formatted = buildQuotePrompt({ paper, page, selectedText, mode });
-      return aiManager.pasteTextToAi(formatted, {
-        expectedPaperId: paper && paper.id,
-        expectedProvider,
-      });
-    });
-
-    ipcMain.handle(
-      'ai:send-screenshot',
-      async (_ev, { paper, page, dataUrl, alsoSaveToNote, expectedNotePath }) => {
-        const delay = (paper && hooks.screenshotDelayMsByPaperId.get(paper.id)) || 0;
-        if (delay > 0) await sleep(delay);
-
-        // Save to origin paper's note even if user switched papers while waiting (mirrors main.js behavior!)
-        let noteRes = null;
-        if (alsoSaveToNote && paper) {
-          const savedImg = storage.saveCroppedImageAsset(paper, dataUrl, page || 1);
-          const mdBlock = `#### 📸 截图摘录 ([P.${page || 1}](#page=${page || 1}))\n![P.${page || 1} 截图](${savedImg.relMarkdownPath})\n`;
-          noteRes = await storage.appendToNote(paper, mdBlock, { expectedNotePath });
+      onBeforeScreenshotNoteSave: async () => {
+        if (hooks.screenshotSaveGate) {
+          await hooks.screenshotSaveGate;
         }
-        return { ok: true, provider: aiManager.activeProvider, status: 'confirmed', confirmed: true, noteRes };
-      }
-    );
-
-    ipcMain.handle('ai:send-full-pdf', async (_ev, { pdfPath, paperId, expectedProvider }) => {
-      hooks.lastSentFullPdf = { pdfPath, paperId, expectedProvider };
-      return { ok: true, status: 'paste_attempted', confirmed: false };
+        if (hooks.screenshotNoteSaveDelayMs > 0) {
+          await sleep(hooks.screenshotNoteSaveDelayMs);
+        }
+      },
     });
 
-    ipcMain.handle('config:change-notes-dir', async (_ev, { newNotesDir, migrate }) =>
-      storage.changeNotesDirectory(newNotesDir, { migrate: Boolean(migrate) })
-    );
-    ipcMain.handle('config:update', async (_ev, patch) => storage.updateConfig(patch));
-
-    // Create hidden BrowserWindow loading the actual ScholarDock UI
     mainWindow = new BrowserWindow({
       width: 1520,
       height: 940,
@@ -315,6 +290,7 @@ async function runAllSuites() {
       storage,
       providers: testProviders,
       partitionName: testPartition,
+      clipboardAdapter: isolatedClipboard,
       onStateChange: (st) => {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('ai:state-changed', {
@@ -325,72 +301,58 @@ async function runAllSuites() {
       },
     });
 
-    mainWindow.on('close', (e) => {
-      if (isWindowCloseConfirmed) {
-        if (aiManager) {
-          aiManager.destroy();
-          aiManager = null;
-        }
-        return;
-      }
-      e.preventDefault();
-      (async () => {
-        await new Promise((resolve) => {
-          pendingCloseFlushResolver = resolve;
-          mainWindow.webContents.send('app:flush-before-close');
-          setTimeout(resolve, 2000);
-        });
-        await storage.flushAllNoteQueues();
-        isWindowCloseConfirmed = true;
-        if (aiManager) {
-          aiManager.destroy();
-          aiManager = null;
-        }
-        mainWindow.close();
-      })();
+    // Attach 100% PRODUCTION window-close flush guard with 240ms timeout so we can test timeout & normal flush
+    attachWindowCloseFlushGuard(mainWindow, {
+      getStorage: () => storage,
+      getAiManager: () => aiManager,
+      onConfirmedDestroy: () => {
+        aiManager = null;
+      },
+      dialogAdapter: testDialogAdapter,
+      flushTimeoutMs: 240,
     });
 
     await mainWindow.loadFile(path.join(__dirname, '..', 'src', 'renderer', 'index.html'));
     aiManager.init();
 
     const wc = mainWindow.webContents;
-    const waitUntilReady = async () => {
-      for (let i = 0; i < 60; i++) {
-        const ready = await wc.executeJavaScript('Boolean(window.__scholarDockReady)');
-        if (ready) return;
-        await sleep(50);
-      }
-      throw new Error('Renderer failed to finish initApp()');
-    };
-    await waitUntilReady();
+    for (let i = 0; i < 60; i++) {
+      if (await wc.executeJavaScript('Boolean(window.__scholarDockReady)')) break;
+      await sleep(50);
+    }
+    await aiManager._waitForViewReady('gemini', 5000);
 
     const onePxPng =
       'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
     // =========================================================================
-    // SUITE 1A: P1-1 — Delayed Screenshot on A -> Switch to B & Edit -> A returns -> Switch back to A
+    // 1. Audit-1 P1-1 & Audit-2 P1-3:
+    //    (a) A slow screenshot -> switch to B & edit -> A finishes -> B untouched
+    //    (b) Fast A -> B -> A BEFORE screenshot callback finishes, then user types "-EDIT" -> screenshot NOT lost & NOT duplicated!
     // =========================================================================
     await wc.executeJavaScript(
       `window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperA)})`
     );
-    await sleep(120);
+    await aiManager._waitForViewReady('gemini', 5000);
 
-    // Type A-start and flush
     await wc.executeJavaScript(`(() => {
       const ed = document.getElementById('note-editor');
-      ed.value = 'A-start\\n';
+      ed.value = 'A-base';
       ed.dispatchEvent(new Event('input'));
       return window.__scholarDockDebug.flushAllDirtyNoteDrafts();
     })()`);
+    const noteAPathOld = storage.resolveNotePath(paperA, notesDirOld);
+    const noteBPathOld = storage.resolveNotePath(paperB, notesDirOld);
+    assert.equal(fs.readFileSync(noteAPathOld, 'utf8'), 'A-base');
 
-    const noteAPath = storage.resolveNotePath(paperA);
-    assert.equal(fs.readFileSync(noteAPath, 'utf8'), 'A-start\n');
-
-    // Delay Paper A's screenshot by 280ms, fire screenshot WITHOUT awaiting in renderer, then switch to B at 40ms
-    hooks.screenshotDelayMsByPaperId.set(paperA.id, 280);
+    // (1a) A slow screenshot -> switch to B & stay on B while A finishes -> B editor & disk untouched!
+    let releaseStayOnBGate;
+    hooks.screenshotSaveGate = new Promise((r) => {
+      releaseStayOnBGate = r;
+    });
     await wc.executeJavaScript(`(() => {
       const st = window.__scholarDockDebug.getState();
-      window.__lastCropPromise = window.__scholarDockDebug.dispatchScreenshotForPaper({
+      window.__stayOnBCropPromise = window.__scholarDockDebug.dispatchScreenshotForPaper({
         originPaper: { ...st.activePaper },
         originOpenSeq: st.paperOpenSeq,
         pageNum: 1,
@@ -398,42 +360,206 @@ async function runAllSuites() {
         alsoSaveToNote: true,
       });
     })()`);
-
-    await sleep(40);
+    await sleep(35);
     await wc.executeJavaScript(`(async () => {
       await window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperB)});
       const ed = document.getElementById('note-editor');
-      ed.value = 'B-start-and-typed-live\\n';
+      ed.value = 'B-stay-on-B-body\\n';
       ed.dispatchEvent(new Event('input'));
     })()`);
+    hooks.screenshotSaveGate = null;
+    releaseStayOnBGate();
+    await wc.executeJavaScript('window.__stayOnBCropPromise');
+    await wc.executeJavaScript('window.__scholarDockDebug.flushAllDirtyNoteDrafts()');
 
-    // Wait 600ms so both A's 280ms screenshot AND B's 450ms autosave complete
-    await sleep(600);
-    await wc.executeJavaScript('window.__lastCropPromise');
-    hooks.screenshotDelayMsByPaperId.delete(paperA.id);
+    assert.equal(fs.readFileSync(noteBPathOld, 'utf8'), 'B-stay-on-B-body\n');
+    assert.equal(
+      (fs.readFileSync(noteAPathOld, 'utf8').match(/📸 截图摘录/g) || []).length,
+      1,
+      'A disk note must receive screenshot 1 while user stayed on B'
+    );
 
-    const editorOnB = await wc.executeJavaScript(`document.getElementById('note-editor').value`);
-    const noteBPath = storage.resolveNotePath(paperB);
-    const diskA = fs.readFileSync(noteAPath, 'utf8');
-    const diskB = fs.readFileSync(noteBPath, 'utf8');
-
-    assert.equal(editorOnB, 'B-start-and-typed-live\n', 'B editor must NOT be clobbered by A screenshot');
-    assert.equal(diskB, 'B-start-and-typed-live\n', 'B disk file must NOT contain A content');
-    assert.ok(diskA.includes('A-start'), 'A disk file must preserve A-start');
-    assert.ok(diskA.includes('📸 截图摘录'), 'A disk file must receive A screenshot');
-
-    // Switch back B -> A and verify editor shows A-start + screenshot
+    // Reopen A (now has A-base + 1 screenshot) and reset to clean 'A-base-reopen' for clean 1b test
     await wc.executeJavaScript(
       `window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperA)})`
     );
-    const editorBackOnA = await wc.executeJavaScript(`document.getElementById('note-editor').value`);
-    assert.ok(editorBackOnA.includes('A-start') && editorBackOnA.includes('📸 截图摘录'));
+    await aiManager._waitForViewReady('gemini', 5000);
+    await wc.executeJavaScript(`(() => {
+      const ed = document.getElementById('note-editor');
+      ed.value = 'A-base';
+      ed.dispatchEvent(new Event('input'));
+      return window.__scholarDockDebug.flushAllDirtyNoteDrafts();
+    })()`);
+    assert.equal(fs.readFileSync(noteAPathOld, 'utf8'), 'A-base');
 
-    // Same-paper concurrent typing while slow screenshot is in flight on A
-    hooks.screenshotDelayMsByPaperId.set(paperA.id, 240);
+    // (1b) Fast A -> B -> A BEFORE screenshot callback returns!
+    let releaseFastReopenGate;
+    hooks.screenshotSaveGate = new Promise((r) => {
+      releaseFastReopenGate = r;
+    });
     await wc.executeJavaScript(`(() => {
       const st = window.__scholarDockDebug.getState();
-      window.__samePaperCrop = window.__scholarDockDebug.dispatchScreenshotForPaper({
+      window.__fastReopenCropDone = false;
+      window.__fastReopenCropPromise = window.__scholarDockDebug
+        .dispatchScreenshotForPaper({
+          originPaper: { ...st.activePaper },
+          originOpenSeq: st.paperOpenSeq,
+          pageNum: 1,
+          dataUrl: ${JSON.stringify(onePxPng)},
+          alsoSaveToNote: true,
+        })
+        .then(() => { window.__fastReopenCropDone = true; });
+    })()`);
+
+    // Switch to B, edit B, then switch BACK to A while screenshot callback is gated mid-flight!
+    await sleep(35);
+    await wc.executeJavaScript(`(async () => {
+      await window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperB)});
+      const ed = document.getElementById('note-editor');
+      ed.value = 'B-isolated-body\\n';
+      ed.dispatchEvent(new Event('input'));
+    })()`);
+    await sleep(35);
+    await wc.executeJavaScript(
+      `window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperA)})`
+    );
+
+    const cropAlreadyDoneAtReopen = await wc.executeJavaScript('Boolean(window.__fastReopenCropDone)');
+    assert.equal(
+      cropAlreadyDoneAtReopen,
+      false,
+      'Must have returned to Paper A BEFORE screenshot callback finished'
+    );
+
+    // Release gate so screenshot callback arrives while reopened A is active, THEN type "-EDIT" at end!
+    hooks.screenshotSaveGate = null;
+    releaseFastReopenGate();
+    await wc.executeJavaScript('window.__fastReopenCropPromise');
+
+    await wc.executeJavaScript(`(async () => {
+      const ed = document.getElementById('note-editor');
+      ed.value = ed.value + '\\n-EDIT-AFTER-REOPEN\\n';
+      ed.dispatchEvent(new Event('input'));
+      await window.__scholarDockDebug.flushAllDirtyNoteDrafts();
+    })()`);
+
+    const diskAAfterFastABA = fs.readFileSync(noteAPathOld, 'utf8');
+    const diskBAfterFastABA = fs.readFileSync(noteBPathOld, 'utf8');
+
+    assert.ok(diskAAfterFastABA.startsWith('A-base'), 'A-base must remain at start of A note');
+    assert.equal(
+      (diskAAfterFastABA.match(/📸 截图摘录/g) || []).length,
+      1,
+      'Screenshot must appear ONCE in A note after fast A->B->A + edit (neither wiped nor duplicated)'
+    );
+    assert.ok(
+      diskAAfterFastABA.includes('-EDIT-AFTER-REOPEN'),
+      'Subsequent edit after fast A->B->A must persist alongside screenshot'
+    );
+    assert.equal(diskBAfterFastABA, 'B-isolated-body\n', 'B note must remain completely isolated');
+    report.passed.push('Audit-2 P1-3 & Audit-1 P1-1: 快速 A->B->A 早于截图返回后再编辑，截图链接精准保留 1 次且 B 零串写');
+
+    // =========================================================================
+    // 2. Audit-2 P1-2: Screenshot Crossing `notesDir` Switch (Unchecked Migration, Both Edited & Unedited)
+    // =========================================================================
+    const noteFileNameA = path.basename(noteAPathOld);
+    const noteAPathNew = path.join(notesDirNew, noteFileNameA);
+    const noteAPathThird = path.join(notesDirThird, noteFileNameA);
+    fs.writeFileSync(noteAPathNew, '# NEW_DIR_PREEXISTING_A\nDO_NOT_MIX_WITH_OLD_DIR\n', 'utf8');
+    fs.writeFileSync(noteAPathThird, '# THIRD_DIR_PREEXISTING_A\n', 'utf8');
+
+    // Case 2A: Edit old note & save once, initiate slow screenshot, switch notesDir to notesDirNew BEFORE callback returns
+    await aiManager._waitForViewReady('gemini', 5000);
+    await wc.executeJavaScript(`(async () => {
+      const ed = document.getElementById('note-editor');
+      ed.value = 'OLD_DIR_EDITED_ONCE\\n';
+      ed.dispatchEvent(new Event('input'));
+      await window.__scholarDockDebug.flushAllDirtyNoteDrafts();
+    })()`);
+
+    let releaseCrossDirGate1;
+    hooks.screenshotSaveGate = new Promise((r) => {
+      releaseCrossDirGate1 = r;
+    });
+    await wc.executeJavaScript(`(() => {
+      const st = window.__scholarDockDebug.getState();
+      window.__crossDirCrop1Done = false;
+      window.__crossDirCrop1 = window.__scholarDockDebug
+        .dispatchScreenshotForPaper({
+          originPaper: { ...st.activePaper },
+          originOpenSeq: st.paperOpenSeq,
+          pageNum: 1,
+          dataUrl: ${JSON.stringify(onePxPng)},
+          alsoSaveToNote: true,
+        })
+        .then(() => { window.__crossDirCrop1Done = true; });
+    })()`);
+
+    await sleep(45);
+    // Switch directory to notesDirNew WITHOUT migration while screenshot is still in flight!
+    await wc.executeJavaScript(`(() => {
+      document.getElementById('btn-open-settings').click();
+      document.getElementById('cfg-notes-dir').value = ${JSON.stringify(notesDirNew)};
+      document.getElementById('cfg-migrate-notes').checked = false;
+      document.getElementById('btn-save-settings').click();
+    })()`);
+    await sleep(160);
+
+    // Confirm new dir note is already loaded in editor while old screenshot callback is STILL in flight
+    const midFlightDirCheck = await wc.executeJavaScript(`({
+      cropDone: Boolean(window.__crossDirCrop1Done),
+      editorVal: document.getElementById('note-editor').value,
+      notePath: window.__scholarDockDebug.getState().notePath,
+      labelTitle: document.getElementById('note-file-label').title,
+    })`);
+    assert.equal(midFlightDirCheck.cropDone, false, 'Directory switch must complete before slow screenshot finishes');
+    assert.equal(midFlightDirCheck.notePath, noteAPathNew);
+    assert.ok(midFlightDirCheck.editorVal.includes('NEW_DIR_PREEXISTING_A'));
+
+    // Release gate so slow screenshot callback finishes AFTER new directory is active, then edit & flush in new directory
+    hooks.screenshotSaveGate = null;
+    releaseCrossDirGate1();
+    await wc.executeJavaScript('window.__crossDirCrop1');
+
+    await wc.executeJavaScript(`(async () => {
+      const ed = document.getElementById('note-editor');
+      ed.value = ed.value + 'ADDED_IN_NEW_DIR\\n';
+      ed.dispatchEvent(new Event('input'));
+      await window.__scholarDockDebug.flushAllDirtyNoteDrafts();
+    })()`);
+
+    const oldMdContent = fs.readFileSync(noteAPathOld, 'utf8');
+    const newMdContent = fs.readFileSync(noteAPathNew, 'utf8');
+
+    assert.ok(oldMdContent.includes('OLD_DIR_EDITED_ONCE'), 'Old dir Markdown must retain old text');
+    assert.ok(oldMdContent.includes('📸 截图摘录'), 'Old dir Markdown must receive old screenshot');
+    assert.ok(
+      !oldMdContent.includes('NEW_DIR_PREEXISTING_A') && !oldMdContent.includes('ADDED_IN_NEW_DIR'),
+      'Old dir Markdown must NEVER be overwritten with new dir content'
+    );
+    assert.ok(
+      newMdContent.includes('NEW_DIR_PREEXISTING_A') && newMdContent.includes('ADDED_IN_NEW_DIR'),
+      'New dir Markdown must hold new dir content + edits'
+    );
+    assert.ok(!newMdContent.includes('📸 截图摘录'), 'New dir Markdown must not receive old dir screenshot');
+
+    // Verify relative image path inside oldMdContent resolves inside notesDirOld (NOT notesDirNew!)
+    const imgRelMatch = oldMdContent.match(/!\[[^\]]*\]\((assets\/[^)]+)\)/);
+    assert.ok(imgRelMatch, 'Old dir Markdown must contain relative assets/... image link');
+    const imgResolvedInOld = path.resolve(path.dirname(noteAPathOld), imgRelMatch[1]);
+    const imgResolvedInNew = path.resolve(path.dirname(noteAPathNew), imgRelMatch[1]);
+    assert.equal(fs.existsSync(imgResolvedInOld), true, 'Screenshot PNG must exist relative to old Markdown dir');
+    assert.equal(fs.existsSync(imgResolvedInNew), false, 'Screenshot PNG must NOT be misplaced into new dir');
+
+    // Case 2B: Unedited note in notesDirNew -> initiate slow screenshot -> switch to notesDirThird -> verify label & state path stay in notesDirThird
+    await aiManager._waitForViewReady('gemini', 5000);
+    let releaseCrossDirGate2;
+    hooks.screenshotSaveGate = new Promise((r) => {
+      releaseCrossDirGate2 = r;
+    });
+    await wc.executeJavaScript(`(() => {
+      const st = window.__scholarDockDebug.getState();
+      window.__crossDirCrop2 = window.__scholarDockDebug.dispatchScreenshotForPaper({
         originPaper: { ...st.activePaper },
         originOpenSeq: st.paperOpenSeq,
         pageNum: 1,
@@ -441,67 +567,105 @@ async function runAllSuites() {
         alsoSaveToNote: true,
       });
     })()`);
-    await sleep(50);
+    await sleep(45);
     await wc.executeJavaScript(`(() => {
-      const ed = document.getElementById('note-editor');
-      ed.value = ed.value + '\\nA-concurrent-typing-during-crop\\n';
-      ed.dispatchEvent(new Event('input'));
+      document.getElementById('btn-open-settings').click();
+      document.getElementById('cfg-notes-dir').value = ${JSON.stringify(notesDirThird)};
+      document.getElementById('cfg-migrate-notes').checked = false;
+      document.getElementById('btn-save-settings').click();
     })()`);
-    await wc.executeJavaScript('window.__samePaperCrop');
-    hooks.screenshotDelayMsByPaperId.delete(paperA.id);
+    await sleep(160);
+    hooks.screenshotSaveGate = null;
+    releaseCrossDirGate2();
+    await wc.executeJavaScript('window.__crossDirCrop2');
 
-    const diskAAfterConcurrent = fs.readFileSync(noteAPath, 'utf8');
-    assert.ok(
-      diskAAfterConcurrent.includes('A-concurrent-typing-during-crop'),
-      'Concurrent same-paper edit during slow screenshot must not be overwritten'
+    const thirdDirUiCheck = await wc.executeJavaScript(`(async () => {
+      const ed = document.getElementById('note-editor');
+      ed.value = ed.value + 'SAVED_STRICTLY_TO_THIRD_DIR\\n';
+      ed.dispatchEvent(new Event('input'));
+      await window.__scholarDockDebug.flushAllDirtyNoteDrafts();
+      const st = window.__scholarDockDebug.getState();
+      return {
+        stateNotePath: st.notePath,
+        draftNotePath: st.noteDrafts.get(st.activePaper.id).notePath,
+        labelTitle: document.getElementById('note-file-label').title,
+      };
+    })()`);
+    assert.equal(thirdDirUiCheck.stateNotePath, noteAPathThird);
+    assert.equal(thirdDirUiCheck.draftNotePath, noteAPathThird);
+    assert.equal(thirdDirUiCheck.labelTitle, noteAPathThird);
+    assert.ok(fs.readFileSync(noteAPathThird, 'utf8').includes('SAVED_STRICTLY_TO_THIRD_DIR'));
+    assert.ok(!fs.readFileSync(noteAPathNew, 'utf8').includes('SAVED_STRICTLY_TO_THIRD_DIR'));
+    report.passed.push('Audit-2 P1-2: 截图跨越笔记目录切换时，旧操作严格锚定旧目录及旧 assets，新目录路径与内容零污染');
+
+    // =========================================================================
+    // 3. Audit-2 P2-1: Switch Papers Mid-Paste (After Image Paste, Before Caption Paste) -> Local Note Still Saved!
+    // =========================================================================
+    await aiManager._waitForViewReady('gemini', 5000);
+    aiManager.captionDelayMs = 300;
+    const beforeP21NoteA = fs.readFileSync(noteAPathThird, 'utf8');
+    const beforeCropCountA = (beforeP21NoteA.match(/📸 截图摘录/g) || []).length;
+
+    await wc.executeJavaScript(`(() => {
+      const st = window.__scholarDockDebug.getState();
+      window.__midPasteSwitchCrop = window.__scholarDockDebug.dispatchScreenshotForPaper({
+        originPaper: { ...st.activePaper },
+        originOpenSeq: st.paperOpenSeq,
+        pageNum: 1,
+        dataUrl: ${JSON.stringify(onePxPng)},
+        alsoSaveToNote: true,
+      });
+    })()`);
+
+    // Wait 150ms (image paste finished, currently paused inside 300ms captionDelayMs!), then switch to Paper B!
+    await sleep(150);
+    await wc.executeJavaScript(
+      `window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperB)})`
     );
+    await wc.executeJavaScript('window.__midPasteSwitchCrop');
+    aiManager.captionDelayMs = 120;
+    await aiManager._waitForViewReady('gemini', 5000);
+
+    const afterP21NoteA = fs.readFileSync(noteAPathThird, 'utf8');
     assert.equal(
-      (diskAAfterConcurrent.match(/📸 截图摘录/g) || []).length,
-      2,
-      'Both screenshots must be present on Paper A'
+      (afterP21NoteA.match(/📸 截图摘录/g) || []).length,
+      beforeCropCountA + 1,
+      'Local note excerpt on Paper A must still be saved even when user switches to B mid-paste'
     );
-    report.passed.push('P1-1: 异步截图回调跨文献 A->B->A 零串写且同文献并发输入按序合并');
+    const bPromptVal = await aiManager.views
+      .get('gemini')
+      .webContents.executeJavaScript(`document.getElementById('prompt-textarea').value`);
+    assert.equal(bPromptVal, '', 'Paper A caption must NOT be pasted into Paper B blank prompt');
+    report.passed.push('Audit-2 P2-1: 截图粘贴中途切走取消后段网页粘贴，但勾选的原文献本地截图摘录依然完整落盘');
 
     // =========================================================================
-    // SUITE 1B & 1C: P1-2 — Edit -> Immediate Switch, Edit -> Immediate Capture, & Write Failure Retention
+    // 4. Audit-1 P1-2 & Audit-2 P2-3: Pre-Switch/Capture Flush + Real Filesystem EISDIR Without unhandledRejection
     // =========================================================================
+    // Currently on Paper B in notesDirThird
+    const noteBPathThird = storage.resolveNotePath(paperB, notesDirThird);
+    isolatedClipboard.writeText('ISOLATED_CLIPBOARD_AI_REPLY_99');
+
     await wc.executeJavaScript(`(async () => {
       const ed = document.getElementById('note-editor');
-      ed.value = ed.value + '\\nA-edit-0ms-before-switch\\n';
-      ed.dispatchEvent(new Event('input'));
-      // Immediately switch to B without waiting 450ms!
-      await window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperB)});
-    })()`);
-
-    assert.ok(
-      fs.readFileSync(noteAPath, 'utf8').includes('A-edit-0ms-before-switch'),
-      'Edit right before switching papers must flush to A before loading B'
-    );
-
-    // Edit on B -> immediately capture clipboard AI reply
-    clipboard.writeText('CLIPBOARD_AI_ANSWER_42');
-    await wc.executeJavaScript(`(async () => {
-      const ed = document.getElementById('note-editor');
-      ed.value = ed.value + '\\nB-edit-0ms-before-capture\\n';
+      ed.value = 'B-pre-capture-edit\\n';
       ed.dispatchEvent(new Event('input'));
       document.getElementById('btn-capture-ai-reply').click();
     })()`);
     await sleep(160);
-
-    const diskBAfterCapture = fs.readFileSync(noteBPath, 'utf8');
-    assert.ok(diskBAfterCapture.includes('B-edit-0ms-before-capture'));
-    assert.ok(diskBAfterCapture.includes('CLIPBOARD_AI_ANSWER_42'));
+    const diskBCaptured = fs.readFileSync(noteBPathThird, 'utf8');
     assert.ok(
-      diskBAfterCapture.indexOf('B-edit-0ms-before-capture') <
-        diskBAfterCapture.indexOf('CLIPBOARD_AI_ANSWER_42'),
-      'Pre-capture edit must appear before captured reply'
+      diskBCaptured.indexOf('B-pre-capture-edit') <
+        diskBCaptured.indexOf('ISOLATED_CLIPBOARD_AI_REPLY_99')
     );
 
-    // Simulate transient disk write failure -> draft must be retained & surfaced in UI
-    hooks.failNextNoteSaveCount = 1;
-    const failedFlushRes = await wc.executeJavaScript(`(async () => {
+    // Replace noteBPathThird on disk with a DIRECTORY so real StorageService.saveNote triggers genuine libuv EISDIR!
+    const backupBPath = `${noteBPathThird}.bak`;
+    fs.renameSync(noteBPathThird, backupBPath);
+    fs.mkdirSync(noteBPathThird, { recursive: true });
+
+    const realEisdirRes = await wc.executeJavaScript(`(async () => {
       const ed = document.getElementById('note-editor');
-      ed.value = ed.value + '\\nB-retained-on-disk-failure\\n';
+      ed.value = ed.value + '\\nB-REAL-EISDIR-DRAFT-PRESERVED\\n';
       ed.dispatchEvent(new Event('input'));
       const res = await window.__scholarDockDebug.flushAllDirtyNoteDrafts();
       return {
@@ -510,342 +674,306 @@ async function runAllSuites() {
         editorVal: ed.value,
       };
     })()`);
-    assert.equal(failedFlushRes.res.ok, false);
-    assert.ok(failedFlushRes.statusText.includes('保存失败'));
-    assert.ok(failedFlushRes.editorVal.includes('B-retained-on-disk-failure'));
+    await sleep(60);
 
-    // Recover disk write and flush
-    const recoveredFlush = await wc.executeJavaScript(
+    assert.equal(realEisdirRes.res.ok, false);
+    assert.match(realEisdirRes.res.error, /EISDIR|illegal operation on a directory/i);
+    assert.ok(realEisdirRes.statusText.includes('保存失败'));
+    assert.ok(realEisdirRes.editorVal.includes('B-REAL-EISDIR-DRAFT-PRESERVED'));
+    assert.equal(unhandledRejections.length, 0, 'Real EISDIR in StorageService queue must produce 0 unhandledRejections');
+
+    // Remove directory obstacle, restore file, and verify retained draft saves cleanly!
+    fs.rmSync(noteBPathThird, { recursive: true, force: true });
+    fs.renameSync(backupBPath, noteBPathThird);
+    const recoveredEisdir = await wc.executeJavaScript(
       `window.__scholarDockDebug.flushAllDirtyNoteDrafts()`
     );
-    assert.equal(recoveredFlush.ok, true);
-    assert.ok(fs.readFileSync(noteBPath, 'utf8').includes('B-retained-on-disk-failure'));
-    report.passed.push('P1-2: 切换前与追加前自动提交落盘，写入失败保留内存草稿并明确提示');
+    assert.equal(recoveredEisdir.ok, true);
+    assert.ok(fs.readFileSync(noteBPathThird, 'utf8').includes('B-REAL-EISDIR-DRAFT-PRESERVED'));
+    report.passed.push('Audit-2 P2-3 & Audit-1 P1-2: 真实文件系统 EISDIR 队列拒绝零 unhandledRejection，草稿保留并可恢复落盘');
 
     // =========================================================================
-    // SUITE 1D: P1-5 — notesDir Switch Flushes Old Dir First, Rejects Empty Dir, Preserves New Dir Same-Named File
+    // 5. Audit-2 P1-1: Slow Old Thread Navigation (/app/slowA, 700ms) -> Switch to Unbound C / Bound C + Draft Clearing + Send Gate
     // =========================================================================
-    const noteBFileName = path.basename(noteBPath);
-    const preexistingNewDirBPath = path.join(notesDirNew, noteBFileName);
-    fs.writeFileSync(
-      preexistingNewDirBPath,
-      '# PREEXISTING_B_IN_NEW_DIR\nMUST_NEVER_BE_OVERWRITTEN\n',
-      'utf8'
-    );
+    hooks.httpDelayMsByPath.set('/app/slowA', 700);
+    const slowAUrl = `${aiSrv.baseUrl}/app/slowA`;
+    const fastCUrl = `${aiSrv.baseUrl}/app/fastC`;
+    storage.bindSessionUrl(paperA.id, 'gemini', slowAUrl);
+    storage.bindSessionUrl(paperC.id, 'gemini', null);
 
-    // Type an uncommitted edit in old notesDir, then test empty dir rejection + valid dir switch with migration
-    await wc.executeJavaScript(`(async () => {
-      const ed = document.getElementById('note-editor');
-      ed.value = ed.value + '\\nB-uncommitted-before-dir-switch\\n';
-      ed.dispatchEvent(new Event('input'));
-
-      document.getElementById('btn-open-settings').click();
-      // 1) Try saving empty notesDir -> must be rejected
-      document.getElementById('cfg-notes-dir').value = '   ';
-      document.getElementById('btn-save-settings').click();
-    })()`);
-    await sleep(80);
-    assert.equal(storage.getConfig().notesDir, notesDirOld, 'Empty notesDir must not be persisted');
-
-    // 2) Now switch to notesDirNew with migration checked
+    // 5a: Start from blank /app -> open A (/app/slowA takes 700ms) -> check send disabled -> at 120ms switch to unbound C!
     await wc.executeJavaScript(`(() => {
-      document.getElementById('cfg-notes-dir').value = ${JSON.stringify(notesDirNew)};
-      document.getElementById('cfg-migrate-notes').checked = true;
-      document.getElementById('btn-save-settings').click();
+      window.__openAForSlowNav = window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperA)});
     })()`);
-    await sleep(260);
+    await sleep(110);
 
-    // Old dir file received the uncommitted edit before switch
-    assert.ok(
-      fs.readFileSync(noteBPath, 'utf8').includes('B-uncommitted-before-dir-switch'),
-      'Uncommitted edit must be saved to old notesDir before switching'
+    // Verify send-full-pdf is disabled while /app/slowA target context has NOT yet settled!
+    const sendDisabledWhileSlowLoading = await wc.executeJavaScript(
+      `document.getElementById('btn-send-full-pdf').disabled`
     );
-    // Preexisting file in new dir was NOT overwritten, AND editor reloaded new dir's note!
     assert.equal(
-      fs.readFileSync(preexistingNewDirBPath, 'utf8'),
-      '# PREEXISTING_B_IN_NEW_DIR\nMUST_NEVER_BE_OVERWRITTEN\n'
+      sendDisabledWhileSlowLoading,
+      true,
+      'Send controls must stay disabled before target AI page & context are confirmed ready'
     );
-    const editorAfterDirSwitch = await wc.executeJavaScript(`({
-      val: document.getElementById('note-editor').value,
-      notePath: window.__scholarDockDebug.getState().notePath,
-    })`);
-    assert.equal(editorAfterDirSwitch.notePath, preexistingNewDirBPath);
-    assert.ok(editorAfterDirSwitch.val.includes('MUST_NEVER_BE_OVERWRITTEN'));
 
-    // Migrated conflict copy also exists in notesDirNew
-    const newDirFiles = fs.readdirSync(notesDirNew);
-    assert.ok(
-      newDirFiles.some((f) => f.includes('_migrated_') && f.endsWith('.md')),
-      'Conflict migration must preserve migrated copy alongside existing file'
+    // Switch to unbound C BEFORE /app/slowA commits!
+    await wc.executeJavaScript(
+      `window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperC)})`
     );
-    report.passed.push('P1-5: 笔记目录切换先落盘旧目录、拒绝空目录、重载当前文献并保护新目录同名文件');
+    // Wait 800ms (past the 700ms /app/slowA server delay)
+    await sleep(800);
+
+    assert.equal(
+      storage.getBinding(paperC.id).sessions.gemini,
+      undefined,
+      'Unbound Paper C must NEVER inherit slow in-flight /app/slowA from Paper A'
+    );
+    assert.equal(aiManager.getCurrentUrl(), `${aiSrv.baseUrl}/app`);
+    const cCleanCheck = await aiManager.views.get('gemini').webContents.executeJavaScript(`({
+      promptVal: document.getElementById('prompt-textarea').value,
+      attCount: document.querySelectorAll('[data-attachment]').length,
+    })`);
+    assert.equal(cCleanCheck.promptVal, '');
+    assert.equal(cCleanCheck.attCount, 0);
+
+    // Switch back to Paper A -> must still load & continue /app/slowA, then enable send button once settled!
+    await wc.executeJavaScript(
+      `window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperA)})`
+    );
+    await aiManager._waitForViewReady('gemini', 5000);
+    await sleep(120);
+    assert.equal(aiManager.getCurrentUrl(), slowAUrl);
+    assert.equal(storage.getBinding(paperA.id).sessions.gemini, slowAUrl);
+    const sendEnabledOnceReady = await wc.executeJavaScript(
+      `!document.getElementById('btn-send-full-pdf').disabled`
+    );
+    assert.equal(sendEnabledOnceReady, true, 'Send button must enable once PDF & /app/slowA are both ready');
+
+    // 5b: Both A (/app/slowA, 700ms) and C (/app/fastC) bound -> switch A -> C while A is mid-load
+    storage.bindSessionUrl(paperC.id, 'gemini', fastCUrl);
+    aiManager.navigate('new-chat');
+    await aiManager._waitForViewReady('gemini', 5000);
+
+    await wc.executeJavaScript(`(() => {
+      window.__openSlowABound = window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperA)});
+    })()`);
+    await sleep(100);
+    await wc.executeJavaScript(
+      `window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperC)})`
+    );
+    await sleep(800);
+
+    assert.equal(aiManager.getCurrentUrl(), fastCUrl);
+    assert.equal(storage.getBinding(paperA.id).sessions.gemini, slowAUrl);
+    assert.equal(storage.getBinding(paperC.id).sessions.gemini, fastCUrl);
+    hooks.httpDelayMsByPath.delete('/app/slowA');
+
+    // 5c: Unsent draft text & attachment on blank /app for unbound Paper B -> switch to unbound Paper C -> wiped clean!
+    storage.bindSessionUrl(paperB.id, 'gemini', null);
+    storage.bindSessionUrl(paperC.id, 'gemini', null);
+    await wc.executeJavaScript(
+      `window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperB)})`
+    );
+    await aiManager._waitForViewReady('gemini', 5000);
+    await aiManager.views.get('gemini').webContents.executeJavaScript(`(() => {
+      const ta = document.getElementById('prompt-textarea');
+      ta.value = 'UNSENT_DRAFT_TEXT_FOR_PAPER_B';
+      const chip = document.createElement('div');
+      chip.setAttribute('data-attachment', '1');
+      document.getElementById('attachments').appendChild(chip);
+    })()`);
+
+    await wc.executeJavaScript(
+      `window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperC)})`
+    );
+    await aiManager._waitForViewReady('gemini', 5000);
+    const afterUnboundToUnbound = await aiManager.views.get('gemini').webContents.executeJavaScript(`({
+      promptVal: document.getElementById('prompt-textarea').value,
+      attCount: document.querySelectorAll('[data-attachment]').length,
+    })`);
+    assert.equal(afterUnboundToUnbound.promptVal, '', 'Unsent prompt draft on blank home must not leak to next unbound paper');
+    assert.equal(afterUnboundToUnbound.attCount, 0, 'Unsent attachments on blank home must not leak to next unbound paper');
+    report.passed.push('Audit-2 P1-1: 慢加载取消与 epoch 隔离（A 慢加载切未绑定/已绑定 C、切回 A 续聊、未绑定间草稿清空、未就绪禁用发送）');
 
     // =========================================================================
-    // SUITE 2A: P1-3 — Slow 1-page Paper A (600ms) vs Fast 3-page Paper C (80ms later)
+    // 6. Audit-1 P1-3: Out-of-Order PDF Loading (Slow 1-Page A [600ms] vs Fast 3-Page C [80ms])
     // =========================================================================
     hooks.pdfReadDelayMsByPath.set(pdfAPath, 600);
     await wc.executeJavaScript(`(() => {
-      window.__openSlowA = window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperA)});
+      window.__slowPdfA = window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperA)});
     })()`);
     await sleep(80);
     await wc.executeJavaScript(`(() => {
-      window.__openFastC = window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperC)});
+      window.__fastPdfC = window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperC)});
     })()`);
-
-    await sleep(800);
-    await wc.executeJavaScript(`Promise.allSettled([window.__openSlowA, window.__openFastC])`);
+    await sleep(820);
+    await wc.executeJavaScript(`Promise.allSettled([window.__slowPdfA, window.__fastPdfC])`);
     hooks.pdfReadDelayMsByPath.delete(pdfAPath);
+    await aiManager._waitForViewReady('gemini', 5000);
+    await sleep(80);
 
-    // Click Send Full PDF to verify target file path
     await wc.executeJavaScript(`document.getElementById('btn-send-full-pdf').click()`);
-    await sleep(100);
+    await sleep(140);
 
-    const readerSnap = await wc.executeJavaScript(`(() => {
+    const outOfOrderPdfSnap = await wc.executeJavaScript(`(() => {
       const st = window.__scholarDockDebug.getState();
       const slots = [...document.querySelectorAll('.pdf-page-slot')];
       return {
         headerTitle: document.getElementById('active-paper-title').textContent,
         totalLabel: document.getElementById('page-total-label').textContent,
         slotCount: slots.length,
-        slotPaperIds: slots.map((s) => s.dataset.paperId),
         firstPageText: (slots[0] && slots[0].innerText) || '',
         noteVal: document.getElementById('note-editor').value,
-        readyPdfPaperId: st.readyPdfPaperId,
-        activePaperId: st.activePaper && st.activePaper.id,
       };
     })()`);
-
-    assert.equal(readerSnap.headerTitle, paperC.title);
-    assert.equal(readerSnap.totalLabel, '3');
-    assert.equal(readerSnap.slotCount, 3);
-    assert.ok(readerSnap.slotPaperIds.every((id) => id === paperC.id));
-    assert.ok(readerSnap.firstPageText.includes('paper C page 1 body'));
-    assert.ok(!readerSnap.firstPageText.includes('paper A'));
-    assert.ok(readerSnap.noteVal.includes(paperC.title));
-    assert.equal(readerSnap.readyPdfPaperId, paperC.id);
-    assert.equal(hooks.lastSentFullPdf && hooks.lastSentFullPdf.pdfPath, pdfCPath);
-
-    // Also verify quote prompt constructed from active reader state uses Paper C title & text
-    await aiManager._waitForViewReady('gemini', 5000);
-    await wc.executeJavaScript(`window.scholarDock.sendQuoteToAi({
-      paper: window.__scholarDockDebug.getState().activePaper,
-      page: 1,
-      selectedText: ${JSON.stringify(readerSnap.firstPageText.trim())},
-      mode: 'quote',
-      expectedProvider: window.__scholarDockDebug.getState().aiState.provider,
-    })`);
-    const quotedInAiBox = await aiManager.views
-      .get('gemini')
-      .webContents.executeJavaScript(`document.getElementById('prompt-textarea').value`);
-    assert.ok(quotedInAiBox.includes(paperC.title), 'Quote prompt must reference Paper C title');
-    assert.ok(quotedInAiBox.includes('paper C page 1 body'), 'Quote prompt must contain Paper C text');
-
-    // Also verify UI explicit warning banner when zoteroLibrary surfaces a walWarning (P2-1 UI requirement)
-    const walBannerCheck = await wc.executeJavaScript(`(() => {
-      const st = window.__scholarDockDebug.getState();
-      st.zoteroLibrary = { connected: true, items: [], collections: [], walWarning: '模拟 WAL 日志读取受限提示' };
-      document.getElementById('zotero-wal-warning').textContent = '⚠️ ' + st.zoteroLibrary.walWarning;
-      document.getElementById('zotero-wal-warning').classList.remove('hidden');
-      const banner = document.getElementById('zotero-wal-warning');
-      const visible = !banner.classList.contains('hidden') && banner.textContent.includes('WAL');
-      banner.classList.add('hidden');
-      return visible;
-    })()`);
-    assert.equal(walBannerCheck, true);
-    report.passed.push('P1-3: 慢速 PDF 晚返回被严格取消销毁，标题/页数/正文/笔记/引用标题/整篇发送目标完全一致');
+    assert.equal(outOfOrderPdfSnap.headerTitle, paperC.title);
+    assert.equal(outOfOrderPdfSnap.totalLabel, '3');
+    assert.equal(outOfOrderPdfSnap.slotCount, 3);
+    assert.ok(outOfOrderPdfSnap.firstPageText.includes('paper C page 1 body'));
+    assert.ok(outOfOrderPdfSnap.noteVal.includes(paperC.title));
+    assert.equal(isolatedClipboard.getState().fileHistory.pop(), pdfCPath);
+    report.passed.push('Audit-1 P1-3: 慢速 PDF 乱序晚返回被销毁隔离，标题/页数/正文/笔记/整篇发送文件完全一致');
 
     // =========================================================================
-    // SUITE 2B, 2C, 2D: P1-4, P2-3, P2-6 — AI Session State Machine, Input Verification & Drag Icon
+    // 7. Audit-1 P1-4, P2-3, P2-6 & Real Corrupted WAL Library Refresh Warning Rendering
     // =========================================================================
-    // Wait for initial offline Gemini view to finish loading
-    await aiManager._waitForViewReady('gemini', 5000);
-
-    // Bind Paper A to /app/threadA and activate Paper A
-    const threadAUrl = `${aiSrv.baseUrl}/app/threadA`;
-    storage.bindSessionUrl(paperA.id, 'gemini', threadAUrl);
-    aiManager.setActivePaper(paperA.id);
-    await aiManager._waitForViewReady('gemini', 5000);
-    assert.equal(aiManager.getCurrentUrl(), threadAUrl);
-
-    // Switch to unbound Paper B (default autoSwitchPaperSession = true) -> must navigate to blank /app!
-    storage.bindSessionUrl(paperB.id, 'gemini', null);
-    const switchToUnboundB = aiManager.setActivePaper(paperB.id);
-    assert.equal(switchToUnboundB.mode, 'blank');
-    await aiManager._waitForViewReady('gemini', 5000);
-    assert.equal(aiManager.getCurrentUrl(), `${aiSrv.baseUrl}/app`);
-
-    // Even if autoSwitchPaperSession is temporarily disabled so view sits on threadA and mutates title,
-    // Paper B must NEVER inherit threadA!
-    storage.updateConfig({ autoSwitchPaperSession: false });
-    aiManager.navigate(threadAUrl);
-    await aiManager._waitForViewReady('gemini', 5000);
-    aiManager.setActivePaper(paperB.id);
+    // SPA pushState auto-binds Paper C on ready blank page; explicit unbind + new-chat does not re-bind
     const geminiWc = aiManager.views.get('gemini').webContents;
-    await geminiWc.executeJavaScript(`document.title = 'Title Changed Without User Message';`);
-    await sleep(100);
-    assert.equal(
-      storage.getBinding(paperB.id).sessions.gemini,
-      undefined,
-      'Title update on previous paper thread must NOT auto-bind unbound Paper B'
-    );
-    storage.updateConfig({ autoSwitchPaperSession: true });
-
-    // Navigate to blank /app on Paper B, then simulate SPA creating a brand-new conversation via pushState
-    aiManager.setActivePaper(paperB.id);
-    await aiManager._waitForViewReady('gemini', 5000);
-    const newThreadB = `${aiSrv.baseUrl}/app/threadB_fresh`;
-    await geminiWc.executeJavaScript(`history.pushState({}, '', '/app/threadB_fresh');`);
+    const freshCThread = `${aiSrv.baseUrl}/app/threadC_auto`;
+    await geminiWc.executeJavaScript(`history.pushState({}, '', '/app/threadC_auto');`);
     await sleep(120);
-    assert.equal(
-      storage.getBinding(paperB.id).sessions.gemini,
-      newThreadB,
-      'Genuine new SPA thread after opening Paper B must auto-bind'
-    );
+    assert.equal(storage.getBinding(paperC.id).sessions.gemini, freshCThread);
 
-    // Now explicitly UNBIND Paper B and click "+ 新对话" (navigate('new-chat')) -> did-start-loading must NOT re-bind old URL!
-    aiManager.unbindPaperSession(paperB.id);
-    assert.equal(storage.getBinding(paperB.id).sessions.gemini, undefined);
+    aiManager.unbindPaperSession(paperC.id);
     aiManager.navigate('new-chat');
     await aiManager._waitForViewReady('gemini', 5000);
-    assert.equal(
-      storage.getBinding(paperB.id).sessions.gemini,
-      undefined,
-      'did-start-loading during new-chat after unbind must NOT re-bind unbound URL'
-    );
+    assert.equal(storage.getBinding(paperC.id).sessions.gemini, undefined);
 
-    // Switch foreground tab to ChatGPT -> hidden Gemini title update must NOT flip renderer UI back to Gemini!
+    // Switch foreground tab to ChatGPT -> background Gemini title update stays isolated
     await wc.executeJavaScript(
       `document.querySelector('.provider-tab[data-provider="chatgpt"]').click()`
     );
     await aiManager._waitForViewReady('chatgpt', 5000);
+    await sleep(80);
+    await geminiWc.executeJavaScript(`document.title = 'Background Gemini Title Mutation';`);
     await sleep(100);
-    await geminiWc.executeJavaScript(`document.title = 'Hidden Gemini Background Title Ping';`);
-    await sleep(140);
-
-    const activeUiProvider = await wc.executeJavaScript(`({
-      stateProvider: window.__scholarDockDebug.getState().aiState.provider,
-      activeTab: document.querySelector('.provider-tab.active').dataset.provider,
-    })`);
-    assert.equal(activeUiProvider.stateProvider, 'chatgpt');
-    assert.equal(activeUiProvider.activeTab, 'chatgpt');
-    report.passed.push('P1-4: 未绑定文献自动进空白页不继承旧会话、解绑后不回写、后台视图事件完全隔离');
-
-    // P2-3: Page without prompt input box must abort BEFORE touching clipboard
-    aiManager.navigate(`${aiSrv.baseUrl}/login-no-input`);
-    await aiManager._waitForViewReady('chatgpt', 5000);
-    clipboard.writeText('PRESERVE_CLIPBOARD_BEFORE_ABORT');
-
-    let missingInputErr = null;
-    try {
-      await aiManager.pasteTextToAi('SHOULD_NOT_PASTE');
-    } catch (err) {
-      missingInputErr = err;
-    }
-    assert.ok(missingInputErr, 'Paste on page without prompt input must throw');
-    assert.match(missingInputErr.message, /未在右侧 AI 页面找到可用的对话输入框/);
     assert.equal(
-      clipboard.readText(),
-      'PRESERVE_CLIPBOARD_BEFORE_ABORT',
-      'Clipboard must not be overwritten when target input box is missing'
+      await wc.executeJavaScript(`document.querySelector('.provider-tab.active').dataset.provider`),
+      'chatgpt'
     );
 
-    // Navigate to page WITH #prompt-textarea and verify confirmed paste
-    aiManager.navigate(`${aiSrv.baseUrl}/c/chat_valid_box`);
+    // Missing input box aborts paste without mutating isolated clipboard
+    aiManager.navigate(`${aiSrv.baseUrl}/login-no-input`);
     await aiManager._waitForViewReady('chatgpt', 5000);
-    const pasteOk = await aiManager.pasteTextToAi('CONFIRMED_QUOTE_PAYLOAD');
-    assert.equal(pasteOk.ok, true);
-    assert.equal(pasteOk.status, 'confirmed');
-    assert.equal(pasteOk.confirmed, true);
-    const pastedDomVal = await aiManager.views
-      .get('chatgpt')
-      .webContents.executeJavaScript(`document.getElementById('prompt-textarea').value`);
-    assert.ok(pastedDomVal.includes('CONFIRMED_QUOTE_PAYLOAD'));
-    report.passed.push('P2-3: 粘贴前校验文献/服务/输入框存在性，缺失输入框立即中止且区分 confirmed 与 paste_attempted');
+    isolatedClipboard.writeText('DO_NOT_CLOBBER_CLIPBOARD');
+    await assert.rejects(
+      aiManager.pasteTextToAi('ABORT_ME'),
+      /未在右侧 AI 页面找到可用的对话输入框/
+    );
+    assert.equal(isolatedClipboard.readText(), 'DO_NOT_CLOBBER_CLIPBOARD');
 
-    // P2-6: Valid decodable drag icon
-    const dragIcon = getPdfDragIcon();
-    assert.equal(dragIcon.isEmpty(), false, 'Drag icon PNG must decode to non-empty nativeImage');
-    assert.deepEqual(dragIcon.getSize(), { width: 24, height: 24 });
-    report.passed.push('P2-6: 拖拽 PNG 图标经 Electron nativeImage 解码非空有效 (24x24)');
+    // Drag icon PNG validity
+    const icon = getPdfDragIcon();
+    assert.equal(icon.isEmpty(), false);
+    assert.deepEqual(icon.getSize(), { width: 24, height: 24 });
+
+    // Real corrupted WAL database loaded through production `config:update` + `btn-refresh-lib` -> renders #zotero-wal-warning!
+    const realWalDir = path.join(tmpRoot, 'RealCorruptWalZotero');
+    fs.mkdirSync(realWalDir, { recursive: true });
+    const SQL = await initSqlJs({
+      locateFile: (file) => path.join(__dirname, '..', 'node_modules', 'sql.js', 'dist', file),
+    });
+    const zDb = new SQL.Database();
+    zDb.run(`
+      CREATE TABLE itemTypes (itemTypeID INT PRIMARY KEY, typeName TEXT);
+      CREATE TABLE items (itemID INT PRIMARY KEY, itemTypeID INT, dateAdded TEXT, dateModified TEXT, key TEXT, libraryID INT DEFAULT 1);
+      CREATE TABLE collections (collectionID INT PRIMARY KEY, collectionName TEXT, parentCollectionID INT, key TEXT, libraryID INT DEFAULT 1);
+    `);
+    const exportedWalDbBuf = Buffer.from(zDb.export());
+    // Set SQLite format read/write version bytes to 2 (real WAL-mode header) to verify fallback downgrade!
+    exportedWalDbBuf[18] = 2;
+    exportedWalDbBuf[19] = 2;
+    fs.writeFileSync(path.join(realWalDir, 'zotero.sqlite'), exportedWalDbBuf);
+    zDb.close();
+    fs.writeFileSync(path.join(realWalDir, 'zotero.sqlite-wal'), Buffer.alloc(96, 0xee));
+
+    await wc.executeJavaScript(`(async () => {
+      await window.scholarDock.updateConfig({ zoteroDataDir: ${JSON.stringify(realWalDir)} });
+      document.getElementById('btn-refresh-lib').click();
+    })()`);
+
+    let walUiRendered = { visible: false, text: '' };
+    for (let i = 0; i < 40; i++) {
+      await sleep(50);
+      walUiRendered = await wc.executeJavaScript(`(() => {
+        const b = document.getElementById('zotero-wal-warning');
+        return {
+          visible: !b.classList.contains('hidden'),
+          text: b.textContent,
+        };
+      })()`);
+      if (walUiRendered.visible) break;
+    }
+    assert.equal(walUiRendered.visible, true, 'Real corrupted WAL must render warning banner via production refresh pipeline');
+    assert.match(walUiRendered.text, /WAL/);
+    report.passed.push('Audit-1 P1-4, P2-1, P2-3, P2-6: 会话解绑/后台隔离、缺失输入框保护、有效拖拽图标及真实损坏 WAL 告警渲染');
 
     // =========================================================================
-    // SUITE 3A & 3B: P2-4 — 1520px @ 200% Zoom Left Edge & 1024px Narrow Window Bounds
+    // 8. Audit-1 P2-4 & P2-5: 1520px @ 200% Zoom Left Edge, 1024px Narrow Window, & Page/Custom Zoom Persistence
     // =========================================================================
+    aiManager.navigate(`${aiSrv.baseUrl}/c/chat_ready_for_layout`);
+    await aiManager._waitForViewReady('chatgpt', 5000);
+
     mainWindow.setContentSize(1520, 940);
-    await sleep(120);
+    await sleep(100);
     await wc.executeJavaScript(
       `window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperC)})`
     );
-    await sleep(180);
+    await aiManager._waitForViewReady('chatgpt', 5000);
+    await sleep(140);
 
-    // Set 200% zoom and check left edge at scrollLeft = 0
-    const zoom200Layout = await wc.executeJavaScript(`(async () => {
+    const zoom200 = await wc.executeJavaScript(`(async () => {
       const sel = document.getElementById('zoom-select');
       sel.value = '2';
       sel.dispatchEvent(new Event('change'));
-      await new Promise((r) => setTimeout(r, 200));
+      await new Promise((r) => setTimeout(r, 180));
       const scroller = document.getElementById('pdf-scroll-container');
       scroller.scrollLeft = 0;
-      const vpRect = scroller.getBoundingClientRect();
-      const pageRect = document.querySelector('.pdf-page-slot[data-page="1"]').getBoundingClientRect();
-      return {
-        vpLeft: vpRect.left,
-        vpWidth: vpRect.width,
-        pageLeft: pageRect.left,
-        pageWidth: pageRect.width,
-        scrollWidth: scroller.scrollWidth,
-      };
+      const vp = scroller.getBoundingClientRect();
+      const pg = document.querySelector('.pdf-page-slot[data-page="1"]').getBoundingClientRect();
+      return { vpLeft: vp.left, pgLeft: pg.left, pgWidth: pg.width };
     })()`);
+    assert.ok(zoom200.pgWidth >= 1180);
+    assert.ok(zoom200.pgLeft >= zoom200.vpLeft);
 
-    assert.ok(zoom200Layout.pageWidth >= 1180, `Expected A4@200% width >= 1180, got ${zoom200Layout.pageWidth}`);
-    assert.ok(
-      zoom200Layout.pageLeft >= zoom200Layout.vpLeft,
-      `At scrollLeft=0, pageLeft (${zoom200Layout.pageLeft}) must be >= viewportLeft (${zoom200Layout.vpLeft})`
-    );
-
-    // Resize window to 1024x720 and check right pane & send-full-pdf button bounds
     mainWindow.setContentSize(1024, 720);
-    await sleep(180);
-    const narrow1024Layout = await wc.executeJavaScript(`(() => {
+    await sleep(150);
+    const narrow1024 = await wc.executeJavaScript(`(() => {
       window.dispatchEvent(new Event('resize'));
-      const winW = window.innerWidth;
-      const rightRect = document.getElementById('right-pane').getBoundingClientRect();
-      const centerRect = document.getElementById('center-pane').getBoundingClientRect();
-      const sendBtnRect = document.getElementById('btn-send-full-pdf').getBoundingClientRect();
+      const right = document.getElementById('right-pane').getBoundingClientRect();
+      const center = document.getElementById('center-pane').getBoundingClientRect();
+      const sendBtn = document.getElementById('btn-send-full-pdf').getBoundingClientRect();
       return {
-        winW,
-        rightEdge: rightRect.right,
-        centerLeft: centerRect.left,
-        centerRight: centerRect.right,
-        btnLeft: sendBtnRect.left,
-        btnRight: sendBtnRect.right,
+        winW: window.innerWidth,
+        rightEdge: right.right,
+        centerLeft: center.left,
+        centerRight: center.right,
+        btnLeft: sendBtn.left,
+        btnRight: sendBtn.right,
       };
     })()`);
+    assert.ok(Math.round(narrow1024.rightEdge) <= narrow1024.winW);
+    assert.ok(narrow1024.btnLeft >= narrow1024.centerLeft && narrow1024.btnRight <= narrow1024.centerRight);
 
-    assert.ok(
-      Math.round(narrow1024Layout.rightEdge) <= narrow1024Layout.winW,
-      `Right pane right edge (${narrow1024Layout.rightEdge}) must fit inside ${narrow1024Layout.winW}px`
-    );
-    assert.ok(
-      narrow1024Layout.btnLeft >= narrow1024Layout.centerLeft &&
-        narrow1024Layout.btnRight <= narrow1024Layout.centerRight,
-      `btnSendFullPdf [${narrow1024Layout.btnLeft}, ${narrow1024Layout.btnRight}] must stay within centerPane [${narrow1024Layout.centerLeft}, ${narrow1024Layout.centerRight}]`
-    );
-    report.passed.push('P2-4: 1520px 窗口 200% 缩放左边缘可完整滚回，1024px 窄窗口侧栏与工具栏零裁切溢出');
-
-    // =========================================================================
-    // SUITE 3C & 3D: P2-5 Reading Position + Custom +/- Zoom Persistence & P1-2 Close-Window Flush
-    // =========================================================================
-    // Currently on Paper C at scale 2.0: jump to page 3 via pageJumpInput and click btn-zoom-out (2.0 -> 1.8)
+    // Jump to Page 3 + click zoom-out (2.0 -> 1.8) -> switch to A -> reopen C
     await wc.executeJavaScript(`(async () => {
       const jump = document.getElementById('page-jump-input');
       jump.value = '3';
       jump.dispatchEvent(new Event('change'));
       document.getElementById('btn-zoom-out').click();
-      await new Promise((r) => setTimeout(r, 200));
+      await new Promise((r) => setTimeout(r, 180));
     })()`);
-
-    // Switch to Paper A and reopen Paper C -> verify page 3 and custom scale 1.8 are restored!
     await wc.executeJavaScript(
       `window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperA)})`
     );
@@ -853,51 +981,91 @@ async function runAllSuites() {
     await wc.executeJavaScript(
       `window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperC)})`
     );
-    await sleep(180);
+    await sleep(160);
 
-    const reopenedProgress = await wc.executeJavaScript(`(() => {
+    const restoredProgress = await wc.executeJavaScript(`({
+      page: window.__scholarDockDebug.getState().currentPage,
+      scale: window.__scholarDockDebug.getState().scaleMode,
+      selectVal: document.getElementById('zoom-select').value,
+    })`);
+    assert.equal(restoredProgress.page, 3);
+    assert.equal(restoredProgress.scale, '1.8');
+    assert.equal(restoredProgress.selectVal, '1.8');
+    report.passed.push('Audit-1 P2-4 & P2-5: 200% 缩放左边缘可滚回、1024px 窄窗口零溢出、跳页与自定义加减缩放持久化');
+
+    // =========================================================================
+    // 9. Audit-2 Static Gap 1: Close-Window Renderer Flush Timeout Blocks Silent Exit & Prompts User, Then Flushes on Retry/Close
+    // =========================================================================
+    const noteCPathThird = storage.resolveNotePath(paperC, notesDirThird);
+
+    // Inject a one-time stall in renderer before `flushAllDirtyNoteDrafts` finishes during close (> 240ms flushTimeoutMs)
+    // Queue dialog response `1` ("留在软件中处理") so close is aborted when timeout triggers!
+    hooks.dialogResponsesQueue.push(1);
+    hooks.dialogCalls.length = 0;
+
+    await wc.executeJavaScript(`(() => {
       const st = window.__scholarDockDebug.getState();
-      return {
-        currentPage: st.currentPage,
-        jumpVal: document.getElementById('page-jump-input').value,
-        scaleMode: st.scaleMode,
-        zoomSelectVal: document.getElementById('zoom-select').value,
+      let releaseStall;
+      const stallPromise = new Promise((r) => { releaseStall = r; });
+      st.pendingNoteMutations.add(stallPromise);
+      window.__releaseCloseStall = () => {
+        st.pendingNoteMutations.delete(stallPromise);
+        releaseStall();
       };
+      const ed = document.getElementById('note-editor');
+      ed.value = ed.value + '\\nCLOSE_TIMEOUT_GUARDED_DRAFT\\n';
+      ed.dispatchEvent(new Event('input'));
     })()`);
 
-    assert.equal(reopenedProgress.currentPage, 3);
-    assert.equal(reopenedProgress.jumpVal, '3');
-    assert.equal(reopenedProgress.scaleMode, '1.8');
-    assert.equal(reopenedProgress.zoomSelectVal, '1.8');
-    report.passed.push('P2-5: 跳页与加减自定义缩放实时持久化，重开文献精准恢复页码与缩放比例');
+    mainWindow.close();
+    await sleep(420);
 
-    // Type final unsaved note edit on Paper C and IMMEDIATELY close window (0ms, before 450ms debounce!)
-    const noteCPath = storage.resolveNotePath(paperC);
+    // Window MUST still be alive (NOT silently closed on timeout!) and timeout warning dialog MUST have been shown
+    assert.equal(mainWindow.isDestroyed(), false, 'Window must NOT close silently when renderer flush times out');
+    assert.equal(hooks.dialogCalls.length, 1, 'Timeout warning dialog must be presented to user');
+    assert.match(hooks.dialogCalls[0].message, /超时/);
+
+    // Now release the stall and close the window normally -> pending edit must flush to disk before exit!
     const closedPromise = new Promise((resolve) => mainWindow.once('closed', resolve));
+    await wc.executeJavaScript(`window.__releaseCloseStall()`);
+    await sleep(40);
     await wc.executeJavaScript(`(() => {
       const ed = document.getElementById('note-editor');
-      ed.value = ed.value + '\\nFINAL_CLOSE_FLUSH_VERIFIED_LINE\\n';
+      ed.value = ed.value + 'FINAL_CLEAN_CLOSE_FLUSH\\n';
       ed.dispatchEvent(new Event('input'));
     })()`);
     mainWindow.close();
     await closedPromise;
     mainWindow = null;
 
-    const diskCAfterClose = fs.readFileSync(noteCPath, 'utf8');
-    assert.ok(
-      diskCAfterClose.includes('FINAL_CLOSE_FLUSH_VERIFIED_LINE'),
-      'Closing window before 450ms autosave timer must flush pending draft to disk'
+    const finalDiskC = fs.readFileSync(noteCPathThird, 'utf8');
+    assert.ok(finalDiskC.includes('CLOSE_TIMEOUT_GUARDED_DRAFT'));
+    assert.ok(finalDiskC.includes('FINAL_CLEAN_CLOSE_FLUSH'));
+
+    // Verify OS clipboard remained 100% untouched throughout the entire test run
+    assert.equal(
+      osClipboard.readText(),
+      initialOsClipboardText,
+      'OS system clipboard must not be polluted by automated tests'
     );
-    report.passed.push('P1-2 (窗口关闭): 关闭窗口前自动等待未提交笔记草稿完整落盘');
+    assert.equal(unhandledRejections.length, 0, `Expected 0 unhandledRejections, got: ${unhandledRejections.join('; ')}`);
+    report.passed.push('Audit-2 关窗超时与测试隔离: 渲染器刷盘超时阻断静默退出并弹窗确认，恢复后完整落盘且系统剪贴板零污染');
 
     fs.writeFileSync(resultFile, JSON.stringify({ ok: true, report }, null, 2), 'utf8');
   } catch (err) {
     report.failed.push({
       message: err.message || String(err),
       stack: err.stack || '',
+      unhandledRejections,
     });
     fs.writeFileSync(resultFile, JSON.stringify({ ok: false, report }, null, 2), 'utf8');
   } finally {
+    process.removeListener('unhandledRejection', onUnhandledRejection);
+    try {
+      if (osClipboard.readText() !== initialOsClipboardText) {
+        osClipboard.writeText(initialOsClipboardText);
+      }
+    } catch (_) {}
     try {
       if (aiManager) aiManager.destroy();
     } catch (_) {}
