@@ -34,6 +34,8 @@
         <button id="btn-import-pdf" class="primary-sm-btn" title="导入或拖入本地 PDF">+ 导入 PDF</button>
       </div>
 
+      <div id="zotero-wal-warning" class="wal-warning-banner hidden"></div>
+
       <div class="collections-section">
         <div class="section-caption">文献分类</div>
         <ul id="collection-tree" class="collection-list"></ul>
@@ -164,6 +166,7 @@
           <div class="notes-title-group">
             <strong>📝 文献双链笔记</strong>
             <span id="note-file-label" class="muted-path">未打开文献</span>
+            <span id="note-save-status" class="note-save-status"></span>
           </div>
           <div class="notes-actions">
             <label class="checkbox-inline" title="框选截图问 AI 时，同时将高清图存入当前 Markdown 笔记">
@@ -240,7 +243,7 @@
             <input id="cfg-zotero-dir" type="text" placeholder="例如 C:\Users\你的用户名\Zotero" />
             <button id="btn-pick-zotero-dir" class="tool-btn">浏览...</button>
           </div>
-          <small>支持与正在运行的 Zotero 7/8 共存只读同步，不会修改或破坏你的 Zotero 原有数据库。</small>
+          <small>支持与正在运行的 Zotero 7/8 共存只读同步（含 WAL 实时变更快照），不会修改或破坏你的 Zotero 原有数据库。</small>
         </div>
 
         <div class="form-group">
@@ -257,6 +260,10 @@
             <input id="cfg-notes-dir" type="text" />
             <button id="btn-pick-notes-dir" class="tool-btn">浏览...</button>
           </div>
+          <label class="checkbox-inline" style="margin-top: 4px;">
+            <input id="cfg-migrate-notes" type="checkbox" />
+            <span>若更改了笔记目录，将原目录中的已有笔记与截图复制到新目录（同名异文文件自动保留双份）</span>
+          </label>
         </div>
 
         <div class="form-group">
@@ -270,7 +277,7 @@
         <div class="form-checks">
           <label class="checkbox-inline">
             <input id="cfg-auto-switch-session" type="checkbox" />
-            <span>切换文献时，右侧自动跳转到该文献上次绑定的专属 AI 对话</span>
+            <span>切换文献时，右侧自动跳转到该文献专属 AI 对话（未绑定文献自动进入新空白对话）</span>
           </label>
           <label class="checkbox-inline">
             <input id="cfg-auto-bind-session" type="checkbox" />

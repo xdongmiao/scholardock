@@ -1,0 +1,311 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const { DatabaseSync } = require('node:sqlite');
+
+const { StorageService } = require('../src/main/storage-service');
+const { loadZoteroSqliteLibrary } = require('../src/main/zotero-service');
+
+test('StorageService rejects empty notesDir, serializes per-paper note writes, and protects notesDir switch conflicts', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-rev-notes-'));
+  const dir1 = path.join(tmpRoot, 'notes-old');
+  const dir2 = path.join(tmpRoot, 'notes-new');
+  fs.mkdirSync(dir1, { recursive: true });
+  fs.mkdirSync(dir2, { recursive: true });
+
+  const storage = new StorageService({
+    userDataDir: path.join(tmpRoot, 'userData'),
+    defaultZoteroInfo: { dataDir: path.join(tmpRoot, 'Zotero'), attachmentBaseDir: '' },
+    defaultDocumentsDir: tmpRoot,
+  });
+  storage.updateConfig({ notesDir: dir1 });
+
+  // 1) Empty notesDir must be rejected before persisting
+  assert.throws(() => storage.updateConfig({ notesDir: '   ' }), /笔记.*目录/);
+  assert.equal(storage.getConfig().notesDir, dir1);
+  const persistedCfg = JSON.parse(fs.readFileSync(storage.configPath, 'utf8'));
+  assert.equal(persistedCfg.notesDir, dir1);
+
+  const paper = {
+    id: 'zotero:1:P001',
+    source: 'zotero',
+    libraryID: 1,
+    key: 'P001',
+    title: 'Test Note Ordering',
+    authors: ['Alice Smith'],
+    year: '2025',
+  };
+
+  // 2) Concurrent saveNote + appendToNote on the same paper must serialize in FIFO order
+  const initNote = await storage.loadOrInitNote(paper);
+  const pSave = storage.saveNote(paper, 'USER_LATEST_TYPED_BODY\n', {
+    expectedNotePath: initNote.notePath,
+  });
+  const pAppend = storage.appendToNote(paper, '### AI_REPLY_APPENDED');
+  await Promise.all([pSave, pAppend]);
+
+  const diskAfterQueue = fs.readFileSync(initNote.notePath, 'utf8');
+  assert.ok(diskAfterQueue.includes('USER_LATEST_TYPED_BODY'), 'user edit must not be lost');
+  assert.ok(diskAfterQueue.includes('### AI_REPLY_APPENDED'), 'append must follow user edit');
+  assert.ok(
+    diskAfterQueue.indexOf('USER_LATEST_TYPED_BODY') < diskAfterQueue.indexOf('### AI_REPLY_APPENDED'),
+    'append must appear after saved edit'
+  );
+
+  // 3) Switching notesDir must not let stale expectedNotePath overwrite an existing file in dir2,
+  //    and optional migration with conflict must preserve BOTH files
+  const noteFileName = path.basename(initNote.notePath);
+  const dir2ExistingPath = path.join(dir2, noteFileName);
+  fs.writeFileSync(dir2ExistingPath, '# PREEXISTING IN NEW DIR\nDO NOT CLOBBER\n', 'utf8');
+
+  const mig = await storage.changeNotesDirectory(dir2, { migrate: true });
+  assert.equal(storage.getConfig().notesDir, dir2);
+  // Preexisting file in dir2 must remain untouched
+  assert.equal(
+    fs.readFileSync(dir2ExistingPath, 'utf8'),
+    '# PREEXISTING IN NEW DIR\nDO NOT CLOBBER\n'
+  );
+  assert.equal(mig.conflicts.length, 1);
+  assert.equal(fs.existsSync(mig.conflicts[0].migratedCopyPath), true);
+  assert.ok(
+    fs.readFileSync(mig.conflicts[0].migratedCopyPath, 'utf8').includes('USER_LATEST_TYPED_BODY')
+  );
+
+  // Even if a late save arrives carrying old expectedNotePath (dir1), dir2ExistingPath must never be overwritten
+  await storage.saveNote(paper, 'LATE_FLUSH_TO_OLD_DIR\n', {
+    expectedNotePath: initNote.notePath,
+  });
+  assert.equal(fs.readFileSync(initNote.notePath, 'utf8'), 'LATE_FLUSH_TO_OLD_DIR\n');
+  assert.equal(
+    fs.readFileSync(dir2ExistingPath, 'utf8'),
+    '# PREEXISTING IN NEW DIR\nDO NOT CLOBBER\n'
+  );
+
+  // Reloading paper note now loads dir2's preexisting file cleanly
+  const reloadedInDir2 = await storage.loadOrInitNote(paper);
+  assert.equal(reloadedInDir2.notePath, dir2ExistingPath);
+  assert.ok(reloadedInDir2.content.includes('DO NOT CLOBBER'));
+
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+test('StorageService isolates cross-library same-key items and only auto-migrates unambiguous legacy bindings', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-rev-crosslib-'));
+  const userDataDir = path.join(tmpRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+
+  // Seed legacy 1.0.0 bindings: one unique key, one colliding key across two libraries
+  fs.writeFileSync(
+    path.join(userDataDir, 'paper-bindings.json'),
+    JSON.stringify(
+      {
+        'zotero:UNIQUE01': {
+          sessions: { gemini: 'https://gemini.google.com/app/unique_thread' },
+          lastPage: 7,
+          scale: '1.5',
+        },
+        'zotero:EXAMPLE1': {
+          sessions: { gemini: 'https://gemini.google.com/app/ambiguous_thread' },
+          lastPage: 3,
+          scale: '1.25',
+        },
+      },
+      null,
+      2
+    ),
+    'utf8'
+  );
+
+  const storage = new StorageService({
+    userDataDir,
+    defaultZoteroInfo: { dataDir: path.join(tmpRoot, 'Zotero'), attachmentBaseDir: '' },
+    defaultDocumentsDir: tmpRoot,
+  });
+
+  const itemLib1 = {
+    id: 'zotero:1:EXAMPLE1',
+    source: 'zotero',
+    libraryID: 1,
+    key: 'EXAMPLE1',
+    title: 'Same Title',
+    authors: ['Same Author'],
+    year: '2024',
+  };
+  const itemLib2 = {
+    id: 'zotero:2:EXAMPLE1',
+    source: 'zotero',
+    libraryID: 2,
+    key: 'EXAMPLE1',
+    title: 'Same Title',
+    authors: ['Same Author'],
+    year: '2024',
+  };
+  const itemUnique = {
+    id: 'zotero:1:UNIQUE01',
+    source: 'zotero',
+    libraryID: 1,
+    key: 'UNIQUE01',
+    title: 'Unique Paper',
+    authors: ['Author U'],
+    year: '2023',
+  };
+
+  storage.migrateLegacyZoteroBindings([itemLib1, itemLib2, itemUnique]);
+
+  // Unique key migrated cleanly
+  assert.equal(
+    storage.getBinding('zotero:1:UNIQUE01').sessions.gemini,
+    'https://gemini.google.com/app/unique_thread'
+  );
+  assert.equal(storage.getAllBindings()['zotero:UNIQUE01'], undefined);
+
+  // Ambiguous key across library 1 and library 2 must NOT be auto-assigned to either
+  assert.equal(storage.getBinding('zotero:1:EXAMPLE1').sessions.gemini, undefined);
+  assert.equal(storage.getBinding('zotero:2:EXAMPLE1').sessions.gemini, undefined);
+  assert.ok(storage.getAllBindings()['zotero:EXAMPLE1']);
+
+  // Separate note files & separate screenshot asset directories
+  const n1 = await storage.loadOrInitNote(itemLib1);
+  const n2 = await storage.loadOrInitNote(itemLib2);
+  assert.notEqual(n1.notePath, n2.notePath);
+
+  await storage.appendToNote(itemLib1, 'LIB1_ONLY_NOTE');
+  await storage.appendToNote(itemLib2, 'LIB2_ONLY_NOTE');
+  assert.ok(!fs.readFileSync(n1.notePath, 'utf8').includes('LIB2_ONLY_NOTE'));
+  assert.ok(!fs.readFileSync(n2.notePath, 'utf8').includes('LIB1_ONLY_NOTE'));
+
+  const png =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const a1 = storage.saveCroppedImageAsset(itemLib1, png, 1);
+  const a2 = storage.saveCroppedImageAsset(itemLib2, png, 1);
+  assert.notEqual(path.dirname(a1.absPath), path.dirname(a2.absPath));
+
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+test('loadZoteroSqliteLibrary reads uncheckpointed WAL transactions (new attachment on existing paper, delete, standalone PDF, 60 bulk imports, multi-library same key)', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-rev-wal-'));
+  const dataDir = path.join(tmpRoot, 'Zotero');
+  fs.mkdirSync(path.join(dataDir, 'storage', 'ATT_WAL1'), { recursive: true });
+  fs.mkdirSync(path.join(dataDir, 'storage', 'STANDALONE1'), { recursive: true });
+  const addedPdf = path.join(dataDir, 'storage', 'ATT_WAL1', 'new_supp.pdf');
+  const standalonePdf = path.join(dataDir, 'storage', 'STANDALONE1', 'bare.pdf');
+  fs.writeFileSync(addedPdf, '%PDF-1.4 wal attachment');
+  fs.writeFileSync(standalonePdf, '%PDF-1.4 wal standalone');
+
+  const sqlitePath = path.join(dataDir, 'zotero.sqlite');
+  const nativeDb = new DatabaseSync(sqlitePath);
+
+  nativeDb.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
+    PRAGMA wal_autocheckpoint = 0;
+
+    CREATE TABLE itemTypes (itemTypeID INT PRIMARY KEY, typeName TEXT);
+    INSERT INTO itemTypes VALUES (1, 'journalArticle'), (2, 'attachment'), (3, 'note');
+
+    CREATE TABLE items (itemID INT PRIMARY KEY, itemTypeID INT, dateAdded TEXT, dateModified TEXT, key TEXT, libraryID INT DEFAULT 1);
+    CREATE TABLE deletedItems (itemID INT PRIMARY KEY);
+    CREATE TABLE deletedCollections (collectionID INT PRIMARY KEY);
+    CREATE TABLE collections (collectionID INT PRIMARY KEY, collectionName TEXT, parentCollectionID INT, key TEXT, libraryID INT DEFAULT 1);
+    CREATE TABLE collectionItems (collectionID INT, itemID INT, orderIndex INT);
+    CREATE TABLE fields (fieldID INT PRIMARY KEY, fieldName TEXT);
+    INSERT INTO fields VALUES (1, 'title'), (2, 'date');
+    CREATE TABLE itemDataValues (valueID INT PRIMARY KEY, value TEXT);
+    CREATE TABLE itemData (itemID INT, fieldID INT, valueID INT);
+    CREATE TABLE creators (creatorID INT PRIMARY KEY, firstName TEXT, lastName TEXT, fieldMode INT);
+    CREATE TABLE itemCreators (itemID INT, creatorID INT, creatorTypeID INT, orderIndex INT);
+    CREATE TABLE tags (tagID INT PRIMARY KEY, name TEXT);
+    CREATE TABLE itemTags (itemID INT, tagID INT);
+    CREATE TABLE itemAttachments (itemID INT PRIMARY KEY, parentItemID INT, linkMode INT, contentType TEXT, path TEXT);
+
+    -- Initial checkpointed state: Item 1 (no attachment yet) and Item 2 (will be deleted in WAL)
+    INSERT INTO items VALUES
+      (1, 1, '2026-01-01', '2026-01-01', 'EXIST001', 1),
+      (2, 1, '2026-01-01', '2026-01-01', 'TODEL002', 1);
+    INSERT INTO itemDataValues VALUES (1, 'Existing Paper Getting Attachment In WAL'), (2, 'Paper Deleted In WAL');
+    INSERT INTO itemData VALUES (1, 1, 1), (2, 1, 2);
+
+    PRAGMA wal_checkpoint(FULL);
+  `);
+
+  // Now perform UNCHECKPOINTED WAL mutations while keeping nativeDb open!
+  nativeDb.exec('BEGIN');
+  // a) Delete Item 2 in WAL
+  nativeDb.exec('INSERT INTO deletedItems VALUES (2)');
+  // b) Attach PDF to existing Item 1 in WAL
+  nativeDb.exec(`
+    INSERT INTO items VALUES (10, 2, '2026-02-01', '2026-02-01', 'ATT_WAL1', 1);
+    INSERT INTO itemAttachments VALUES (10, 1, 0, 'application/pdf', 'storage:new_supp.pdf');
+  `);
+  // c) Add standalone PDF attachment in WAL
+  nativeDb.exec(`
+    INSERT INTO items VALUES (11, 2, '2026-02-02', '2026-02-02', 'STANDALONE1', 1);
+    INSERT INTO itemAttachments VALUES (11, NULL, 0, 'application/pdf', 'storage:bare.pdf');
+  `);
+  // d) Add colliding key 'EXAMPLE1' in libraryID 1 and libraryID 2
+  nativeDb.exec(`
+    INSERT INTO items VALUES
+      (20, 1, '2026-02-03', '2026-02-03', 'EXAMPLE1', 1),
+      (21, 1, '2026-02-03', '2026-02-03', 'EXAMPLE1', 2);
+    INSERT INTO itemDataValues VALUES (20, 'Lib1 SameKey'), (21, 'Lib2 SameKey');
+    INSERT INTO itemData VALUES (20, 1, 20), (21, 1, 21);
+  `);
+  // e) Bulk import 60 new items in WAL (well above 25-item local API cap)
+  for (let i = 0; i < 60; i++) {
+    const id = 1000 + i;
+    const key = `BULK${String(i).padStart(4, '0')}`;
+    nativeDb.exec(`
+      INSERT INTO items VALUES (${id}, 1, '2026-03-01', '2026-03-01', '${key}', 1);
+      INSERT INTO itemDataValues VALUES (${id}, 'Bulk WAL Paper #${i}');
+      INSERT INTO itemData VALUES (${id}, 1, ${id});
+    `);
+  }
+  nativeDb.exec('COMMIT');
+
+  // Verify WAL file actually exists and holds uncommitted pages before checkpoint
+  assert.equal(fs.existsSync(`${sqlitePath}-wal`), true);
+  assert.ok(fs.statSync(`${sqlitePath}-wal`).size > 32);
+
+  try {
+    const lib = await loadZoteroSqliteLibrary({ dataDir });
+    assert.equal(lib.connected, true);
+    assert.equal(lib.walWarning, null);
+
+    // Total expected: 1 (EXIST001) + 1 (STANDALONE1) + 2 (EXAMPLE1 in lib1 & lib2) + 60 (BULK) = 64 items (TODEL002 excluded!)
+    assert.equal(lib.items.length, 64);
+    assert.equal(lib.items.some((x) => x.key === 'TODEL002'), false, 'WAL-deleted item must not appear');
+
+    const exist1 = lib.items.find((x) => x.key === 'EXIST001');
+    assert.equal(exist1.id, 'zotero:1:EXIST001');
+    assert.equal(exist1.pdfExists, true, 'Attachment added in WAL must be visible');
+    assert.equal(exist1.pdfPath, addedPdf);
+
+    const standalone = lib.items.find((x) => x.key === 'STANDALONE1');
+    assert.ok(standalone, 'Standalone PDF added in WAL must be visible');
+    assert.equal(standalone.pdfPath, standalonePdf);
+
+    const sameKeyItems = lib.items.filter((x) => x.key === 'EXAMPLE1');
+    assert.equal(sameKeyItems.length, 2);
+    assert.deepEqual(
+      sameKeyItems.map((x) => x.id).sort(),
+      ['zotero:1:EXAMPLE1', 'zotero:2:EXAMPLE1']
+    );
+
+    // Corrupted WAL header should degrade gracefully to main DB + emit walWarning
+    const corruptedDir = path.join(tmpRoot, 'CorruptedWalZotero');
+    fs.mkdirSync(corruptedDir, { recursive: true });
+    fs.copyFileSync(sqlitePath, path.join(corruptedDir, 'zotero.sqlite'));
+    fs.writeFileSync(path.join(corruptedDir, 'zotero.sqlite-wal'), Buffer.alloc(128, 0xff));
+    const degraded = await loadZoteroSqliteLibrary({ dataDir: corruptedDir });
+    assert.equal(degraded.connected, true);
+    assert.ok(degraded.walWarning, 'Corrupted WAL must surface explicit walWarning');
+  } finally {
+    nativeDb.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

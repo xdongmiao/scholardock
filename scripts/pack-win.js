@@ -21,6 +21,7 @@ async function buildWindowsPortable() {
     asar: false, // Keep pdf.worker.min.mjs & user customizable renderer files directly accessible
     prune: true,
     ignore: [
+      /^\/\.git($|\/)/,
       /^\/dist($|\/)/,
       /^\/test($|\/)/,
       /^\/scripts($|\/)/,

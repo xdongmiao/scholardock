@@ -138,6 +138,7 @@ test('loadZoteroSqliteLibrary parses Zotero 7 schema, collections, storage PDFs,
   assert.equal(p2.pdfExists, true);
 
   const p1 = lib.items.find((x) => x.key === 'PAPER001');
+  assert.equal(p1.id, 'zotero:1:PAPER001');
   assert.equal(p1.title, 'Attention Is All You Need');
   assert.deepEqual(p1.authors, ['Ashish Vaswani', 'Noam Shazeer']);
   assert.equal(p1.year, '2017');
@@ -157,7 +158,7 @@ test('loadZoteroSqliteLibrary parses Zotero 7 schema, collections, storage PDFs,
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 });
 
-test('StorageService manages per-paper AI session bindings, standalone PDF imports, notes, and screenshot assets', () => {
+test('StorageService manages per-paper AI session bindings, standalone PDF imports, notes, and screenshot assets', async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-storage-'));
   const samplePdf = path.join(tmpRoot, 'My_Test_Paper.pdf');
   fs.writeFileSync(samplePdf, '%PDF-1.4 sample');
@@ -193,11 +194,11 @@ test('StorageService manages per-paper AI session bindings, standalone PDF impor
   assert.ok(storage.getBinding(paper.id).sessions.chatgpt);
 
   // Markdown linked note creation & appending
-  const note = storage.loadOrInitNote(paper);
+  const note = await storage.loadOrInitNote(paper);
   assert.ok(note.content.includes('# My Test Paper'));
   assert.ok(note.content.includes('Kaiming He (2016)'));
 
-  const appended = storage.appendToNote(paper, '#### 📌 原文摘录 ([P.3](#page=3))\n> Residual learning framework');
+  const appended = await storage.appendToNote(paper, '#### 📌 原文摘录 ([P.3](#page=3))\n> Residual learning framework');
   assert.ok(appended.content.includes('[P.3](#page=3)'));
 
   // Cropped PNG asset saving

@@ -8,7 +8,6 @@ const {
   ipcMain,
   dialog,
   clipboard,
-  nativeImage,
   shell,
 } = require('electron');
 
@@ -19,15 +18,14 @@ const {
   probeZoteroLocalApi,
 } = require('./zotero-service');
 const { StorageService } = require('./storage-service');
-const { AiWebViewManager } = require('./ai-bridge');
-
-// Valid 16x16 blue PDF badge PNG for Electron native OS file drag-and-drop (startDrag)
-const DRAG_ICON_DATA_URL =
-  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAOklEQVQ4T2NkoBAwUqifYdQABhqac//+fUYWVlZGBgYGRkZGRvL8S64BowaMGjBqwKgBowaQagAA5f4MEd22W6AAAAAASUVORK5CYII=';
+const { AiWebViewManager, getPdfDragIcon } = require('./ai-bridge');
 
 let mainWindow = null;
 let storage = null;
 let aiManager = null;
+let latestOpenSeq = 0;
+let isWindowCloseConfirmed = false;
+let pendingCloseFlushResolver = null;
 
 function createServices() {
   const detectedZotero = detectZoteroPathsFromProfile();
@@ -53,6 +51,7 @@ async function loadCombinedLibraries() {
       connected: false,
       source: 'error',
       dataDir: cfg.zoteroDataDir,
+      walWarning: null,
       error: err.message || String(err),
       collections: [],
       items: [],
@@ -61,12 +60,16 @@ async function loadCombinedLibraries() {
   ]);
 
   const zoteroLibrary =
-    rawZoteroLib.connected && zoteroPing && zoteroPing.localApiEnabled
+    rawZoteroLib.connected && rawZoteroLib.walWarning && zoteroPing && zoteroPing.localApiEnabled
       ? await overlayRecentItemsFromLocalApi(rawZoteroLib, {
           dataDir: cfg.zoteroDataDir,
           attachmentBaseDir: cfg.zoteroAttachmentBaseDir,
         })
       : rawZoteroLib;
+
+  if (zoteroLibrary && zoteroLibrary.connected && Array.isArray(zoteroLibrary.items)) {
+    storage.migrateLegacyZoteroBindings(zoteroLibrary.items);
+  }
 
   const localLibrary = storage.getLocalLibrary();
   return {
@@ -99,7 +102,6 @@ function buildQuotePrompt({ paper, page, selectedText, mode }) {
   if (mode === 'summary') {
     return `请提炼论文《${title}》（${pageTag}）这段内容的核心贡献、关键假设与方法要点：\n\n${quoted}\n`;
   }
-  // Default 'quote' mode: insert clean citation quote block and leave trailing newline for user's own question
   return `> 📄 **《${title}》 (${pageTag})**\n${quoted}\n\n`;
 }
 
@@ -114,6 +116,14 @@ function registerIpcHandlers() {
         url: aiManager ? aiManager.getCurrentUrl() : '',
       },
     };
+  });
+
+  ipcMain.on('app:close-flush-done', (_event, payload) => {
+    if (pendingCloseFlushResolver) {
+      const resolve = pendingCloseFlushResolver;
+      pendingCloseFlushResolver = null;
+      resolve(payload || { ok: true });
+    }
   });
 
   ipcMain.handle('library:refresh', async () => {
@@ -162,16 +172,26 @@ function registerIpcHandlers() {
     if (!pdfPath || !fs.existsSync(pdfPath)) {
       throw new Error(`找不到 PDF 文件: ${pdfPath || '(未关联附件)'}`);
     }
-    const buf = fs.readFileSync(pdfPath);
+    const buf = await fs.promises.readFile(pdfPath);
     return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
   });
 
-  ipcMain.handle('paper:open', async (_event, paper) => {
+  ipcMain.handle('paper:open', async (_event, payload) => {
+    const paper = payload && payload.paper ? payload.paper : payload;
+    const openSeq = payload && typeof payload.openSeq === 'number' ? payload.openSeq : ++latestOpenSeq;
+    if (openSeq >= latestOpenSeq) {
+      latestOpenSeq = openSeq;
+    }
     if (!paper || !paper.id) throw new Error('无效的文献对象');
+
     storage.updateBinding(paper.id, { lastOpenedAt: new Date().toISOString() });
-    const note = storage.loadOrInitNote(paper);
+    const note = await storage.loadOrInitNote(paper);
     const binding = storage.getBinding(paper.id);
-    const aiSwitch = aiManager ? aiManager.setActivePaper(paper.id) : { switched: false };
+    const aiSwitch =
+      aiManager && openSeq === latestOpenSeq
+        ? aiManager.setActivePaper(paper.id)
+        : { switched: false, stale: true };
+
     return {
       note,
       binding,
@@ -180,11 +200,16 @@ function registerIpcHandlers() {
     };
   });
 
+  ipcMain.handle('paper:reload-note', async (_event, paper) => {
+    if (!paper || !paper.id) throw new Error('无效的文献对象');
+    return storage.loadOrInitNote(paper);
+  });
+
   ipcMain.handle('paper:update-progress', async (_event, { paperId, lastPage, scale }) => {
     if (!paperId) return null;
     const patch = {};
     if (lastPage != null) patch.lastPage = Number(lastPage);
-    if (scale != null) patch.scale = scale;
+    if (scale != null) patch.scale = String(scale);
     return storage.updateBinding(paperId, patch);
   });
 
@@ -202,16 +227,16 @@ function registerIpcHandlers() {
     return { ok: true };
   });
 
-  // --- Notes IPC ---
-  ipcMain.handle('note:save', async (_event, { paper, content }) => {
-    return storage.saveNote(paper, content);
+  // --- Notes IPC (all serialized per paper via StorageService FIFO queue) ---
+  ipcMain.handle('note:save', async (_event, { paper, content, options }) => {
+    return storage.saveNote(paper, content, options || {});
   });
 
-  ipcMain.handle('note:append', async (_event, { paper, markdownBlock }) => {
-    return storage.appendToNote(paper, markdownBlock);
+  ipcMain.handle('note:append', async (_event, { paper, markdownBlock, options }) => {
+    return storage.appendToNote(paper, markdownBlock, options || {});
   });
 
-  ipcMain.handle('note:capture-clipboard', async (_event, { paper, page }) => {
+  ipcMain.handle('note:capture-clipboard', async (_event, { paper, page, options }) => {
     const clipText = clipboard.readText().trim();
     if (!clipText) {
       throw new Error('当前系统剪贴板中没有文本内容（请先在右侧 AI 回复下方点击“复制”按钮）');
@@ -226,7 +251,7 @@ function registerIpcHandlers() {
     const ts = new Date().toLocaleString('zh-CN', { hour12: false });
     const pageAnchor = page ? ` · [P.${page}](#page=${page})` : '';
     const block = `### 🤖 ${providerName} 解析${pageAnchor} (${ts})\n\n${clipText}\n`;
-    return storage.appendToNote(paper, block);
+    return storage.appendToNote(paper, block, options || {});
   });
 
   // --- AI Right Pane & Native Context Bridge IPC ---
@@ -242,11 +267,7 @@ function registerIpcHandlers() {
 
   ipcMain.handle('ai:switch-provider', async (_event, provider) => {
     if (!aiManager) return null;
-    const res = aiManager.switchProvider(provider);
-    if (aiManager.currentPaperId) {
-      aiManager.setActivePaper(aiManager.currentPaperId);
-    }
-    return res;
+    return aiManager.switchProvider(provider);
   });
 
   ipcMain.handle('ai:navigate', async (_event, actionOrUrl) => {
@@ -266,65 +287,70 @@ function registerIpcHandlers() {
 
   ipcMain.handle('ai:bind-current-url', async (_event, { paperId }) => {
     if (!aiManager || !paperId) throw new Error('请先在左侧选择一篇文献');
-    const url = aiManager.getCurrentUrl();
-    const binding = storage.bindSessionUrl(paperId, aiManager.activeProvider, url);
-    return {
-      binding,
-      allBindings: storage.getAllBindings(),
-      url,
-      provider: aiManager.activeProvider,
-    };
+    return aiManager.bindCurrentUrlToPaper(paperId);
   });
 
   ipcMain.handle('ai:unbind-url', async (_event, { paperId }) => {
     if (!aiManager || !paperId) return null;
-    const binding = storage.bindSessionUrl(paperId, aiManager.activeProvider, null);
-    return {
-      binding,
-      allBindings: storage.getAllBindings(),
-      provider: aiManager.activeProvider,
-    };
+    return aiManager.unbindPaperSession(paperId);
   });
 
-  ipcMain.handle('ai:send-quote', async (_event, { paper, page, selectedText, mode }) => {
+  ipcMain.handle('ai:send-quote', async (_event, { paper, page, selectedText, mode, expectedProvider }) => {
     if (!aiManager) throw new Error('AI 视图尚未就绪');
     const formatted = buildQuotePrompt({ paper, page, selectedText, mode });
-    return aiManager.pasteTextToAi(formatted);
+    return aiManager.pasteTextToAi(formatted, {
+      expectedPaperId: paper && paper.id,
+      expectedProvider,
+    });
   });
 
-  ipcMain.handle('ai:send-screenshot', async (_event, { paper, page, dataUrl, alsoSaveToNote, caption }) => {
-    if (!aiManager) throw new Error('AI 视图尚未就绪');
-    const title = (paper && paper.title) || '当前文献';
-    const textHint =
-      caption !== undefined
-        ? caption
-        : `请帮我解析论文《${title}》（第 ${page || 1} 页）中的这张截图（公式/图表/架构细节）：`;
+  ipcMain.handle('ai:send-screenshot', async (_event, { paper, page, dataUrl, alsoSaveToNote, caption, expectedNotePath, expectedProvider }) => {
+      if (!aiManager) throw new Error('AI 视图尚未就绪');
+      const title = (paper && paper.title) || '当前文献';
+      const textHint =
+        caption !== undefined
+          ? caption
+          : `请帮我解析论文《${title}》（第 ${page || 1} 页）中的这张截图（公式/图表/架构细节）：`;
 
-    const pasteRes = await aiManager.pasteImageToAi(dataUrl, textHint);
-    let noteRes = null;
-    if (alsoSaveToNote && paper) {
-      const savedImg = storage.saveCroppedImageAsset(paper, dataUrl, page || 1);
-      const mdBlock = `#### 📸 截图摘录 ([P.${page || 1}](#page=${page || 1}))\n![P.${page || 1} 截图](${savedImg.relMarkdownPath})\n`;
-      noteRes = storage.appendToNote(paper, mdBlock);
-    }
-    return { ...pasteRes, noteRes };
+      const pasteRes = await aiManager.pasteImageToAi(dataUrl, textHint, {
+        expectedPaperId: paper && paper.id,
+        expectedProvider,
+      });
+
+      let noteRes = null;
+      if (alsoSaveToNote && paper) {
+        const savedImg = storage.saveCroppedImageAsset(paper, dataUrl, page || 1);
+        const mdBlock = `#### 📸 截图摘录 ([P.${page || 1}](#page=${page || 1}))\n![P.${page || 1} 截图](${savedImg.relMarkdownPath})\n`;
+        noteRes = await storage.appendToNote(paper, mdBlock, {
+          expectedNotePath,
+        });
+      }
+      return { ...pasteRes, noteRes };
   });
 
-  ipcMain.handle('ai:send-full-pdf', async (_event, { pdfPath }) => {
+  ipcMain.handle('ai:send-full-pdf', async (_event, { pdfPath, paperId, expectedProvider }) => {
     if (!aiManager) throw new Error('AI 视图尚未就绪');
-    return aiManager.pastePdfFileToAi(pdfPath);
+    return aiManager.pastePdfFileToAi(pdfPath, {
+      expectedPaperId: paperId,
+      expectedProvider,
+    });
   });
 
   ipcMain.on('ai:start-pdf-drag', (event, pdfPath) => {
     if (!pdfPath || !fs.existsSync(pdfPath)) return;
-    const icon = nativeImage.createFromDataURL(DRAG_ICON_DATA_URL);
+    const icon = getPdfDragIcon();
+    if (icon.isEmpty()) return;
     event.sender.startDrag({
       file: pdfPath,
       icon,
     });
   });
 
-  // --- Config & Directory Pickers ---
+  // --- Config, Safe Notes Directory Migration & Directory Pickers ---
+  ipcMain.handle('config:change-notes-dir', async (_event, { newNotesDir, migrate }) => {
+    return storage.changeNotesDirectory(newNotesDir, { migrate: Boolean(migrate) });
+  });
+
   ipcMain.handle('config:update', async (_event, patch) => {
     const prevProxy = storage.getConfig().aiProxyRules;
     const updated = storage.updateConfig(patch);
@@ -352,11 +378,12 @@ function registerIpcHandlers() {
 }
 
 function createMainWindow() {
+  isWindowCloseConfirmed = false;
   mainWindow = new BrowserWindow({
     width: 1520,
     height: 940,
-    minWidth: 1024,
-    minHeight: 640,
+    minWidth: 960,
+    minHeight: 620,
     title: 'ScholarDock — Zotero 文献阅读与网页 AI 工作台',
     backgroundColor: '#0f172a',
     autoHideMenuBar: true,
@@ -384,14 +411,61 @@ function createMainWindow() {
   mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
 
   mainWindow.webContents.on('did-finish-load', () => {
-    aiManager.init();
+    if (aiManager) aiManager.init();
   });
 
-  mainWindow.on('close', () => {
-    if (aiManager) {
-      aiManager.destroy();
-      aiManager = null;
+  mainWindow.on('close', (e) => {
+    if (isWindowCloseConfirmed) {
+      if (aiManager) {
+        aiManager.destroy();
+        aiManager = null;
+      }
+      return;
     }
+
+    e.preventDefault();
+    (async () => {
+      let flushResult = { ok: true };
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+        flushResult = await new Promise((resolve) => {
+          pendingCloseFlushResolver = resolve;
+          mainWindow.webContents.send('app:flush-before-close');
+          setTimeout(() => {
+            if (pendingCloseFlushResolver === resolve) {
+              pendingCloseFlushResolver = null;
+              resolve({ ok: true, timedOut: true });
+            }
+          }, 3000);
+        });
+      }
+
+      if (storage) {
+        await storage.flushAllNoteQueues();
+      }
+
+      if (flushResult && flushResult.ok === false && mainWindow && !mainWindow.isDestroyed()) {
+        const choice = await dialog.showMessageBox(mainWindow, {
+          type: 'warning',
+          buttons: ['留在软件中处理', '仍然退出（放弃未落盘草稿）'],
+          defaultId: 0,
+          cancelId: 0,
+          title: '笔记尚未成功保存到磁盘',
+          message: `有未保存的文献笔记写入失败：${flushResult.error || '磁盘写入错误'}`,
+        });
+        if (choice.response === 0) {
+          return;
+        }
+      }
+
+      isWindowCloseConfirmed = true;
+      if (aiManager) {
+        aiManager.destroy();
+        aiManager = null;
+      }
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.close();
+      }
+    })();
   });
 
   mainWindow.on('closed', () => {
@@ -399,20 +473,30 @@ function createMainWindow() {
   });
 }
 
-app.whenReady().then(() => {
-  createServices();
-  registerIpcHandlers();
-  createMainWindow();
+if (!process.env.SCHOLARDOCK_SKIP_AUTO_BOOT) {
+  app.whenReady().then(() => {
+    createServices();
+    registerIpcHandlers();
+    createMainWindow();
 
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createMainWindow();
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createMainWindow();
+      }
+    });
+  });
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') {
+      app.quit();
     }
   });
-});
+}
 
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    app.quit();
-  }
-});
+module.exports = {
+  createServices,
+  registerIpcHandlers,
+  createMainWindow,
+  loadCombinedLibraries,
+  buildQuotePrompt,
+};

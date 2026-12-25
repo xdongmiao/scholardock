@@ -39,8 +39,8 @@ html, body {
 
 /* ==================== LEFT PANE ==================== */
 .pane-left {
-  width: 285px;
-  min-width: 210px;
+  width: 280px;
+  min-width: 180px;
   max-width: 480px;
   background: var(--bg-panel);
   border-right: 1px solid var(--border);
@@ -55,16 +55,19 @@ html, body {
   justify-content: space-between;
   padding: 10px 12px;
   border-bottom: 1px solid var(--border);
+  gap: 6px;
 }
 
 .brand-title {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 
 .brand-logo {
   font-size: 20px;
+  flex-shrink: 0;
 }
 
 .brand-title h1 {
@@ -80,6 +83,10 @@ html, body {
   padding: 1px 6px;
   border-radius: 99px;
   margin-top: 2px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .status-ok {
   background: rgba(16, 185, 129, 0.16);
@@ -90,9 +97,19 @@ html, body {
   color: #fbbf24;
 }
 
+.wal-warning-banner {
+  background: rgba(245, 158, 11, 0.15);
+  border-bottom: 1px solid rgba(245, 158, 11, 0.35);
+  color: #fcd34d;
+  font-size: 11.5px;
+  line-height: 1.45;
+  padding: 6px 10px;
+}
+
 .header-actions {
   display: flex;
   gap: 4px;
+  flex-shrink: 0;
 }
 
 .left-toolbar {
@@ -270,8 +287,8 @@ html, body {
 
 /* ==================== CENTER PANE ==================== */
 .pane-center {
-  flex: 1;
-  min-width: 380px;
+  flex: 1 1 340px;
+  min-width: 340px;
   display: flex;
   flex-direction: column;
   background: var(--bg-reader);
@@ -279,20 +296,22 @@ html, body {
 }
 
 .reader-toolbar {
-  height: 46px;
+  min-height: 46px;
+  height: auto;
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border);
-  padding: 0 12px;
+  padding: 6px 10px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 6px 10px;
   flex-shrink: 0;
 }
 
 .reader-meta {
-  min-width: 0;
-  flex: 1;
+  min-width: 120px;
+  flex: 1 1 150px;
 }
 
 .paper-header-title {
@@ -306,9 +325,10 @@ html, body {
 
 .reader-controls {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
-  flex-shrink: 0;
+  gap: 4px;
+  max-width: 100%;
 }
 
 .page-indicator {
@@ -320,7 +340,7 @@ html, body {
 }
 
 .page-indicator input {
-  width: 44px;
+  width: 42px;
   background: var(--bg-surface);
   border: 1px solid var(--border);
   color: var(--text-main);
@@ -348,6 +368,20 @@ html, body {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+#context-strip-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.context-strip-actions {
+  display: flex;
+  gap: 4px;
   flex-shrink: 0;
 }
 
@@ -366,15 +400,22 @@ html, body {
   user-select: none !important;
 }
 
+/* Use width: max-content + min-width: 100% + margin: 0 auto on slots so zoomed pages
+   never overflow into negative left scroll coordinates while narrow pages stay centered */
 .pdf-pages-list {
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: stretch;
+  width: max-content;
+  min-width: 100%;
+  padding: 0 16px;
   gap: 16px;
 }
 
 .pdf-page-slot {
   position: relative;
+  margin: 0 auto;
+  flex-shrink: 0;
   background: #ffffff;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
   border-radius: 2px;
@@ -461,7 +502,7 @@ html, body {
 }
 .guide-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 12px;
 }
 .guide-item {
@@ -498,9 +539,10 @@ html, body {
   padding: 6px 12px;
   border-bottom: 1px solid var(--border);
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
 }
 
 .notes-title-group {
@@ -508,6 +550,7 @@ html, body {
   align-items: center;
   gap: 8px;
   min-width: 0;
+  flex: 1 1 180px;
 }
 
 .muted-path {
@@ -518,11 +561,25 @@ html, body {
   text-overflow: ellipsis;
 }
 
+.note-save-status {
+  font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.note-save-status.dirty {
+  color: #93c5fd;
+}
+.note-save-status.error {
+  color: #f87171;
+  font-weight: 600;
+}
+
 .notes-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  flex-shrink: 0;
+  max-width: 100%;
 }
 
 .notes-body {
@@ -581,7 +638,7 @@ html, body {
 /* ==================== RIGHT PANE: AI CONTAINER ==================== */
 .pane-right {
   width: 480px;
-  min-width: 320px;
+  min-width: 280px;
   max-width: 900px;
   background: var(--bg-panel);
   display: flex;
@@ -590,24 +647,28 @@ html, body {
 }
 
 .ai-header {
-  height: 78px;
+  min-height: 76px;
+  height: auto;
   border-bottom: 1px solid var(--border);
   padding: 6px 10px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
+  gap: 5px;
   flex-shrink: 0;
 }
 
 .ai-tabs-row {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 6px;
+  gap: 4px 6px;
 }
 
 .provider-tabs {
   display: flex;
+  flex-wrap: wrap;
   background: var(--bg-surface);
   padding: 2px;
   border-radius: 7px;
@@ -618,11 +679,12 @@ html, body {
   background: transparent;
   border: none;
   color: var(--text-muted);
-  padding: 5px 10px;
+  padding: 4px 8px;
   border-radius: 5px;
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+  white-space: nowrap;
 }
 .provider-tab:hover {
   color: var(--text-main);
@@ -640,8 +702,10 @@ html, body {
 
 .ai-session-bar {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
+  gap: 4px;
   font-size: 11.5px;
 }
 
@@ -682,13 +746,14 @@ html, body {
   border-radius: 6px;
   cursor: pointer;
   font-size: 12px;
+  white-space: nowrap;
   transition: background 0.12s, border-color 0.12s;
 }
 .icon-btn {
   padding: 4px 7px;
 }
 .tool-btn {
-  padding: 4px 9px;
+  padding: 4px 8px;
 }
 .icon-btn:hover:not(:disabled), .tool-btn:hover:not(:disabled) {
   background: var(--bg-hover);
@@ -737,6 +802,7 @@ html, body {
   cursor: pointer;
   font-size: 11.5px;
   padding: 2px 5px;
+  white-space: nowrap;
 }
 .link-btn:hover {
   text-decoration: underline;
@@ -768,6 +834,20 @@ button:disabled, select:disabled, input:disabled, textarea:disabled {
   font-size: 12px;
   color: #cbd5e1;
   cursor: pointer;
+}
+
+@media (max-width: 1260px) {
+  .reader-controls .divider {
+    display: none;
+  }
+  .tool-btn, .primary-sm-btn {
+    padding: 3px 6px;
+    font-size: 11.5px;
+  }
+  .provider-tab {
+    padding: 4px 6px;
+    font-size: 11.5px;
+  }
 }
 
 /* ==================== MODAL & TOAST ==================== */
@@ -814,6 +894,8 @@ button:disabled, select:disabled, input:disabled, textarea:disabled {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  max-height: 76vh;
+  overflow-y: auto;
 }
 
 .form-group {

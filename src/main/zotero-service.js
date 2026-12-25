@@ -45,7 +45,6 @@ function detectZoteroPathsFromProfile(platform = process.platform, homeDir = os.
         }
       } catch (_) {}
     }
-    // Also check profiles.ini relative paths
     const profilesIni = path.join(base, 'profiles.ini');
     if (fs.existsSync(profilesIni)) {
       try {
@@ -95,20 +94,22 @@ function detectZoteroPathsFromProfile(platform = process.platform, homeDir = os.
 }
 
 /**
- * Safely read zotero.sqlite bytes even if Zotero desktop currently holds a lock on Windows.
+ * Safely read an arbitrary SQLite/WAL file even if Zotero desktop currently holds a lock on Windows.
  */
-function readSqliteBytesSafely(sqlitePath) {
+function readFileBytesWithShareFallback(targetPath) {
   let lastErr = null;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      return fs.readFileSync(sqlitePath);
+      return fs.readFileSync(targetPath);
     } catch (err) {
       lastErr = err;
     }
   }
-  // Windows fallback using FileShare.ReadWrite via PowerShell if direct read hit a transient lock
   if (process.platform === 'win32') {
-    const tmpFile = path.join(os.tmpdir(), `scholardock-zotero-${Date.now()}-${Math.random().toString(16).slice(2)}.sqlite`);
+    const tmpFile = path.join(
+      os.tmpdir(),
+      `scholardock-zotero-${Date.now()}-${Math.random().toString(16).slice(2)}.bin`
+    );
     try {
       const psScript = `
         $src = [System.IO.File]::Open($args[0], [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
@@ -117,19 +118,232 @@ function readSqliteBytesSafely(sqlitePath) {
           try { $src.CopyTo($dst) } finally { $dst.Dispose() }
         } finally { $src.Dispose() }
       `;
-      execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript, sqlitePath, tmpFile], {
-        windowsHide: true,
-        timeout: 15000,
-      });
+      execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', psScript, targetPath, tmpFile],
+        {
+          windowsHide: true,
+          timeout: 15000,
+        }
+      );
       const buf = fs.readFileSync(tmpFile);
       fs.unlinkSync(tmpFile);
       return buf;
     } catch (psErr) {
-      try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch (_) {}
+      try {
+        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+      } catch (_) {}
       throw lastErr || psErr;
     }
   }
   throw lastErr;
+}
+
+/**
+ * Compute SQLite WAL cumulative rolling checksum across an 8-byte-aligned slice.
+ * Magic 0x377f0682 uses little-endian 32-bit words; 0x377f0683 uses big-endian 32-bit words.
+ */
+function walChecksumSlice(buf, start, end, s0, s1, littleEndian) {
+  for (let offset = start; offset < end; offset += 8) {
+    const x0 = littleEndian ? buf.readUInt32LE(offset) : buf.readUInt32BE(offset);
+    const x1 = littleEndian ? buf.readUInt32LE(offset + 4) : buf.readUInt32BE(offset + 4);
+    s0 = (s0 + x0 + s1) >>> 0;
+    s1 = (s1 + x1 + s0) >>> 0;
+  }
+  return [s0, s1];
+}
+
+/**
+ * Replay committed SQLite WAL frames (`zotero.sqlite-wal`) onto an in-memory snapshot of `zotero.sqlite`
+ * so `sql.js` sees 100% of uncheckpointed inserts, updates, attachments, and deletions cleanly.
+ */
+function mergeSqliteWalSnapshot(dbBuf, walBuf) {
+  if (!walBuf || walBuf.length === 0) {
+    return { snapshot: dbBuf, committedTransactions: 0, walWarning: null };
+  }
+
+  if (walBuf.length < 32) {
+    return {
+      snapshot: dbBuf,
+      committedTransactions: 0,
+      walWarning: '检测到 Zotero WAL 日志头不完整，当前显示最近一次检查点快照，部分最新变更可能暂未同步。',
+    };
+  }
+
+  const magic = walBuf.readUInt32BE(0);
+  if (magic !== 0x377f0682 && magic !== 0x377f0683) {
+    return {
+      snapshot: dbBuf,
+      committedTransactions: 0,
+      walWarning: `检测到未知的 Zotero WAL 日志格式 (0x${magic.toString(16)})，当前回退至检查点快照。`,
+    };
+  }
+
+  const littleEndian = magic === 0x377f0682;
+  const pageSize = walBuf.readUInt32BE(8);
+  if (!pageSize || pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) !== 0) {
+    return {
+      snapshot: dbBuf,
+      committedTransactions: 0,
+      walWarning: `检测到异常的 Zotero WAL 页大小 (${pageSize})，当前回退至检查点快照。`,
+    };
+  }
+
+  const salt1 = walBuf.readUInt32BE(16);
+  const salt2 = walBuf.readUInt32BE(20);
+  const hSum1 = walBuf.readUInt32BE(24);
+  const hSum2 = walBuf.readUInt32BE(28);
+  const [calcH1, calcH2] = walChecksumSlice(walBuf, 0, 24, 0, 0, littleEndian);
+
+  if (calcH1 !== hSum1 || calcH2 !== hSum2) {
+    return {
+      snapshot: dbBuf,
+      committedTransactions: 0,
+      walWarning: '检测到 Zotero WAL 日志头校验和不匹配，当前回退至检查点快照，最新修改将在 Zotero 检查点后可见。',
+    };
+  }
+
+  const frameSize = 24 + pageSize;
+  let s0 = hSum1;
+  let s1 = hSum2;
+  const committedPages = new Map();
+  let pendingTxFrames = [];
+  let committedDbSizePages = 0;
+  let committedTransactions = 0;
+
+  for (let offset = 32; offset + frameSize <= walBuf.length; offset += frameSize) {
+    const pgno = walBuf.readUInt32BE(offset);
+    const dbSizeAfterCommit = walBuf.readUInt32BE(offset + 4);
+    const fSalt1 = walBuf.readUInt32BE(offset + 8);
+    const fSalt2 = walBuf.readUInt32BE(offset + 12);
+    const fSum1 = walBuf.readUInt32BE(offset + 16);
+    const fSum2 = walBuf.readUInt32BE(offset + 20);
+
+    // Frame from an older checkpoint generation or torn tail marks end of active WAL stream
+    if (fSalt1 !== salt1 || fSalt2 !== salt2 || pgno === 0) {
+      break;
+    }
+
+    let [n0, n1] = walChecksumSlice(walBuf, offset, offset + 8, s0, s1, littleEndian);
+    [n0, n1] = walChecksumSlice(walBuf, offset + 24, offset + frameSize, n0, n1, littleEndian);
+    if (n0 !== fSum1 || n1 !== fSum2) {
+      break;
+    }
+
+    s0 = n0;
+    s1 = n1;
+    pendingTxFrames.push({
+      pgno,
+      pageBytes: walBuf.subarray(offset + 24, offset + frameSize),
+    });
+
+    if (dbSizeAfterCommit > 0) {
+      for (const frame of pendingTxFrames) {
+        committedPages.set(frame.pgno, frame.pageBytes);
+      }
+      committedDbSizePages = dbSizeAfterCommit;
+      committedTransactions += 1;
+      pendingTxFrames = [];
+    }
+  }
+
+  if (committedTransactions === 0 || committedDbSizePages === 0) {
+    // Valid WAL header with zero committed transactions (e.g. immediately after checkpoint reset)
+    const cleanCopy = Buffer.from(dbBuf);
+    if (cleanCopy.length >= 100 && cleanCopy.subarray(0, 15).toString('ascii') === 'SQLite format 3') {
+      cleanCopy[18] = 1;
+      cleanCopy[19] = 1;
+    }
+    return { snapshot: cleanCopy, committedTransactions: 0, walWarning: null };
+  }
+
+  const targetByteLength = committedDbSizePages * pageSize;
+  const merged = Buffer.alloc(targetByteLength);
+  if (dbBuf.length > 0) {
+    dbBuf.copy(merged, 0, 0, Math.min(dbBuf.length, targetByteLength));
+  }
+
+  for (const [pgno, pageBytes] of committedPages.entries()) {
+    if (pgno >= 1 && pgno <= committedDbSizePages) {
+      pageBytes.copy(merged, (pgno - 1) * pageSize);
+    }
+  }
+
+  if (merged.length >= 100 && merged.subarray(0, 15).toString('ascii') === 'SQLite format 3') {
+    // Downgrade format read/write byte on in-memory snapshot so sql.js opens without SHM VFS
+    merged[18] = 1;
+    merged[19] = 1;
+    merged.writeUInt32BE(committedDbSizePages, 28);
+  }
+
+  return {
+    snapshot: merged,
+    committedTransactions,
+    walWarning: null,
+  };
+}
+
+/**
+ * Read a consistent read-only snapshot of `zotero.sqlite` + `zotero.sqlite-wal`.
+ * Retries once if a concurrent Zotero checkpoint alters the main database file mid-read.
+ */
+function readConsistentSqliteSnapshot(sqlitePath) {
+  const walPath = `${sqlitePath}-wal`;
+  let walWarning = null;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let statBefore = null;
+    try {
+      statBefore = fs.statSync(sqlitePath);
+    } catch (_) {}
+
+    const dbBuf = readFileBytesWithShareFallback(sqlitePath);
+    if (!fs.existsSync(walPath)) {
+      const copy = Buffer.from(dbBuf);
+      if (copy.length >= 100 && copy.subarray(0, 15).toString('ascii') === 'SQLite format 3') {
+        copy[18] = 1;
+        copy[19] = 1;
+      }
+      return { bytes: copy, walWarning: null, walReplayedTransactions: 0 };
+    }
+
+    let walBuf = null;
+    try {
+      walBuf = readFileBytesWithShareFallback(walPath);
+    } catch (err) {
+      walWarning = `无法读取 Zotero WAL 实时日志 (${err.message || err})，当前仅显示最近一次检查点数据。`;
+      return { bytes: dbBuf, walWarning, walReplayedTransactions: 0 };
+    }
+
+    let statAfter = null;
+    try {
+      statAfter = fs.statSync(sqlitePath);
+    } catch (_) {}
+
+    if (
+      attempt === 0 &&
+      statBefore &&
+      statAfter &&
+      (statBefore.size !== statAfter.size || statBefore.mtimeMs !== statAfter.mtimeMs)
+    ) {
+      // Main DB was checkpointed mid-read; retry once for a consistent pair
+      continue;
+    }
+
+    const merged = mergeSqliteWalSnapshot(dbBuf, walBuf);
+    return {
+      bytes: merged.snapshot,
+      walWarning: merged.walWarning,
+      walReplayedTransactions: merged.committedTransactions,
+    };
+  }
+
+  const fallbackBuf = readFileBytesWithShareFallback(sqlitePath);
+  return {
+    bytes: fallbackBuf,
+    walWarning: 'Zotero 正在高频写入检查点，当前使用主库快照。',
+    walReplayedTransactions: 0,
+  };
 }
 
 /**
@@ -160,7 +374,6 @@ function resolveZoteroAttachmentPath({ rawPath, attachmentKey, dataDir, attachme
     if (attachmentBaseDir) {
       const resolved = path.join(attachmentBaseDir, rel);
       if (fs.existsSync(resolved)) return resolved;
-      // Normalize slashes across OS separators
       const normRel = rel.split(/[/\\]+/).join(path.sep);
       return path.join(attachmentBaseDir, normRel);
     }
@@ -182,7 +395,6 @@ function resolveZoteroAttachmentPath({ rawPath, attachmentKey, dataDir, attachme
     return rawPath;
   }
 
-  // Fallback: check storage/<attachmentKey>/*.pdf
   if (attachmentKey && dataDir) {
     const keyDir = path.join(dataDir, 'storage', attachmentKey);
     if (fs.existsSync(keyDir)) {
@@ -222,7 +434,7 @@ function extractYear(dateStr) {
 }
 
 /**
- * Load collections & papers with resolved PDF attachments from local zotero.sqlite via sql.js WASM.
+ * Load collections & papers with resolved PDF attachments from local zotero.sqlite (+ zotero.sqlite-wal) via sql.js WASM.
  */
 async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
   const sqlitePath = path.join(dataDir, 'zotero.sqlite');
@@ -232,6 +444,7 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
       source: 'none',
       dataDir,
       sqlitePath,
+      walWarning: null,
       error: `未找到 Zotero 数据库: ${sqlitePath}`,
       collections: [],
       items: [],
@@ -239,28 +452,44 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
   }
 
   const SQL = await getSqlEngine();
-  const bytes = readSqliteBytesSafely(sqlitePath);
-  const db = new SQL.Database(new Uint8Array(bytes));
+  const snap = readConsistentSqliteSnapshot(sqlitePath);
+  const db = new SQL.Database(new Uint8Array(snap.bytes));
 
   try {
     const hasDeletedCollections = tableExists(db, 'deletedCollections');
     const hasDeletedItems = tableExists(db, 'deletedItems');
 
+    const colTableCols = tableExists(db, 'collections')
+      ? queryRows(db, 'PRAGMA table_info(collections)').map((c) => c.name)
+      : [];
+    const hasColLibraryId = colTableCols.includes('libraryID');
+
+    const itemTableCols = tableExists(db, 'items')
+      ? queryRows(db, 'PRAGMA table_info(items)').map((c) => c.name)
+      : [];
+    const hasItemLibraryId = itemTableCols.includes('libraryID');
+
     // 1. Collections
-    const colSql = `
-      SELECT c.collectionID, c.collectionName, c.parentCollectionID, c.key
-      FROM collections c
-      ${hasDeletedCollections ? 'WHERE c.collectionID NOT IN (SELECT collectionID FROM deletedCollections)' : ''}
-      ORDER BY c.collectionName COLLATE NOCASE ASC
-    `;
-    const collections = queryRows(db, colSql).map((c) => ({
-      id: `col:${c.collectionID}`,
-      collectionID: Number(c.collectionID),
-      key: String(c.key || c.collectionID),
-      name: String(c.collectionName || '未命名分类'),
-      parentCollectionID: c.parentCollectionID != null ? Number(c.parentCollectionID) : null,
-      parentId: c.parentCollectionID != null ? `col:${c.parentCollectionID}` : null,
-    }));
+    const collections = tableExists(db, 'collections')
+      ? queryRows(
+          db,
+          `
+          SELECT c.collectionID, c.collectionName, c.parentCollectionID, c.key,
+                 ${hasColLibraryId ? 'COALESCE(c.libraryID, 1)' : '1'} AS libraryID
+          FROM collections c
+          ${hasDeletedCollections ? 'WHERE c.collectionID NOT IN (SELECT collectionID FROM deletedCollections)' : ''}
+          ORDER BY c.collectionName COLLATE NOCASE ASC
+          `
+        ).map((c) => ({
+          id: `col:${c.collectionID}`,
+          collectionID: Number(c.collectionID),
+          libraryID: Number(c.libraryID || 1),
+          key: String(c.key || c.collectionID),
+          name: String(c.collectionName || '未命名分类'),
+          parentCollectionID: c.parentCollectionID != null ? Number(c.parentCollectionID) : null,
+          parentId: c.parentCollectionID != null ? `col:${c.parentCollectionID}` : null,
+        }))
+      : [];
 
     // 2. Collection -> Item mapping
     const collectionItemMap = new Map();
@@ -272,12 +501,13 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
       }
     }
 
-    // 3. Parent bibliographic items
+    // 3. Parent bibliographic items (scoped by libraryID + key)
     const delClause = hasDeletedItems ? 'AND i.itemID NOT IN (SELECT itemID FROM deletedItems)' : '';
     const parentItemsRaw = queryRows(
       db,
       `
-      SELECT i.itemID, i.key, i.dateAdded, i.dateModified, it.typeName
+      SELECT i.itemID, i.key, i.dateAdded, i.dateModified, it.typeName,
+             ${hasItemLibraryId ? 'COALESCE(i.libraryID, 1)' : '1'} AS libraryID
       FROM items i
       JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
       WHERE it.typeName NOT IN ('attachment', 'note', 'annotation')
@@ -359,7 +589,8 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
         db,
         `
         SELECT ia.itemID, ia.parentItemID, ia.linkMode, ia.contentType, ia.path,
-               i.key AS attachmentKey, i.dateAdded, i.dateModified
+               i.key AS attachmentKey, i.dateAdded, i.dateModified,
+               ${hasItemLibraryId ? 'COALESCE(i.libraryID, 1)' : '1'} AS libraryID
         FROM itemAttachments ia
         JOIN items i ON ia.itemID = i.itemID
         WHERE (ia.contentType = 'application/pdf' OR LOWER(COALESCE(ia.path, '')) LIKE '%.pdf')
@@ -376,6 +607,7 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
         const exists = Boolean(pdfPath && fs.existsSync(pdfPath));
         const attObj = {
           attachmentID: Number(att.itemID),
+          libraryID: Number(att.libraryID || 1),
           attachmentKey: String(att.attachmentKey),
           rawPath: att.path ? String(att.path) : '',
           pdfPath,
@@ -396,21 +628,26 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
     const items = [];
     for (const row of parentItemsRaw) {
       const itemID = Number(row.itemID);
+      const libraryID = Number(row.libraryID || 1);
       const f = fieldsByItem.get(itemID) || {};
       const authors = creatorsByItem.get(itemID) || [];
       const atts = attachmentsByParent.get(itemID) || [];
-      // Prefer existing PDF first
       atts.sort((a, b) => Number(b.exists) - Number(a.exists));
       const primaryPdf = atts[0] || null;
       const venue = f.publicationTitle || f.proceedingsTitle || f.bookTitle || '';
 
       items.push({
-        id: `zotero:${row.key}`,
+        id: `zotero:${libraryID}:${row.key}`,
         source: 'zotero',
+        libraryID,
         itemID,
         key: String(row.key),
         itemType: String(row.typeName),
-        title: f.title || (primaryPdf && primaryPdf.pdfPath ? path.basename(primaryPdf.pdfPath, '.pdf') : `未命名文献 (${row.key})`),
+        title:
+          f.title ||
+          (primaryPdf && primaryPdf.pdfPath
+            ? path.basename(primaryPdf.pdfPath, '.pdf')
+            : `未命名文献 (${row.key})`),
         authors,
         year: extractYear(f.date),
         venue,
@@ -427,13 +664,16 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
       });
     }
 
-    // Include standalone PDF attachments (dragged straight into Zotero without parent metadata)
     for (const att of standaloneAttachments) {
+      const libraryID = Number(att.libraryID || 1);
       const f = fieldsByItem.get(att.attachmentID) || {};
-      const baseTitle = f.title || (att.pdfPath ? path.basename(att.pdfPath, '.pdf') : `独立 PDF (${att.attachmentKey})`);
+      const baseTitle =
+        f.title ||
+        (att.pdfPath ? path.basename(att.pdfPath, '.pdf') : `独立 PDF (${att.attachmentKey})`);
       items.push({
-        id: `zotero:${att.attachmentKey}`,
+        id: `zotero:${libraryID}:${att.attachmentKey}`,
         source: 'zotero',
+        libraryID,
         itemID: att.attachmentID,
         key: att.attachmentKey,
         itemType: 'standalonePdf',
@@ -459,6 +699,8 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
       source: 'sqlite',
       dataDir,
       sqlitePath,
+      walWarning: snap.walWarning,
+      walReplayedTransactions: snap.walReplayedTransactions,
       collections,
       items,
     };
@@ -467,10 +709,6 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
   }
 }
 
-/**
- * Optional probe of Zotero 7+ local HTTP server and live WAL overlay for newly added items
- * not yet checkpointed from zotero.sqlite-wal into zotero.sqlite.
- */
 function fetchLocalZoteroJson(apiPath, timeoutMs = 1200) {
   return new Promise((resolve, reject) => {
     const req = http.get(
@@ -534,29 +772,76 @@ function probeZoteroLocalApi(timeoutMs = 800) {
 }
 
 /**
- * Overlay recent items from Zotero 7+ Local HTTP API so papers added seconds ago
- * (still in zotero.sqlite-wal before SQLite checkpoint) show up immediately.
+ * Fallback Local API overlay used ONLY when WAL replay emitted a `walWarning`
+ * (for example if OS permissions prevented reading `zotero.sqlite-wal`).
  */
 async function overlayRecentItemsFromLocalApi(sqliteLib, { dataDir, attachmentBaseDir = '' }) {
+  if (!sqliteLib || !sqliteLib.walWarning) {
+    return sqliteLib;
+  }
   try {
     const recentTop = await fetchLocalZoteroJson(
-      '/api/users/0/items/top?limit=25&sort=dateAdded&direction=desc',
-      1200
+      '/api/users/0/items/top?limit=50&sort=dateModified&direction=desc',
+      1500
     );
     if (!Array.isArray(recentTop) || recentTop.length === 0) return sqliteLib;
 
     const colKeyToId = new Map();
     for (const c of sqliteLib.collections || []) {
-      if (c.key) colKeyToId.set(c.key, c.id);
+      if (c.key) {
+        colKeyToId.set(`${c.libraryID || 1}:${c.key}`, c.id);
+        if ((c.libraryID || 1) === 1) colKeyToId.set(c.key, c.id);
+      }
     }
 
-    const existingKeys = new Set((sqliteLib.items || []).map((x) => x.key));
-    const addedItems = [];
+    const itemsById = new Map((sqliteLib.items || []).map((x) => [x.id, x]));
+    let mutated = false;
 
     for (const entry of recentTop) {
       const d = (entry && entry.data) || {};
-      if (!d.key || existingKeys.has(d.key)) continue;
-      if (['attachment', 'note', 'annotation'].includes(d.itemType)) continue;
+      if (!d.key || ['note', 'annotation'].includes(d.itemType)) continue;
+      const libraryID =
+        entry && entry.library && entry.library.type && entry.library.type !== 'user'
+          ? Number(entry.library.id || 1)
+          : 1;
+      const itemId = `zotero:${libraryID}:${d.key}`;
+
+      if (d.itemType === 'attachment') {
+        if (d.contentType === 'application/pdf' || /\.pdf$/i.test(d.path || d.filename || '')) {
+          const pdfPath = resolveZoteroAttachmentPath({
+            rawPath: d.path || (d.filename ? `storage:${d.filename}` : ''),
+            attachmentKey: d.key,
+            dataDir,
+            attachmentBaseDir,
+          });
+          const exists = Boolean(pdfPath && fs.existsSync(pdfPath));
+          itemsById.set(itemId, {
+            id: itemId,
+            source: 'zotero',
+            libraryID,
+            key: String(d.key),
+            itemType: 'standalonePdf',
+            title: d.title || (pdfPath ? path.basename(pdfPath, '.pdf') : `独立 PDF (${d.key})`),
+            authors: [],
+            year: '',
+            venue: 'Zotero 独立附件',
+            doi: '',
+            url: '',
+            abstractNote: '',
+            tags: (d.tags || []).map((t) => t.tag).filter(Boolean),
+            collections: (d.collections || [])
+              .map((ck) => colKeyToId.get(`${libraryID}:${ck}`) || colKeyToId.get(ck))
+              .filter(Boolean),
+            pdfPath,
+            pdfExists: exists,
+            attachments: [],
+            dateAdded: d.dateAdded || '',
+            dateModified: d.dateModified || '',
+          });
+          mutated = true;
+        }
+        continue;
+      }
 
       let primaryPdfPath = null;
       let pdfExists = false;
@@ -565,7 +850,10 @@ async function overlayRecentItemsFromLocalApi(sqliteLib, { dataDir, attachmentBa
         if (Array.isArray(children)) {
           for (const ch of children) {
             const cd = (ch && ch.data) || {};
-            if (cd.itemType === 'attachment' && (cd.contentType === 'application/pdf' || /\.pdf$/i.test(cd.path || cd.filename || ''))) {
+            if (
+              cd.itemType === 'attachment' &&
+              (cd.contentType === 'application/pdf' || /\.pdf$/i.test(cd.path || cd.filename || ''))
+            ) {
               const resolved = resolveZoteroAttachmentPath({
                 rawPath: cd.path || (cd.filename ? `storage:${cd.filename}` : ''),
                 attachmentKey: cd.key,
@@ -588,9 +876,11 @@ async function overlayRecentItemsFromLocalApi(sqliteLib, { dataDir, attachmentBa
         .map((cr) => [cr.firstName, cr.lastName].filter(Boolean).join(' ').trim() || cr.name || '')
         .filter(Boolean);
 
-      addedItems.push({
-        id: `zotero:${d.key}`,
+      itemsById.set(itemId, {
+        ...(itemsById.get(itemId) || {}),
+        id: itemId,
         source: 'zotero',
+        libraryID,
         key: String(d.key),
         itemType: String(d.itemType || 'journalArticle'),
         title: d.title || `未命名文献 (${d.key})`,
@@ -601,19 +891,21 @@ async function overlayRecentItemsFromLocalApi(sqliteLib, { dataDir, attachmentBa
         url: d.url || '',
         abstractNote: d.abstractNote || '',
         tags: (d.tags || []).map((t) => t.tag).filter(Boolean),
-        collections: (d.collections || []).map((ck) => colKeyToId.get(ck)).filter(Boolean),
+        collections: (d.collections || [])
+          .map((ck) => colKeyToId.get(`${libraryID}:${ck}`) || colKeyToId.get(ck))
+          .filter(Boolean),
         pdfPath: primaryPdfPath,
         pdfExists,
-        attachments: [],
         dateAdded: d.dateAdded || '',
         dateModified: d.dateModified || '',
       });
+      mutated = true;
     }
 
-    if (addedItems.length > 0) {
+    if (mutated) {
       return {
         ...sqliteLib,
-        items: [...addedItems, ...sqliteLib.items],
+        items: [...itemsById.values()],
       };
     }
   } catch (_) {}
@@ -623,6 +915,8 @@ async function overlayRecentItemsFromLocalApi(sqliteLib, { dataDir, attachmentBa
 module.exports = {
   detectZoteroPathsFromProfile,
   resolveZoteroAttachmentPath,
+  mergeSqliteWalSnapshot,
+  readConsistentSqliteSnapshot,
   loadZoteroSqliteLibrary,
   overlayRecentItemsFromLocalApi,
   probeZoteroLocalApi,

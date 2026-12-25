@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('fs');
+const fsp = require('fs/promises');
 const path = require('path');
 const crypto = require('crypto');
 
@@ -16,6 +17,21 @@ function sanitizeFilename(input, maxLen = 64) {
     .replace(/\s+/g, '_')
     .replace(/^_+|_+$/g, '');
   return (cleaned || 'Paper').slice(0, maxLen);
+}
+
+function buildPaperStorageSlug(paper) {
+  if (paper && paper.source === 'zotero') {
+    const libId = paper.libraryID != null ? Number(paper.libraryID) : 1;
+    const rawKey = paper.key || String(paper.id || '').split(':').pop() || 'ITEM';
+    return sanitizeFilename(`L${libId}_${rawKey}`, 24);
+  }
+  const fallbackKey = (paper && (paper.key || String(paper.id || '').replace(/:/g, '_'))) || 'LOCAL';
+  return sanitizeFilename(fallbackKey, 24);
+}
+
+function normalizeDirKey(dirPath) {
+  const resolved = path.resolve(String(dirPath || ''));
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
 class StorageService {
@@ -35,8 +51,8 @@ class StorageService {
       zoteroDataDir: (defaultZoteroInfo && defaultZoteroInfo.dataDir) || '',
       zoteroAttachmentBaseDir: (defaultZoteroInfo && defaultZoteroInfo.attachmentBaseDir) || '',
       notesDir: defaultNotesDir,
-      aiProxyRules: '', // '' = follow system proxy, 'direct' = no proxy, or 'http://127.0.0.1:7897'
-      activeAiProvider: 'gemini', // 'gemini' | 'chatgpt' | 'claude'
+      aiProxyRules: '',
+      activeAiProvider: 'gemini',
       autoSwitchPaperSession: true,
       autoBindNewSession: true,
       autoWatchClipboard: false,
@@ -46,11 +62,18 @@ class StorageService {
       notesDrawerOpen: true,
     };
 
-    this.config = { ...this.defaultConfig, ...this._readJson(this.configPath, {}) };
+    const loadedCfg = this._readJson(this.configPath, {});
+    if ('notesDir' in loadedCfg && !String(loadedCfg.notesDir || '').trim()) {
+      delete loadedCfg.notesDir;
+    }
+    this.config = { ...this.defaultConfig, ...loadedCfg };
     ensureDir(this.config.notesDir);
 
     this.bindings = this._readJson(this.bindingsPath, {});
     this.localLibrary = this._readJson(this.localLibraryPath, { collections: [], items: [] });
+
+    // Per-paper serialized async FIFO queue so concurrent saves & appends never race
+    this._noteQueues = new Map();
   }
 
   _readJson(filePath, fallback) {
@@ -67,17 +90,123 @@ class StorageService {
     fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
   }
 
+  _enqueueNoteOp(paperId, taskFn) {
+    const key = String(paperId || '__global__');
+    const prev = this._noteQueues.get(key) || Promise.resolve();
+    const next = prev.catch(() => {}).then(() => taskFn());
+    const tracked = next.finally(() => {
+      if (this._noteQueues.get(key) === tracked) {
+        this._noteQueues.delete(key);
+      }
+    });
+    this._noteQueues.set(key, tracked);
+    return next;
+  }
+
+  async flushAllNoteQueues() {
+    while (this._noteQueues.size > 0) {
+      const pending = [...this._noteQueues.values()];
+      await Promise.allSettled(pending);
+    }
+  }
+
   getConfig() {
     return { ...this.config };
   }
 
   updateConfig(patch) {
-    this.config = { ...this.config, ...patch };
-    if (this.config.notesDir) {
-      ensureDir(this.config.notesDir);
+    if (!patch || typeof patch !== 'object') return this.getConfig();
+    const cleaned = { ...patch };
+
+    if ('notesDir' in cleaned) {
+      const trimmedNotesDir = String(cleaned.notesDir || '').trim();
+      if (!trimmedNotesDir) {
+        throw new Error('笔记存储目录不能为空');
+      }
+      cleaned.notesDir = path.resolve(trimmedNotesDir);
+      ensureDir(cleaned.notesDir);
     }
+
+    this.config = { ...this.config, ...cleaned };
     this._writeJson(this.configPath, this.config);
     return this.getConfig();
+  }
+
+  /**
+   * Safely switch notesDir after draining pending writes.
+   * When migrate=true, copies notes & assets from the previous notesDir into newNotesDir,
+   * preserving BOTH files (`*_migrated_<ts>.md`) if a same-named file with different content already exists.
+   */
+  async changeNotesDirectory(newNotesDir, { migrate = false } = {}) {
+    const trimmed = String(newNotesDir || '').trim();
+    if (!trimmed) {
+      throw new Error('笔记存储目录不能为空');
+    }
+    const resolvedNew = path.resolve(trimmed);
+    const resolvedOld = path.resolve(this.config.notesDir);
+
+    await this.flushAllNoteQueues();
+    ensureDir(resolvedNew);
+
+    const conflicts = [];
+    const migratedFiles = [];
+
+    if (migrate && normalizeDirKey(resolvedNew) !== normalizeDirKey(resolvedOld) && fs.existsSync(resolvedOld)) {
+      const entries = await fsp.readdir(resolvedOld, { withFileTypes: true });
+      for (const entry of entries) {
+        const srcFull = path.join(resolvedOld, entry.name);
+        const dstFull = path.join(resolvedNew, entry.name);
+        if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
+          if (!fs.existsSync(dstFull)) {
+            await fsp.copyFile(srcFull, dstFull);
+            migratedFiles.push(dstFull);
+          } else {
+            const [srcContent, dstContent] = await Promise.all([
+              fsp.readFile(srcFull, 'utf8'),
+              fsp.readFile(dstFull, 'utf8'),
+            ]);
+            if (srcContent !== dstContent) {
+              const stem = path.basename(entry.name, '.md');
+              let suffixIdx = 1;
+              let conflictDst = path.join(resolvedNew, `${stem}_migrated_${Date.now()}.md`);
+              while (fs.existsSync(conflictDst)) {
+                conflictDst = path.join(resolvedNew, `${stem}_migrated_${Date.now()}_${suffixIdx++}.md`);
+              }
+              await fsp.copyFile(srcFull, conflictDst);
+              conflicts.push({
+                fileName: entry.name,
+                existingPath: dstFull,
+                migratedCopyPath: conflictDst,
+              });
+            }
+          }
+        } else if (entry.isDirectory() && entry.name === 'assets') {
+          await this._copyAssetsDirectoryNoClobber(srcFull, dstFull);
+        }
+      }
+    }
+
+    this.updateConfig({ notesDir: resolvedNew });
+    return {
+      notesDir: resolvedNew,
+      previousNotesDir: resolvedOld,
+      migratedCount: migratedFiles.length,
+      conflicts,
+    };
+  }
+
+  async _copyAssetsDirectoryNoClobber(srcDir, dstDir) {
+    ensureDir(dstDir);
+    const entries = await fsp.readdir(srcDir, { withFileTypes: true });
+    for (const entry of entries) {
+      const s = path.join(srcDir, entry.name);
+      const d = path.join(dstDir, entry.name);
+      if (entry.isDirectory()) {
+        await this._copyAssetsDirectoryNoClobber(s, d);
+      } else if (entry.isFile() && !fs.existsSync(d)) {
+        await fsp.copyFile(s, d);
+      }
+    }
   }
 
   getBinding(paperId) {
@@ -87,6 +216,7 @@ class StorageService {
         lastPage: 1,
         scale: 'page-width',
         noteFile: null,
+        noteFilesByDir: {},
         lastOpenedAt: null,
       }
     );
@@ -105,8 +235,11 @@ class StorageService {
         ...(prev.sessions || {}),
         ...(patch.sessions || {}),
       },
+      noteFilesByDir: {
+        ...(prev.noteFilesByDir || {}),
+        ...(patch.noteFilesByDir || {}),
+      },
     };
-    // Remove nullified session keys cleanly
     for (const [k, v] of Object.entries(next.sessions)) {
       if (!v) delete next.sessions[k];
     }
@@ -119,6 +252,51 @@ class StorageService {
     return this.updateBinding(paperId, {
       sessions: { [provider]: url || null },
     });
+  }
+
+  /**
+   * Auto-migrate legacy 1.0.0 single-key bindings ("zotero:<KEY>") to library-scoped IDs
+   * ("zotero:<libraryID>:<KEY>") ONLY when <KEY> uniquely matches a single item across all loaded libraries.
+   */
+  migrateLegacyZoteroBindings(zoteroItems = []) {
+    const byKey = new Map();
+    for (const item of zoteroItems) {
+      if (!item || item.source !== 'zotero' || !item.key) continue;
+      if (!byKey.has(item.key)) byKey.set(item.key, []);
+      byKey.get(item.key).push(item);
+    }
+
+    let changed = false;
+    for (const bindingKey of Object.keys(this.bindings)) {
+      const m = bindingKey.match(/^zotero:([^:]+)$/);
+      if (!m) continue;
+      const itemKey = m[1];
+      const matches = byKey.get(itemKey) || [];
+      if (matches.length === 1) {
+        const targetId = matches[0].id;
+        if (targetId && targetId !== bindingKey) {
+          if (!this.bindings[targetId]) {
+            this.bindings[targetId] = this.bindings[bindingKey];
+          } else {
+            this.bindings[targetId] = {
+              ...this.bindings[bindingKey],
+              ...this.bindings[targetId],
+              sessions: {
+                ...(this.bindings[bindingKey].sessions || {}),
+                ...(this.bindings[targetId].sessions || {}),
+              },
+            };
+          }
+          delete this.bindings[bindingKey];
+          changed = true;
+        }
+      }
+    }
+
+    if (changed) {
+      this._writeJson(this.bindingsPath, this.bindings);
+    }
+    return changed;
   }
 
   // --- Standalone Local PDF Import & Management ---
@@ -193,74 +371,133 @@ class StorageService {
 
   // --- Markdown Linked Notes per Paper ---
 
-  resolveNotePath(paper) {
+  resolveNotePath(paper, targetNotesDir = this.config.notesDir) {
+    const dirKey = normalizeDirKey(targetNotesDir);
     const binding = this.getBinding(paper.id);
-    if (binding.noteFile) {
-      const candidate = path.isAbsolute(binding.noteFile)
-        ? binding.noteFile
-        : path.join(this.config.notesDir, binding.noteFile);
+    const dirMapped = binding.noteFilesByDir && binding.noteFilesByDir[dirKey];
+
+    if (dirMapped) {
+      const candidate = path.isAbsolute(dirMapped) ? dirMapped : path.join(targetNotesDir, dirMapped);
       if (fs.existsSync(candidate)) return candidate;
     }
 
+    // Legacy single noteFile compatibility if file already exists in targetNotesDir and doesn't belong to another library
+    if (binding.noteFile && (!paper.libraryID || Number(paper.libraryID) === 1)) {
+      const legacyCandidate = path.isAbsolute(binding.noteFile)
+        ? binding.noteFile
+        : path.join(targetNotesDir, binding.noteFile);
+      if (
+        fs.existsSync(legacyCandidate) &&
+        normalizeDirKey(path.dirname(legacyCandidate)) === dirKey
+      ) {
+        this.updateBinding(paper.id, {
+          noteFilesByDir: { [dirKey]: path.basename(legacyCandidate) },
+        });
+        return legacyCandidate;
+      }
+    }
+
     const firstAuthor = paper.authors && paper.authors.length ? paper.authors[0].split(/\s+/).pop() : '';
+    const slug = buildPaperStorageSlug(paper);
     const parts = [
       firstAuthor ? sanitizeFilename(firstAuthor, 20) : '',
       paper.year ? sanitizeFilename(paper.year, 8) : '',
       sanitizeFilename(paper.title, 48),
-      sanitizeFilename(paper.key || paper.id.replace(':', '_'), 12),
+      slug,
     ].filter(Boolean);
 
     const fileName = `${parts.join('_')}.md`;
-    this.updateBinding(paper.id, { noteFile: fileName });
-    return path.join(this.config.notesDir, fileName);
+    this.updateBinding(paper.id, {
+      noteFile: fileName,
+      noteFilesByDir: { [dirKey]: fileName },
+    });
+    return path.join(targetNotesDir, fileName);
+  }
+
+  _buildInitialNoteContent(paper) {
+    const authorsStr = (paper.authors || []).join(', ') || '未知作者';
+    return [
+      '---',
+      `paper_id: "${paper.id}"`,
+      `title: "${String(paper.title || '').replace(/"/g, '\\"')}"`,
+      `authors: "${authorsStr.replace(/"/g, '\\"')}"`,
+      `year: "${paper.year || ''}"`,
+      `doi: "${paper.doi || ''}"`,
+      '---',
+      '',
+      `# ${paper.title}`,
+      '',
+      `- **作者**: ${authorsStr}${paper.year ? ` (${paper.year})` : ''}`,
+      paper.venue ? `- **来源**: ${paper.venue}` : null,
+      paper.doi ? `- **DOI**: https://doi.org/${paper.doi}` : null,
+      '',
+      '## 阅读笔记与 AI 解析',
+      '',
+    ]
+      .filter((line) => line !== null)
+      .join('\n');
   }
 
   loadOrInitNote(paper) {
-    ensureDir(this.config.notesDir);
-    const notePath = this.resolveNotePath(paper);
-    if (!fs.existsSync(notePath)) {
-      const authorsStr = (paper.authors || []).join(', ') || '未知作者';
-      const initial = [
-        '---',
-        `paper_id: "${paper.id}"`,
-        `title: "${String(paper.title || '').replace(/"/g, '\\"')}"`,
-        `authors: "${authorsStr.replace(/"/g, '\\"')}"`,
-        `year: "${paper.year || ''}"`,
-        `doi: "${paper.doi || ''}"`,
-        '---',
-        '',
-        `# ${paper.title}`,
-        '',
-        `- **作者**: ${authorsStr}${paper.year ? ` (${paper.year})` : ''}`,
-        paper.venue ? `- **来源**: ${paper.venue}` : null,
-        paper.doi ? `- **DOI**: https://doi.org/${paper.doi}` : null,
-        '',
-        '## 阅读笔记与 AI 解析',
-        '',
-      ]
-        .filter((line) => line !== null)
-        .join('\n');
-      fs.writeFileSync(notePath, initial, 'utf8');
-    }
-    return {
-      notePath,
-      content: fs.readFileSync(notePath, 'utf8'),
-    };
+    if (!paper || !paper.id) return Promise.reject(new Error('无效的文献对象'));
+    return this._enqueueNoteOp(paper.id, async () => {
+      const activeDir = this.config.notesDir;
+      ensureDir(activeDir);
+      const notePath = this.resolveNotePath(paper, activeDir);
+      if (!fs.existsSync(notePath)) {
+        const initial = this._buildInitialNoteContent(paper);
+        await fsp.writeFile(notePath, initial, 'utf8');
+      }
+      const content = await fsp.readFile(notePath, 'utf8');
+      return {
+        notePath,
+        notesDir: activeDir,
+        content,
+      };
+    });
   }
 
-  saveNote(paper, content) {
-    const notePath = this.resolveNotePath(paper);
-    ensureDir(path.dirname(notePath));
-    fs.writeFileSync(notePath, content, 'utf8');
-    return { notePath, savedAt: new Date().toISOString() };
+  saveNote(paper, content, options = {}) {
+    if (!paper || !paper.id) return Promise.reject(new Error('无效的文献对象'));
+    const explicitPath = options && options.expectedNotePath ? String(options.expectedNotePath) : '';
+    return this._enqueueNoteOp(paper.id, async () => {
+      const notePath = explicitPath || this.resolveNotePath(paper, this.config.notesDir);
+      ensureDir(path.dirname(notePath));
+      await fsp.writeFile(notePath, String(content ?? ''), 'utf8');
+      return {
+        notePath,
+        savedAt: new Date().toISOString(),
+      };
+    });
   }
 
-  appendToNote(paper, markdownBlock) {
-    const { notePath, content } = this.loadOrInitNote(paper);
-    const sep = content.endsWith('\n\n') ? '' : content.endsWith('\n') ? '\n' : '\n\n';
-    const updated = `${content}${sep}${markdownBlock.trim()}\n`;
-    fs.writeFileSync(notePath, updated, 'utf8');
-    return { notePath, content: updated };
+  appendToNote(paper, markdownBlock, options = {}) {
+    if (!paper || !paper.id) return Promise.reject(new Error('无效的文献对象'));
+    const explicitPath = options && options.expectedNotePath ? String(options.expectedNotePath) : '';
+    return this._enqueueNoteOp(paper.id, async () => {
+      const activeDir = this.config.notesDir;
+      ensureDir(activeDir);
+      const notePath = explicitPath || this.resolveNotePath(paper, activeDir);
+      ensureDir(path.dirname(notePath));
+
+      let current = '';
+      if (fs.existsSync(notePath)) {
+        current = await fsp.readFile(notePath, 'utf8');
+      } else {
+        current = this._buildInitialNoteContent(paper);
+      }
+
+      const trimmedBlock = String(markdownBlock || '').trim();
+      const sep = current.endsWith('\n\n') ? '' : current.endsWith('\n') ? '\n' : '\n\n';
+      const appendedSuffix = `${sep}${trimmedBlock}\n`;
+      const updated = `${current}${appendedSuffix}`;
+      await fsp.writeFile(notePath, updated, 'utf8');
+      return {
+        notePath,
+        content: updated,
+        appendedBlock: trimmedBlock,
+      };
+    });
   }
 
   saveCroppedImageAsset(paper, dataUrl, pageNumber = 1) {
@@ -270,12 +507,12 @@ class StorageService {
     }
     const ext = base64Match[1] === 'jpeg' ? 'jpg' : base64Match[1];
     const buf = Buffer.from(base64Match[2], 'base64');
-    const safeKey = sanitizeFilename(paper.key || paper.id.replace(':', '_'), 20);
-    const relDir = path.posix.join('assets', safeKey);
-    const absDir = path.join(this.config.notesDir, 'assets', safeKey);
+    const safeSlug = buildPaperStorageSlug(paper);
+    const relDir = path.posix.join('assets', safeSlug);
+    const absDir = path.join(this.config.notesDir, 'assets', safeSlug);
     ensureDir(absDir);
 
-    const fileName = `p${pageNumber}_${Date.now()}.${ext}`;
+    const fileName = `p${pageNumber}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}.${ext}`;
     const absPath = path.join(absDir, fileName);
     fs.writeFileSync(absPath, buf);
 
@@ -289,4 +526,5 @@ class StorageService {
 module.exports = {
   StorageService,
   sanitizeFilename,
+  buildPaperStorageSlug,
 };

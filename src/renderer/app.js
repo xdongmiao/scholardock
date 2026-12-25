@@ -11,9 +11,16 @@ GlobalWorkerOptions.workerSrc = new URL(
 
 const api = window.scholarDock;
 
+const MIN_LEFT_PANE_WIDTH = 180;
+const MAX_LEFT_PANE_WIDTH = 480;
+const MIN_RIGHT_PANE_WIDTH = 280;
+const MAX_RIGHT_PANE_WIDTH = 900;
+const MIN_CENTER_PANE_WIDTH = 360;
+const SPLITTERS_TOTAL_WIDTH = 10;
+
 const state = {
   config: {},
-  zoteroLibrary: { connected: false, collections: [], items: [] },
+  zoteroLibrary: { connected: false, collections: [], items: [], walWarning: null },
   localLibrary: { collections: [], items: [] },
   bindings: {},
   zoteroPing: { running: false },
@@ -22,22 +29,40 @@ const state = {
   searchQuery: '',
   activePaper: null,
 
+  // Monotonic request / generation tokens to isolate overlapping async opens & renders
+  paperOpenSeq: 0,
+  pdfRenderGen: 0,
+  activeLoadingTask: null,
+  readyPdfPaperId: null,
+  currentRenderState: null,
+
   pdfDoc: null,
   totalPages: 0,
   currentPage: 1,
   scaleMode: 'page-width', // 'page-width' or number string
   numericScale: 1.25,
-  renderedPages: new Set(),
-  renderingPages: new Map(),
   pageObserver: null,
   activePageObserver: null,
 
-  cropMode: false,
-  pendingSelection: null, // { text, page }
+  // Track last persisted reading progress separately from current UI state
+  lastPersistedProgress: {
+    paperId: null,
+    page: null,
+    scale: null,
+  },
+  pendingProgressPromise: Promise.resolve(),
 
+  // User's preferred side-pane widths (preserved across temporary small-window clamping)
+  desiredLeftWidth: 280,
+  desiredRightWidth: 480,
+
+  cropMode: false,
+  pendingSelection: null, // { text, page, paperId, openSeq }
+
+  // Per-paper versioned note draft ledger: paperId -> DraftEntry
+  noteDrafts: new Map(),
   notePath: '',
   notePreviewMode: false,
-  noteSaveTimer: null,
 
   aiState: {
     provider: 'gemini',
@@ -49,12 +74,14 @@ const state = {
 // ==================== DOM ELEMENTS ====================
 const el = {
   leftPane: document.getElementById('left-pane'),
+  centerPane: document.getElementById('center-pane'),
   rightPane: document.getElementById('right-pane'),
   splitterLeft: document.getElementById('splitter-left'),
   splitterRight: document.getElementById('splitter-right'),
   splitterNotes: document.getElementById('splitter-notes'),
 
   zoteroBadge: document.getElementById('zotero-status-badge'),
+  zoteroWalWarning: document.getElementById('zotero-wal-warning'),
   btnRefreshLib: document.getElementById('btn-refresh-lib'),
   btnOpenSettings: document.getElementById('btn-open-settings'),
   searchInput: document.getElementById('search-input'),
@@ -88,6 +115,7 @@ const el = {
 
   notesDrawer: document.getElementById('notes-drawer'),
   noteFileLabel: document.getElementById('note-file-label'),
+  noteSaveStatus: document.getElementById('note-save-status'),
   chkSaveCropNote: document.getElementById('chk-save-crop-note'),
   btnCaptureAiReply: document.getElementById('btn-capture-ai-reply'),
   btnToggleNotePreview: document.getElementById('btn-toggle-note-preview'),
@@ -113,6 +141,7 @@ const el = {
   cfgZoteroDir: document.getElementById('cfg-zotero-dir'),
   cfgZoteroAttDir: document.getElementById('cfg-zotero-att-dir'),
   cfgNotesDir: document.getElementById('cfg-notes-dir'),
+  cfgMigrateNotes: document.getElementById('cfg-migrate-notes'),
   cfgAiProxy: document.getElementById('cfg-ai-proxy'),
   btnPickZoteroDir: document.getElementById('btn-pick-zotero-dir'),
   btnPickAttDir: document.getElementById('btn-pick-att-dir'),
@@ -134,14 +163,47 @@ function showToast(msg, durationMs = 2800) {
   }, durationMs);
 }
 
-// ==================== LAYOUT & AI BOUNDS SYNC ====================
+// ==================== RESPONSIVE LAYOUT & AI BOUNDS SYNC ====================
+function clampSideWidthsForWindow(desiredLeft, desiredRight, winWidth = window.innerWidth) {
+  let leftW = Math.min(MAX_LEFT_PANE_WIDTH, Math.max(MIN_LEFT_PANE_WIDTH, Number(desiredLeft) || 280));
+  let rightW = Math.min(MAX_RIGHT_PANE_WIDTH, Math.max(MIN_RIGHT_PANE_WIDTH, Number(desiredRight) || 480));
+
+  const maxSidesBudget = Math.max(
+    MIN_LEFT_PANE_WIDTH + MIN_RIGHT_PANE_WIDTH,
+    winWidth - MIN_CENTER_PANE_WIDTH - SPLITTERS_TOTAL_WIDTH
+  );
+
+  if (leftW + rightW > maxSidesBudget) {
+    const ratio = leftW / (leftW + rightW);
+    leftW = Math.max(MIN_LEFT_PANE_WIDTH, Math.round(maxSidesBudget * ratio));
+    rightW = Math.max(MIN_RIGHT_PANE_WIDTH, maxSidesBudget - leftW);
+    if (leftW + rightW > maxSidesBudget) {
+      if (rightW > MIN_RIGHT_PANE_WIDTH) {
+        rightW = Math.max(MIN_RIGHT_PANE_WIDTH, maxSidesBudget - leftW);
+      }
+      if (leftW + rightW > maxSidesBudget) {
+        leftW = Math.max(MIN_LEFT_PANE_WIDTH, maxSidesBudget - rightW);
+      }
+    }
+  }
+  return { leftW, rightW };
+}
+
+function clampLayoutToWindow() {
+  const { leftW, rightW } = clampSideWidthsForWindow(
+    state.desiredLeftWidth,
+    state.desiredRightWidth,
+    window.innerWidth
+  );
+  el.leftPane.style.width = `${leftW}px`;
+  el.rightPane.style.width = `${rightW}px`;
+}
+
 function applySavedLayout() {
-  if (state.config.leftPaneWidth) {
-    el.leftPane.style.width = `${state.config.leftPaneWidth}px`;
-  }
-  if (state.config.rightPaneWidth) {
-    el.rightPane.style.width = `${state.config.rightPaneWidth}px`;
-  }
+  state.desiredLeftWidth = Number(state.config.leftPaneWidth) || 280;
+  state.desiredRightWidth = Number(state.config.rightPaneWidth) || 480;
+  clampLayoutToWindow();
+
   if (state.config.notesDrawerHeight) {
     el.notesDrawer.style.height = `${state.config.notesDrawerHeight}px`;
   }
@@ -163,12 +225,10 @@ function syncAiBounds() {
 }
 
 function setupSplitters() {
-  // Left vertical splitter
   const bindDrag = (splitterEl, onMove, onDone) => {
     splitterEl.addEventListener('mousedown', (e) => {
       e.preventDefault();
       splitterEl.classList.add('dragging');
-      // Hide selection bar during resize
       hideSelectionToolbar();
       const moveHandler = (ev) => onMove(ev);
       const upHandler = () => {
@@ -185,12 +245,22 @@ function setupSplitters() {
   bindDrag(
     el.splitterLeft,
     (ev) => {
-      const w = Math.min(480, Math.max(210, ev.clientX));
-      el.leftPane.style.width = `${w}px`;
+      const currentRightW = el.rightPane.getBoundingClientRect().width;
+      const maxLeftAllowed = Math.min(
+        MAX_LEFT_PANE_WIDTH,
+        Math.max(
+          MIN_LEFT_PANE_WIDTH,
+          window.innerWidth - currentRightW - MIN_CENTER_PANE_WIDTH - SPLITTERS_TOTAL_WIDTH
+        )
+      );
+      const w = Math.min(maxLeftAllowed, Math.max(MIN_LEFT_PANE_WIDTH, ev.clientX));
+      state.desiredLeftWidth = Math.round(w);
+      el.leftPane.style.width = `${state.desiredLeftWidth}px`;
       syncAiBounds();
     },
     () => {
       const leftPaneWidth = Math.round(el.leftPane.getBoundingClientRect().width);
+      state.desiredLeftWidth = leftPaneWidth;
       api.updateConfig({ leftPaneWidth });
       if (state.pdfDoc && state.scaleMode === 'page-width') {
         rerenderAllPdfPages();
@@ -201,12 +271,25 @@ function setupSplitters() {
   bindDrag(
     el.splitterRight,
     (ev) => {
-      const w = Math.min(900, Math.max(320, window.innerWidth - ev.clientX));
-      el.rightPane.style.width = `${w}px`;
+      const currentLeftW = el.leftPane.getBoundingClientRect().width;
+      const maxRightAllowed = Math.min(
+        MAX_RIGHT_PANE_WIDTH,
+        Math.max(
+          MIN_RIGHT_PANE_WIDTH,
+          window.innerWidth - currentLeftW - MIN_CENTER_PANE_WIDTH - SPLITTERS_TOTAL_WIDTH
+        )
+      );
+      const w = Math.min(
+        maxRightAllowed,
+        Math.max(MIN_RIGHT_PANE_WIDTH, window.innerWidth - ev.clientX)
+      );
+      state.desiredRightWidth = Math.round(w);
+      el.rightPane.style.width = `${state.desiredRightWidth}px`;
       syncAiBounds();
     },
     () => {
       const rightPaneWidth = Math.round(el.rightPane.getBoundingClientRect().width);
+      state.desiredRightWidth = rightPaneWidth;
       api.updateConfig({ rightPaneWidth });
       syncAiBounds();
       if (state.pdfDoc && state.scaleMode === 'page-width') {
@@ -218,7 +301,7 @@ function setupSplitters() {
   bindDrag(
     el.splitterNotes,
     (ev) => {
-      const centerRect = document.getElementById('center-pane').getBoundingClientRect();
+      const centerRect = el.centerPane.getBoundingClientRect();
       const h = Math.min(centerRect.height * 0.68, Math.max(110, centerRect.bottom - ev.clientY));
       el.notesDrawer.style.height = `${Math.round(h)}px`;
     },
@@ -230,7 +313,210 @@ function setupSplitters() {
 
   const ro = new ResizeObserver(() => syncAiBounds());
   ro.observe(el.aiMount);
-  window.addEventListener('resize', () => syncAiBounds());
+  window.addEventListener('resize', () => {
+    clampLayoutToWindow();
+    syncAiBounds();
+  });
+}
+
+// ==================== PER-PAPER VERSIONED NOTE DRAFT QUEUE ====================
+function ensureNoteDraft(paper, { notePath = '', content = '', resetClean = false } = {}) {
+  if (!paper || !paper.id) return null;
+  let draft = state.noteDrafts.get(paper.id);
+  if (!draft) {
+    draft = {
+      paperId: paper.id,
+      paperSnapshot: { ...paper },
+      notePath: notePath || '',
+      content: content || '',
+      editRev: 0,
+      persistedRev: 0,
+      dirty: false,
+      timer: null,
+      inFlightFlush: null,
+      lastSaveError: null,
+    };
+    state.noteDrafts.set(paper.id, draft);
+    return draft;
+  }
+
+  draft.paperSnapshot = { ...paper };
+  if (notePath) {
+    draft.notePath = notePath;
+  }
+  if (resetClean && !draft.dirty) {
+    draft.content = content;
+    draft.persistedRev = draft.editRev;
+    draft.lastSaveError = null;
+  }
+  return draft;
+}
+
+function updateNoteSaveStatusUi(draft) {
+  if (!el.noteSaveStatus) return;
+  if (!draft || !state.activePaper || draft.paperId !== state.activePaper.id) {
+    el.noteSaveStatus.textContent = '';
+    el.noteSaveStatus.className = 'note-save-status';
+    return;
+  }
+  if (draft.lastSaveError) {
+    el.noteSaveStatus.textContent = '⚠️ 保存失败（草稿已保留）';
+    el.noteSaveStatus.title = draft.lastSaveError;
+    el.noteSaveStatus.className = 'note-save-status error';
+  } else if (draft.dirty) {
+    el.noteSaveStatus.textContent = '● 待保存...';
+    el.noteSaveStatus.title = '';
+    el.noteSaveStatus.className = 'note-save-status dirty';
+  } else {
+    el.noteSaveStatus.textContent = '';
+    el.noteSaveStatus.title = '';
+    el.noteSaveStatus.className = 'note-save-status';
+  }
+}
+
+function appendMarkdownBlockCleanly(baseText, markdownBlock) {
+  const current = String(baseText ?? '');
+  const trimmed = String(markdownBlock ?? '').trim();
+  if (!trimmed) return current;
+  const sep = current.endsWith('\n\n') ? '' : current.endsWith('\n') ? '\n' : '\n\n';
+  return `${current}${sep}${trimmed}\n`;
+}
+
+async function flushPaperNoteDraft(paperId) {
+  if (!paperId) return { ok: true, skipped: true };
+  const draft = state.noteDrafts.get(paperId);
+  if (!draft) return { ok: true, skipped: true };
+
+  if (draft.timer) {
+    clearTimeout(draft.timer);
+    draft.timer = null;
+  }
+
+  if (!draft.dirty && !draft.inFlightFlush) {
+    return { ok: true, skipped: true };
+  }
+
+  const runLoop = async () => {
+    while (draft.dirty) {
+      const targetRev = draft.editRev;
+      const contentToWrite = draft.content;
+      const expectedNotePath = draft.notePath || undefined;
+      try {
+        const res = await api.saveNote(draft.paperSnapshot, contentToWrite, {
+          expectedNotePath,
+        });
+        if (res && res.notePath && !draft.notePath) {
+          draft.notePath = res.notePath;
+        }
+        draft.lastSaveError = null;
+        if (draft.persistedRev < targetRev) {
+          draft.persistedRev = targetRev;
+        }
+        draft.dirty = draft.editRev > draft.persistedRev;
+        updateNoteSaveStatusUi(draft);
+      } catch (err) {
+        draft.dirty = true;
+        draft.lastSaveError = err.message || String(err);
+        updateNoteSaveStatusUi(draft);
+        showToast(`⚠️ 笔记保存失败，未落盘草稿已保留: ${draft.lastSaveError}`, 4500);
+        return { ok: false, error: draft.lastSaveError };
+      }
+    }
+    return { ok: true };
+  };
+
+  const prev = draft.inFlightFlush || Promise.resolve({ ok: true });
+  const next = prev.catch(() => ({ ok: false })).then(() => runLoop());
+  const tracked = next.finally(() => {
+    if (draft.inFlightFlush === tracked) {
+      draft.inFlightFlush = null;
+    }
+  });
+  draft.inFlightFlush = tracked;
+  return next;
+}
+
+async function flushAllDirtyNoteDrafts() {
+  const ids = [...state.noteDrafts.keys()];
+  let firstError = null;
+  for (const paperId of ids) {
+    const res = await flushPaperNoteDraft(paperId);
+    if (!res.ok && !firstError) {
+      firstError = res.error || '写入失败';
+    }
+  }
+  return firstError ? { ok: false, error: firstError } : { ok: true };
+}
+
+/**
+ * Reconcile an async note-append response (quote-to-note, clipboard capture, or screenshot-to-note)
+ * safely against `(originPaperId, originOpenSeq, originEditRev)`:
+ * - Never writes into `el.noteEditor` if the user switched to another paper!
+ * - If still on the exact same open paper and `editRev` hasn't changed, sets `noteRes.content`.
+ * - If the user typed concurrently on the SAME paper while the async operation was in flight,
+ *   merges `noteRes.appendedBlock` onto the end of the user's newer editor text and flushes immediately.
+ */
+async function reconcileAppendedNoteResponse({
+  originPaper,
+  originOpenSeq,
+  originEditRev,
+  noteRes,
+}) {
+  if (!originPaper || !originPaper.id || !noteRes) return;
+  const originPaperId = originPaper.id;
+  const draft = ensureNoteDraft(originPaper, {
+    notePath: noteRes.notePath || '',
+  });
+
+  const isSameActiveView = Boolean(
+    state.activePaper &&
+      state.activePaper.id === originPaperId &&
+      state.paperOpenSeq === originOpenSeq
+  );
+
+  if (!isSameActiveView) {
+    // User already switched away (e.g. A -> B): never overwrite B's editor!
+    if (draft) {
+      if (draft.editRev === originEditRev && !draft.dirty) {
+        draft.content = noteRes.content;
+        if (noteRes.notePath) draft.notePath = noteRes.notePath;
+      } else if (noteRes.appendedBlock) {
+        draft.content = appendMarkdownBlockCleanly(draft.content, noteRes.appendedBlock);
+        draft.editRev += 1;
+        draft.dirty = true;
+        await flushPaperNoteDraft(originPaperId);
+      }
+    }
+    return;
+  }
+
+  // Still on the same paper open instance
+  if (draft.editRev === originEditRev && !draft.dirty) {
+    draft.content = noteRes.content;
+    if (noteRes.notePath) {
+      draft.notePath = noteRes.notePath;
+      state.notePath = noteRes.notePath;
+    }
+    el.noteEditor.value = noteRes.content;
+    if (state.notePreviewMode) renderNotePreview();
+    updateNoteSaveStatusUi(draft);
+    return;
+  }
+
+  // Concurrent typing happened on the same paper while the append was in flight -> ordered merge!
+  const selStart = el.noteEditor.selectionStart;
+  const selEnd = el.noteEditor.selectionEnd;
+  const merged = appendMarkdownBlockCleanly(el.noteEditor.value, noteRes.appendedBlock || '');
+  el.noteEditor.value = merged;
+  try {
+    el.noteEditor.setSelectionRange(selStart, selEnd);
+  } catch (_) {}
+
+  draft.content = merged;
+  draft.editRev += 1;
+  draft.dirty = true;
+  if (state.notePreviewMode) renderNotePreview();
+  await flushPaperNoteDraft(originPaperId);
 }
 
 // ==================== LIBRARY & COLLECTIONS ====================
@@ -249,6 +535,17 @@ function updateZoteroStatusBadge() {
   } else {
     el.zoteroBadge.textContent = '未连接 Zotero (点 ⚙ 配置或直接导入 PDF)';
     el.zoteroBadge.className = 'status-pill status-warn';
+  }
+
+  const walWarn = state.zoteroLibrary && state.zoteroLibrary.walWarning;
+  if (el.zoteroWalWarning) {
+    if (walWarn) {
+      el.zoteroWalWarning.textContent = `⚠️ ${walWarn}`;
+      el.zoteroWalWarning.classList.remove('hidden');
+    } else {
+      el.zoteroWalWarning.textContent = '';
+      el.zoteroWalWarning.classList.add('hidden');
+    }
   }
 }
 
@@ -373,6 +670,7 @@ function renderPaperList() {
   for (const paper of papers) {
     const card = document.createElement('div');
     card.className = `paper-card${state.activePaper && state.activePaper.id === paper.id ? ' active' : ''}`;
+    card.dataset.paperId = paper.id;
 
     const titleDiv = document.createElement('div');
     titleDiv.className = 'paper-card-title';
@@ -436,6 +734,62 @@ function renderPaperList() {
   }
 }
 
+// ==================== READING PROGRESS & CUSTOM ZOOM PERSISTENCE ====================
+function syncZoomSelectUi(scaleMode) {
+  const modeStr = String(scaleMode || 'page-width');
+  for (const opt of [...el.zoomSelect.querySelectorAll('option[data-custom-zoom="1"]')]) {
+    opt.remove();
+  }
+  const hasPreset = [...el.zoomSelect.options].some((o) => o.value === modeStr);
+  if (!hasPreset && modeStr !== 'page-width' && !Number.isNaN(Number(modeStr))) {
+    const customOpt = document.createElement('option');
+    customOpt.value = modeStr;
+    customOpt.dataset.customZoom = '1';
+    customOpt.textContent = `${Math.round(Number(modeStr) * 100)}%`;
+    el.zoomSelect.appendChild(customOpt);
+  }
+  el.zoomSelect.value = modeStr;
+}
+
+function persistReadingProgress({
+  paperId = state.activePaper && state.activePaper.id,
+  page = state.currentPage,
+  scale = state.scaleMode,
+} = {}) {
+  if (!paperId || state.readyPdfPaperId !== paperId) {
+    return state.pendingProgressPromise;
+  }
+  const normalizedPage = Math.max(1, Number(page) || 1);
+  const normalizedScale = String(scale || 'page-width');
+
+  const last = state.lastPersistedProgress;
+  if (
+    last.paperId === paperId &&
+    last.page === normalizedPage &&
+    last.scale === normalizedScale
+  ) {
+    return state.pendingProgressPromise;
+  }
+
+  state.lastPersistedProgress = {
+    paperId,
+    page: normalizedPage,
+    scale: normalizedScale,
+  };
+
+  state.bindings[paperId] = {
+    ...(state.bindings[paperId] || {}),
+    lastPage: normalizedPage,
+    scale: normalizedScale,
+  };
+
+  state.pendingProgressPromise = state.pendingProgressPromise
+    .catch(() => {})
+    .then(() => api.updatePaperProgress(paperId, normalizedPage, normalizedScale));
+
+  return state.pendingProgressPromise;
+}
+
 // ==================== PDF.JS READER, QUOTE & CROP ====================
 function setReaderControlsEnabled(enabled) {
   el.btnPrevPage.disabled = !enabled;
@@ -448,65 +802,10 @@ function setReaderControlsEnabled(enabled) {
   el.btnSendFullPdf.disabled = !enabled;
 }
 
-async function selectAndOpenPaper(paper) {
-  state.activePaper = paper;
-  renderPaperList();
-  hideSelectionToolbar();
-
-  el.activePaperTitle.textContent = paper.title;
-  el.activePaperTitle.title = paper.title;
-
-  try {
-    const openRes = await api.openPaper(paper);
-    state.bindings = openRes.allBindings || state.bindings;
-
-    // Load note into editor
-    state.notePath = openRes.note.notePath;
-    el.noteFileLabel.textContent = openRes.note.notePath.split(/[/\\]/).pop();
-    el.noteFileLabel.title = openRes.note.notePath;
-    el.noteEditor.disabled = false;
-    el.noteEditor.value = openRes.note.content;
-    el.btnCaptureAiReply.disabled = false;
-    el.btnToggleNotePreview.disabled = false;
-    el.btnRevealNote.disabled = false;
-    if (state.notePreviewMode) {
-      renderNotePreview();
-    }
-
-    updateSessionBindUi();
-    if (openRes.aiSwitch && openRes.aiSwitch.switched) {
-      showToast('🔗 右侧已自动切换到本文献上次绑定的专属 AI 会话');
-    }
-
-    // Load PDF if available
-    if (!paper.pdfPath || !paper.pdfExists) {
-      clearPdfViewer();
-      el.emptyGuide.classList.remove('hidden');
-      el.contextStrip.classList.add('hidden');
-      showToast('该 Zotero 条目暂无本地 PDF 附件（若使用坚果云链接模式，请在 ⚙ 设置中配置链接附件根目录）', 4000);
-      return;
-    }
-
-    el.contextStrip.classList.remove('hidden');
-    el.contextStripText.textContent = `当前 PDF: ${paper.pdfPath}`;
-
-    const savedScale = (openRes.binding && openRes.binding.scale) || 'page-width';
-    state.scaleMode = savedScale;
-    if (savedScale !== 'page-width' && !Number.isNaN(Number(savedScale))) {
-      state.numericScale = Number(savedScale);
-    }
-    el.zoomSelect.value = [...el.zoomSelect.options].some((o) => o.value === String(savedScale))
-      ? String(savedScale)
-      : 'page-width';
-
-    const targetPage = Math.max(1, Number((openRes.binding && openRes.binding.lastPage) || 1));
-    await loadPdfFromPath(paper.pdfPath, targetPage);
-  } catch (err) {
-    showToast(`打开文献失败: ${err.message || err}`);
-  }
-}
-
 function clearPdfViewer() {
+  state.pdfRenderGen += 1;
+  state.readyPdfPaperId = null;
+
   if (state.pageObserver) {
     state.pageObserver.disconnect();
     state.pageObserver = null;
@@ -515,12 +814,32 @@ function clearPdfViewer() {
     state.activePageObserver.disconnect();
     state.activePageObserver = null;
   }
-  if (state.pdfDoc) {
-    state.pdfDoc.destroy();
-    state.pdfDoc = null;
+  if (state.currentRenderState && state.currentRenderState.renderTasks) {
+    for (const [, task] of state.currentRenderState.renderTasks.entries()) {
+      try {
+        task.cancel();
+      } catch (_) {}
+    }
+    state.currentRenderState.renderTasks.clear();
   }
-  state.renderedPages.clear();
-  state.renderingPages.clear();
+  state.currentRenderState = null;
+
+  if (state.activeLoadingTask) {
+    const taskToDestroy = state.activeLoadingTask;
+    state.activeLoadingTask = null;
+    try {
+      taskToDestroy.destroy();
+    } catch (_) {}
+  }
+
+  if (state.pdfDoc) {
+    const docToDestroy = state.pdfDoc;
+    state.pdfDoc = null;
+    try {
+      docToDestroy.destroy();
+    } catch (_) {}
+  }
+
   state.totalPages = 0;
   state.currentPage = 1;
   el.pdfPagesList.innerHTML = '';
@@ -529,23 +848,136 @@ function clearPdfViewer() {
   setReaderControlsEnabled(false);
 }
 
+async function selectAndOpenPaper(paper) {
+  if (!paper || !paper.id) return;
+  const prevPaper = state.activePaper;
+  const openReqId = ++state.paperOpenSeq;
+
+  // Immediately reflect target paper selection and lock reader/send controls until ready
+  state.activePaper = paper;
+  state.readyPdfPaperId = null;
+  renderPaperList();
+  hideSelectionToolbar();
+  clearPdfViewer();
+
+  el.activePaperTitle.textContent = paper.title;
+  el.activePaperTitle.title = paper.title;
+  el.noteEditor.disabled = true;
+  el.btnCaptureAiReply.disabled = true;
+
+  // 1. Flush any uncommitted note edits on the previous paper BEFORE loading the new paper
+  if (prevPaper && prevPaper.id) {
+    await flushPaperNoteDraft(prevPaper.id);
+    if (openReqId !== state.paperOpenSeq) return;
+  }
+
+  try {
+    const openRes = await api.openPaper(paper, openReqId);
+    if (openReqId !== state.paperOpenSeq) return;
+
+    state.bindings = openRes.allBindings || state.bindings;
+
+    // 2. Load note into editor (preferring any unpersisted in-memory error draft for this paper!)
+    const existingDraft = state.noteDrafts.get(paper.id);
+    const hasUnsavedErrorDraft = Boolean(existingDraft && existingDraft.dirty);
+    state.notePath = openRes.note.notePath;
+
+    const activeDraft = ensureNoteDraft(paper, {
+      notePath: openRes.note.notePath,
+      content: openRes.note.content,
+      resetClean: !hasUnsavedErrorDraft,
+    });
+
+    el.noteFileLabel.textContent = openRes.note.notePath.split(/[/\\]/).pop();
+    el.noteFileLabel.title = openRes.note.notePath;
+    el.noteEditor.disabled = false;
+    el.noteEditor.value = hasUnsavedErrorDraft ? activeDraft.content : openRes.note.content;
+    el.btnCaptureAiReply.disabled = false;
+    el.btnToggleNotePreview.disabled = false;
+    el.btnRevealNote.disabled = false;
+    updateNoteSaveStatusUi(activeDraft);
+    if (state.notePreviewMode) {
+      renderNotePreview();
+    }
+
+    updateSessionBindUi();
+    if (openRes.aiSwitch && openRes.aiSwitch.switched && openRes.aiSwitch.mode === 'bound') {
+      showToast('🔗 右侧已自动切换到本文献上次绑定的专属 AI 会话');
+    }
+
+    // 3. Load PDF if available
+    if (!paper.pdfPath || !paper.pdfExists) {
+      el.emptyGuide.classList.remove('hidden');
+      el.contextStrip.classList.add('hidden');
+      showToast('该 Zotero 条目暂无本地 PDF 附件（若使用坚果云链接模式，请在 ⚙ 设置中配置链接附件根目录）', 4000);
+      return;
+    }
+
+    el.emptyGuide.classList.add('hidden');
+    el.contextStrip.classList.remove('hidden');
+    el.contextStripText.textContent = `当前 PDF: ${paper.pdfPath}`;
+
+    const savedScale = String((openRes.binding && openRes.binding.scale) || 'page-width');
+    const savedPage = Math.max(1, Number((openRes.binding && openRes.binding.lastPage) || 1));
+
+    state.scaleMode = savedScale;
+    if (savedScale !== 'page-width' && !Number.isNaN(Number(savedScale))) {
+      state.numericScale = Number(savedScale);
+    }
+    syncZoomSelectUi(savedScale);
+
+    state.lastPersistedProgress = {
+      paperId: paper.id,
+      page: savedPage,
+      scale: savedScale,
+    };
+
+    await loadPdfFromPath(paper, savedPage, openReqId);
+  } catch (err) {
+    if (openReqId !== state.paperOpenSeq) return;
+    showToast(`打开文献失败: ${err.message || err}`);
+  }
+}
+
 async function computeTargetScale(firstPage) {
   if (state.scaleMode !== 'page-width') {
     return state.numericScale || 1.25;
   }
   const baseVp = firstPage.getViewport({ scale: 1 });
-  const containerWidth = Math.max(320, el.pdfScrollContainer.clientWidth - 44);
+  const containerWidth = Math.max(280, el.pdfScrollContainer.clientWidth - 44);
   const fit = containerWidth / baseVp.width;
   return Math.min(2.6, Math.max(0.6, fit));
 }
 
-async function loadPdfFromPath(pdfPath, initialPage = 1) {
-  clearPdfViewer();
-  el.emptyGuide.classList.add('hidden');
+async function loadPdfFromPath(paper, initialPage = 1, openReqId = state.paperOpenSeq) {
+  const rawBytes = await api.readPdfBytes(paper.pdfPath);
+  if (openReqId !== state.paperOpenSeq) return;
 
-  const rawBytes = await api.readPdfBytes(pdfPath);
   const loadingTask = getDocument({ data: rawBytes });
-  const pdfDoc = await loadingTask.promise;
+  state.activeLoadingTask = loadingTask;
+
+  let pdfDoc = null;
+  try {
+    pdfDoc = await loadingTask.promise;
+  } catch (err) {
+    if (state.activeLoadingTask === loadingTask) {
+      state.activeLoadingTask = null;
+    }
+    if (openReqId !== state.paperOpenSeq) return;
+    throw err;
+  }
+
+  if (state.activeLoadingTask === loadingTask) {
+    state.activeLoadingTask = null;
+  }
+
+  if (openReqId !== state.paperOpenSeq) {
+    try {
+      await pdfDoc.destroy();
+    } catch (_) {}
+    return;
+  }
+
   state.pdfDoc = pdfDoc;
   state.totalPages = pdfDoc.numPages;
   state.currentPage = Math.min(state.totalPages, Math.max(1, initialPage));
@@ -553,29 +985,80 @@ async function loadPdfFromPath(pdfPath, initialPage = 1) {
   el.pageTotalLabel.textContent = String(state.totalPages);
   el.pageJumpInput.max = String(state.totalPages);
   el.pageJumpInput.value = String(state.currentPage);
+
+  const renderGen = ++state.pdfRenderGen;
+  await buildPdfPageSlots(paper, openReqId, renderGen);
+  if (openReqId !== state.paperOpenSeq || renderGen !== state.pdfRenderGen) return;
+
+  const initialSlot = el.pdfPagesList.querySelector(
+    `.pdf-page-slot[data-page="${state.currentPage}"]`
+  );
+  if (initialSlot) {
+    await renderSinglePdfPage(state.currentPage, initialSlot, state.currentRenderState);
+    if (openReqId !== state.paperOpenSeq || renderGen !== state.pdfRenderGen) return;
+  }
+
+  // Enable reader & AI send actions ONLY after title, PDF body, page count, and target paper match
+  state.readyPdfPaperId = paper.id;
   setReaderControlsEnabled(true);
 
-  await buildPdfPageSlots();
   if (state.currentPage > 1) {
-    scrollToPage(state.currentPage, false);
+    scrollToPage(state.currentPage, false, { persist: false });
+  } else {
+    el.pdfScrollContainer.scrollTop = 0;
   }
+  el.pdfScrollContainer.scrollLeft = 0;
 }
 
-async function buildPdfPageSlots() {
-  if (!state.pdfDoc) return;
-  el.pdfPagesList.innerHTML = '';
-  state.renderedPages.clear();
-  state.renderingPages.clear();
+async function buildPdfPageSlots(
+  paper = state.activePaper,
+  openReqId = state.paperOpenSeq,
+  renderGen = state.pdfRenderGen
+) {
+  const doc = state.pdfDoc;
+  if (!doc || !paper) return;
 
-  const firstPage = await state.pdfDoc.getPage(1);
+  const firstPage = await doc.getPage(1);
+  if (
+    openReqId !== state.paperOpenSeq ||
+    renderGen !== state.pdfRenderGen ||
+    state.pdfDoc !== doc
+  ) {
+    return;
+  }
+
   const targetScale = await computeTargetScale(firstPage);
+  if (
+    openReqId !== state.paperOpenSeq ||
+    renderGen !== state.pdfRenderGen ||
+    state.pdfDoc !== doc
+  ) {
+    return;
+  }
+
   state.numericScale = targetScale;
   const defaultVp = firstPage.getViewport({ scale: targetScale });
+
+  el.pdfPagesList.innerHTML = '';
+  const genState = {
+    paperId: paper.id,
+    openReqId,
+    renderGen,
+    doc,
+    scale: targetScale,
+    renderedPages: new Set(),
+    renderingPages: new Map(),
+    renderTasks: new Map(),
+  };
+  state.currentRenderState = genState;
 
   for (let pageNum = 1; pageNum <= state.totalPages; pageNum++) {
     const slot = document.createElement('div');
     slot.className = 'pdf-page-slot';
     slot.dataset.page = String(pageNum);
+    slot.dataset.paperId = paper.id;
+    slot.dataset.openSeq = String(openReqId);
+    slot.dataset.renderGen = String(renderGen);
     slot.style.width = `${Math.floor(defaultVp.width)}px`;
     slot.style.height = `${Math.floor(defaultVp.height)}px`;
     slot.style.setProperty('--scale-factor', String(defaultVp.scale));
@@ -585,17 +1068,22 @@ async function buildPdfPageSlots() {
     badge.textContent = `P.${pageNum}`;
     slot.appendChild(badge);
 
-    attachRegionCropListeners(slot, pageNum);
+    attachRegionCropListeners(slot, pageNum, paper, openReqId);
     el.pdfPagesList.appendChild(slot);
   }
 
-  // Lazy-render visible & nearby pages
   state.pageObserver = new IntersectionObserver(
     (entries) => {
+      if (
+        openReqId !== state.paperOpenSeq ||
+        renderGen !== state.pdfRenderGen
+      ) {
+        return;
+      }
       for (const entry of entries) {
         if (entry.isIntersecting) {
           const p = Number(entry.target.dataset.page);
-          renderSinglePdfPage(p, entry.target);
+          renderSinglePdfPage(p, entry.target, genState);
         }
       }
     },
@@ -606,9 +1094,14 @@ async function buildPdfPageSlots() {
     }
   );
 
-  // Track current reading page
   state.activePageObserver = new IntersectionObserver(
     (entries) => {
+      if (
+        openReqId !== state.paperOpenSeq ||
+        renderGen !== state.pdfRenderGen
+      ) {
+        return;
+      }
       let bestPage = null;
       let bestRatio = 0;
       for (const entry of entries) {
@@ -617,12 +1110,14 @@ async function buildPdfPageSlots() {
           bestPage = Number(entry.target.dataset.page);
         }
       }
-      if (bestPage && bestPage !== state.currentPage) {
+      if (bestPage) {
         state.currentPage = bestPage;
         el.pageJumpInput.value = String(bestPage);
-        if (state.activePaper) {
-          api.updatePaperProgress(state.activePaper.id, bestPage, state.scaleMode);
-        }
+        persistReadingProgress({
+          paperId: paper.id,
+          page: bestPage,
+          scale: state.scaleMode,
+        });
       }
     },
     {
@@ -637,14 +1132,28 @@ async function buildPdfPageSlots() {
   }
 }
 
-async function renderSinglePdfPage(pageNum, slotEl) {
-  if (!state.pdfDoc || state.renderedPages.has(pageNum) || state.renderingPages.has(pageNum)) {
-    return state.renderingPages.get(pageNum);
+function isRenderGenAlive(genState) {
+  return Boolean(
+    genState &&
+      state.currentRenderState === genState &&
+      state.paperOpenSeq === genState.openReqId &&
+      state.pdfRenderGen === genState.renderGen &&
+      state.pdfDoc === genState.doc
+  );
+}
+
+async function renderSinglePdfPage(pageNum, slotEl, genState = state.currentRenderState) {
+  if (!isRenderGenAlive(genState)) return null;
+  if (genState.renderedPages.has(pageNum)) return null;
+  if (genState.renderingPages.has(pageNum)) {
+    return genState.renderingPages.get(pageNum);
   }
 
   const job = (async () => {
-    const page = await state.pdfDoc.getPage(pageNum);
-    const scale = state.numericScale || 1.25;
+    const page = await genState.doc.getPage(pageNum);
+    if (!isRenderGenAlive(genState)) return;
+
+    const scale = genState.scale || 1.25;
     const viewport = page.getViewport({ scale });
     const dpr = window.devicePixelRatio || 1;
 
@@ -660,52 +1169,90 @@ async function renderSinglePdfPage(pageNum, slotEl) {
     canvas.dataset.dpr = String(dpr);
 
     const ctx = canvas.getContext('2d', { alpha: false });
+    const transform = dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null;
+    const renderTask = page.render({ canvasContext: ctx, transform, viewport });
+    genState.renderTasks.set(pageNum, renderTask);
+
+    await renderTask.promise;
+    genState.renderTasks.delete(pageNum);
+    if (!isRenderGenAlive(genState)) return;
+
     slotEl.insertBefore(canvas, slotEl.firstChild);
 
-    const transform = dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null;
-    await page.render({ canvasContext: ctx, transform, viewport }).promise;
+    const textContent = await page.getTextContent();
+    if (!isRenderGenAlive(genState)) return;
 
     const textLayerDiv = document.createElement('div');
     textLayerDiv.className = 'textLayer';
     slotEl.appendChild(textLayerDiv);
 
-    const textContent = await page.getTextContent();
     const textLayer = new TextLayer({
       textContentSource: textContent,
       container: textLayerDiv,
       viewport,
     });
     await textLayer.render();
+    if (!isRenderGenAlive(genState)) return;
 
-    state.renderedPages.add(pageNum);
-    state.renderingPages.delete(pageNum);
+    genState.renderedPages.add(pageNum);
+    genState.renderingPages.delete(pageNum);
   })().catch((err) => {
-    state.renderingPages.delete(pageNum);
+    genState.renderTasks.delete(pageNum);
+    genState.renderingPages.delete(pageNum);
+    if (err && err.name === 'RenderingCancelledException') return;
+    if (!isRenderGenAlive(genState)) return;
     console.error('Render PDF page failed:', pageNum, err);
   });
 
-  state.renderingPages.set(pageNum, job);
+  genState.renderingPages.set(pageNum, job);
   return job;
 }
 
 async function rerenderAllPdfPages() {
-  if (!state.pdfDoc) return;
+  if (!state.pdfDoc || !state.activePaper) return;
   const keepPage = state.currentPage;
-  if (state.pageObserver) state.pageObserver.disconnect();
-  if (state.activePageObserver) state.activePageObserver.disconnect();
-  await buildPdfPageSlots();
-  scrollToPage(keepPage, false);
+  const openReqId = state.paperOpenSeq;
+
+  if (state.pageObserver) {
+    state.pageObserver.disconnect();
+    state.pageObserver = null;
+  }
+  if (state.activePageObserver) {
+    state.activePageObserver.disconnect();
+    state.activePageObserver = null;
+  }
+  if (state.currentRenderState && state.currentRenderState.renderTasks) {
+    for (const [, task] of state.currentRenderState.renderTasks.entries()) {
+      try {
+        task.cancel();
+      } catch (_) {}
+    }
+    state.currentRenderState.renderTasks.clear();
+  }
+
+  const renderGen = ++state.pdfRenderGen;
+  await buildPdfPageSlots(state.activePaper, openReqId, renderGen);
+  if (openReqId !== state.paperOpenSeq || renderGen !== state.pdfRenderGen) return;
+
+  scrollToPage(keepPage, false, { persist: false });
 }
 
-function scrollToPage(pageNum, smooth = true) {
+function scrollToPage(pageNum, smooth = true, { persist = true } = {}) {
   if (!state.pdfDoc) return;
   const clamped = Math.min(state.totalPages, Math.max(1, Number(pageNum) || 1));
   const slot = el.pdfPagesList.querySelector(`.pdf-page-slot[data-page="${clamped}"]`);
   if (slot) {
-    renderSinglePdfPage(clamped, slot);
+    renderSinglePdfPage(clamped, slot, state.currentRenderState);
     slot.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'start' });
     state.currentPage = clamped;
     el.pageJumpInput.value = String(clamped);
+    if (persist && state.activePaper) {
+      persistReadingProgress({
+        paperId: state.activePaper.id,
+        page: clamped,
+        scale: state.scaleMode,
+      });
+    }
   }
 }
 
@@ -715,35 +1262,48 @@ function hideSelectionToolbar() {
   state.pendingSelection = null;
 }
 
-function detectPageFromNode(node) {
+function detectSlotFromNode(node) {
   let curr = node && (node.nodeType === 1 ? node : node.parentElement);
   while (curr && curr !== document.body) {
     if (curr.classList && curr.classList.contains('pdf-page-slot')) {
-      return Number(curr.dataset.page) || state.currentPage;
+      return curr;
     }
     curr = curr.parentElement;
   }
-  return state.currentPage;
+  return null;
 }
 
 el.pdfScrollContainer.addEventListener('mouseup', (e) => {
   if (state.cropMode || e.altKey) return;
   setTimeout(() => {
+    if (!state.activePaper || state.readyPdfPaperId !== state.activePaper.id) {
+      hideSelectionToolbar();
+      return;
+    }
     const sel = window.getSelection();
     const rawText = sel ? sel.toString().replace(/\s+\n/g, '\n').trim() : '';
     if (!rawText || rawText.length < 2) {
       hideSelectionToolbar();
       return;
     }
-    // Ensure selection is inside pdfPagesList
     if (!sel.anchorNode || !el.pdfPagesList.contains(sel.anchorNode)) {
       return;
     }
-    const page = detectPageFromNode(sel.anchorNode);
+    const slot = detectSlotFromNode(sel.anchorNode);
+    if (!slot || slot.dataset.paperId !== state.activePaper.id) {
+      hideSelectionToolbar();
+      return;
+    }
+    const page = Number(slot.dataset.page) || state.currentPage;
     const range = sel.getRangeAt(0);
     const rect = range.getBoundingClientRect();
 
-    state.pendingSelection = { text: rawText, page };
+    state.pendingSelection = {
+      text: rawText,
+      page,
+      paper: { ...state.activePaper },
+      openSeq: state.paperOpenSeq,
+    };
     el.selectionToolbar.classList.remove('hidden');
 
     const barRect = el.selectionToolbar.getBoundingClientRect();
@@ -764,7 +1324,6 @@ el.pdfScrollContainer.addEventListener('scroll', () => {
 });
 
 el.selectionToolbar.addEventListener('mousedown', (e) => {
-  // Keep text selection alive when clicking toolbar buttons
   e.preventDefault();
 });
 
@@ -773,35 +1332,59 @@ el.selectionToolbar.addEventListener('click', async (e) => {
   if (!btn || !state.pendingSelection || !state.activePaper) return;
 
   const action = btn.dataset.action;
-  const { text, page } = state.pendingSelection;
+  const { text, page, paper: originPaper, openSeq: originOpenSeq } = state.pendingSelection;
   hideSelectionToolbar();
   window.getSelection().removeAllRanges();
 
+  if (!originPaper || originPaper.id !== state.activePaper.id || originOpenSeq !== state.paperOpenSeq) {
+    return;
+  }
+
   if (action === 'note') {
+    const preFlush = await flushPaperNoteDraft(originPaper.id);
+    if (!preFlush.ok) return;
+
+    const draft = ensureNoteDraft(originPaper);
+    const originEditRev = draft ? draft.editRev : 0;
+    const expectedNotePath = draft ? draft.notePath : undefined;
+
     const quoted = text
       .split(/\r?\n/)
       .map((l) => `> ${l}`)
       .join('\n');
     const block = `#### 📌 原文摘录 ([P.${page}](#page=${page}))\n${quoted}\n`;
-    const res = await api.appendNote(state.activePaper, block);
-    el.noteEditor.value = res.content;
-    if (state.notePreviewMode) renderNotePreview();
-    showToast(`📝 已摘录第 ${page} 页片段到底部 Markdown 笔记`);
+    try {
+      const res = await api.appendNote(originPaper, block, { expectedNotePath });
+      await reconcileAppendedNoteResponse({
+        originPaper,
+        originOpenSeq,
+        originEditRev,
+        noteRes: res,
+      });
+      showToast(`📝 已摘录第 ${page} 页片段到底部 Markdown 笔记`);
+    } catch (err) {
+      showToast(`写入摘录失败: ${err.message || err}`);
+    }
     return;
   }
 
   try {
-    await api.sendQuoteToAi({
-      paper: state.activePaper,
+    const res = await api.sendQuoteToAi({
+      paper: originPaper,
       page,
       selectedText: text,
       mode: action,
+      expectedProvider: state.aiState.provider,
     });
-    showToast(
-      action === 'quote'
-        ? `💬 已将第 ${page} 页引用粘贴至右侧输入框，输入你的问题按回车即可`
-        : `✨ 已组装第 ${page} 页学术提示词并粘贴至右侧 AI 输入框，按回车即可发送`
-    );
+    if (res && res.confirmed) {
+      showToast(
+        action === 'quote'
+          ? `💬 已将第 ${page} 页引用填入右侧输入框，输入你的问题按回车即可`
+          : `✨ 已将第 ${page} 页学术提示词填入右侧 AI 输入框，按回车即可发送`
+      );
+    } else {
+      showToast(`💬 已尝试向右侧输入框粘贴第 ${page} 页引用（请确认内容已填入后发送）`);
+    }
   } catch (err) {
     showToast(`发送引用失败: ${err.message || err}`);
   }
@@ -824,15 +1407,22 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-function attachRegionCropListeners(slotEl, pageNum) {
+function attachRegionCropListeners(slotEl, pageNum, slotPaper, slotOpenSeq) {
   slotEl.addEventListener('mousedown', async (e) => {
-    // Trigger crop either when Crop Mode button is active OR user holds Alt + Left Drag
     if (e.button !== 0 || (!state.cropMode && !e.altKey)) return;
+    if (
+      !state.activePaper ||
+      state.activePaper.id !== slotPaper.id ||
+      state.paperOpenSeq !== slotOpenSeq ||
+      state.readyPdfPaperId !== slotPaper.id
+    ) {
+      return;
+    }
     e.preventDefault();
     e.stopPropagation();
 
-    // Ensure page canvas is rendered before cropping
-    await renderSinglePdfPage(pageNum, slotEl);
+    await renderSinglePdfPage(pageNum, slotEl, state.currentRenderState);
+    if (state.paperOpenSeq !== slotOpenSeq) return;
     const canvas = slotEl.querySelector('canvas');
     if (!canvas) return;
 
@@ -872,6 +1462,9 @@ function attachRegionCropListeners(slotEl, pageNum) {
       setCropMode(false);
 
       if (rect.w < 12 || rect.h < 12) return;
+      if (state.paperOpenSeq !== slotOpenSeq || !state.activePaper || state.activePaper.id !== slotPaper.id) {
+        return;
+      }
 
       const dpr = Number(canvas.dataset.dpr || window.devicePixelRatio || 1);
       const sx = Math.round(rect.x * dpr);
@@ -887,26 +1480,65 @@ function attachRegionCropListeners(slotEl, pageNum) {
       offCtx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
       const dataUrl = off.toDataURL('image/png');
 
-      try {
-        const res = await api.sendScreenshotToAi({
-          paper: state.activePaper,
-          page: pageNum,
-          dataUrl,
-          alsoSaveToNote: el.chkSaveCropNote.checked,
-        });
-        if (res.noteRes && res.noteRes.content) {
-          el.noteEditor.value = res.noteRes.content;
-          if (state.notePreviewMode) renderNotePreview();
-        }
-        showToast(`📸 已将第 ${pageNum} 页高清截图直传至右侧 AI 输入框！按回车即可发送`);
-      } catch (err) {
-        showToast(`截图粘贴失败: ${err.message || err}`);
-      }
+      await dispatchScreenshotForPaper({
+        originPaper: { ...slotPaper },
+        originOpenSeq: slotOpenSeq,
+        pageNum,
+        dataUrl,
+        alsoSaveToNote: el.chkSaveCropNote.checked,
+      });
     };
 
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
   });
+}
+
+async function dispatchScreenshotForPaper({
+  originPaper,
+  originOpenSeq,
+  pageNum,
+  dataUrl,
+  alsoSaveToNote,
+}) {
+  if (!originPaper || !originPaper.id) return;
+  if (alsoSaveToNote) {
+    const preFlush = await flushPaperNoteDraft(originPaper.id);
+    if (!preFlush.ok) return;
+  }
+
+  const draft = ensureNoteDraft(originPaper);
+  const originEditRev = draft ? draft.editRev : 0;
+  const expectedNotePath = draft ? draft.notePath : undefined;
+  const expectedProvider = state.aiState.provider;
+
+  try {
+    const res = await api.sendScreenshotToAi({
+      paper: originPaper,
+      page: pageNum,
+      dataUrl,
+      alsoSaveToNote,
+      expectedNotePath,
+      expectedProvider,
+    });
+
+    if (res && res.noteRes && res.noteRes.content) {
+      await reconcileAppendedNoteResponse({
+        originPaper,
+        originOpenSeq,
+        originEditRev,
+        noteRes: res.noteRes,
+      });
+    }
+
+    if (res && res.confirmed) {
+      showToast(`📸 第 ${pageNum} 页高清截图附件已在右侧 AI 输入框就绪，按回车即可发送`);
+    } else {
+      showToast(`📸 已尝试将第 ${pageNum} 页截图粘贴至右侧 AI 输入框（请确认附件就绪后发送）`);
+    }
+  } catch (err) {
+    showToast(`截图粘贴失败: ${err.message || err}`);
+  }
 }
 
 // ==================== NOTES DRAWER & BIDIRECTIONAL PAGE LINKS ====================
@@ -920,7 +1552,6 @@ function renderNotePreview() {
   const html = window.marked ? window.marked.parse(raw) : raw;
   el.notePreview.innerHTML = html;
 
-  // Fix relative asset image paths (assets/<paperKey>/...) so saved screenshots display cleanly
   if (state.config.notesDir) {
     const baseUrl = toFileUrl(state.config.notesDir);
     for (const img of el.notePreview.querySelectorAll('img')) {
@@ -940,18 +1571,30 @@ el.notePreview.addEventListener('click', (e) => {
   if (pageMatch) {
     e.preventDefault();
     const targetPage = Number(pageMatch[1]);
-    scrollToPage(targetPage, true);
+    scrollToPage(targetPage, true, { persist: true });
     showToast(`📖 已跳转到 PDF 第 ${targetPage} 页`);
   } else if (/^https?:\/\//i.test(href)) {
     e.preventDefault();
   }
 });
 
+// Synchronously capture paper snapshot, content, and revision AT INPUT TIME
 el.noteEditor.addEventListener('input', () => {
-  if (!state.activePaper) return;
-  clearTimeout(state.noteSaveTimer);
-  state.noteSaveTimer = setTimeout(() => {
-    api.saveNote(state.activePaper, el.noteEditor.value);
+  const paper = state.activePaper;
+  if (!paper || !paper.id || el.noteEditor.disabled) return;
+  const targetPaperId = paper.id;
+  const draft = ensureNoteDraft(paper, { notePath: state.notePath });
+  draft.content = el.noteEditor.value;
+  draft.editRev += 1;
+  draft.dirty = true;
+  updateNoteSaveStatusUi(draft);
+
+  if (draft.timer) {
+    clearTimeout(draft.timer);
+  }
+  draft.timer = setTimeout(() => {
+    draft.timer = null;
+    flushPaperNoteDraft(targetPaperId).catch(() => {});
   }, 450);
 });
 
@@ -966,11 +1609,29 @@ el.btnToggleNotePreview.addEventListener('click', () => {
 
 el.btnCaptureAiReply.addEventListener('click', async () => {
   if (!state.activePaper) return;
+  const originPaper = { ...state.activePaper };
+  const originOpenSeq = state.paperOpenSeq;
+  const capturePage = state.currentPage;
+
+  // Flush latest typed draft BEFORE appending clipboard reply so user edits are never overwritten!
+  const preFlush = await flushPaperNoteDraft(originPaper.id);
+  if (!preFlush.ok) return;
+
+  const draft = ensureNoteDraft(originPaper);
+  const originEditRev = draft ? draft.editRev : 0;
+  const expectedNotePath = draft ? draft.notePath : undefined;
+
   try {
-    const res = await api.captureClipboardToNote(state.activePaper, state.currentPage);
-    el.noteEditor.value = res.content;
-    if (state.notePreviewMode) renderNotePreview();
-    showToast(`📋 已将剪贴板中的 AI 回复归档至笔记（已关联 [P.${state.currentPage}]）`);
+    const res = await api.captureClipboardToNote(originPaper, capturePage, {
+      expectedNotePath,
+    });
+    await reconcileAppendedNoteResponse({
+      originPaper,
+      originOpenSeq,
+      originEditRev,
+      noteRes: res,
+    });
+    showToast(`📋 已将剪贴板中的 AI 回复归档至笔记（已关联 [P.${capturePage}]）`);
   } catch (err) {
     showToast(err.message || String(err), 3600);
   }
@@ -978,6 +1639,19 @@ el.btnCaptureAiReply.addEventListener('click', async () => {
 
 el.btnRevealNote.addEventListener('click', () => {
   if (state.notePath) api.revealFile(state.notePath);
+});
+
+// Flush all dirty notes & pending progress before window close!
+api.onFlushBeforeClose(async () => {
+  try {
+    const [noteRes] = await Promise.all([
+      flushAllDirtyNoteDrafts(),
+      state.pendingProgressPromise.catch(() => {}),
+    ]);
+    api.notifyCloseFlushDone(noteRes);
+  } catch (err) {
+    api.notifyCloseFlushDone({ ok: false, error: err.message || String(err) });
+  }
 });
 
 // ==================== AI RIGHT PANE CONTROLS & SESSION BINDING ====================
@@ -1014,10 +1688,11 @@ function updateSessionBindUi() {
 for (const tab of el.providerTabs) {
   tab.addEventListener('click', async () => {
     const provider = tab.dataset.provider;
+    state.aiState.provider = provider;
     updateProviderTabsUi(provider);
+    updateSessionBindUi();
     const res = await api.switchAiProvider(provider);
-    if (res) {
-      state.aiState.provider = res.provider;
+    if (res && res.provider === state.aiState.provider) {
       state.aiState.url = res.url;
       updateSessionBindUi();
     }
@@ -1054,6 +1729,10 @@ el.btnUnbindSession.addEventListener('click', async () => {
 });
 
 api.onAiStateChanged((nextState) => {
+  // Defense-in-depth: ignore notifications from hidden background provider views
+  if (nextState.provider && state.aiState.provider && nextState.provider !== state.aiState.provider) {
+    return;
+  }
   state.aiState = { ...state.aiState, ...nextState };
   updateProviderTabsUi(state.aiState.provider);
   if (nextState.allBindings) {
@@ -1067,9 +1746,11 @@ api.onAiStateChanged((nextState) => {
 });
 
 // ==================== TOOLBAR BUTTONS & FULL-PDF CONTEXT BRIDGE ====================
-el.btnPrevPage.addEventListener('click', () => scrollToPage(state.currentPage - 1));
-el.btnNextPage.addEventListener('click', () => scrollToPage(state.currentPage + 1));
-el.pageJumpInput.addEventListener('change', () => scrollToPage(Number(el.pageJumpInput.value)));
+el.btnPrevPage.addEventListener('click', () => scrollToPage(state.currentPage - 1, true, { persist: true }));
+el.btnNextPage.addEventListener('click', () => scrollToPage(state.currentPage + 1, true, { persist: true }));
+el.pageJumpInput.addEventListener('change', () =>
+  scrollToPage(Number(el.pageJumpInput.value), true, { persist: true })
+);
 
 el.zoomSelect.addEventListener('change', async () => {
   const val = el.zoomSelect.value;
@@ -1077,43 +1758,55 @@ el.zoomSelect.addEventListener('change', async () => {
   if (val !== 'page-width') {
     state.numericScale = Number(val);
   }
-  if (state.activePaper) {
-    api.updatePaperProgress(state.activePaper.id, state.currentPage, state.scaleMode);
-  }
+  syncZoomSelectUi(val);
+  persistReadingProgress({ scale: state.scaleMode });
   await rerenderAllPdfPages();
 });
 
 el.btnZoomIn.addEventListener('click', async () => {
   state.numericScale = Math.min(3.0, Math.round((state.numericScale + 0.2) * 100) / 100);
   state.scaleMode = String(state.numericScale);
-  el.zoomSelect.value = [...el.zoomSelect.options].some((o) => o.value === state.scaleMode)
-    ? state.scaleMode
-    : 'page-width';
+  syncZoomSelectUi(state.scaleMode);
+  persistReadingProgress({ scale: state.scaleMode });
   await rerenderAllPdfPages();
 });
 
 el.btnZoomOut.addEventListener('click', async () => {
   state.numericScale = Math.max(0.5, Math.round((state.numericScale - 0.2) * 100) / 100);
   state.scaleMode = String(state.numericScale);
+  syncZoomSelectUi(state.scaleMode);
+  persistReadingProgress({ scale: state.scaleMode });
   await rerenderAllPdfPages();
 });
 
 el.btnCropMode.addEventListener('click', () => setCropMode(!state.cropMode));
 
 el.btnSendFullPdf.addEventListener('click', async () => {
-  if (!state.activePaper || !state.activePaper.pdfPath) return;
+  const targetPaper = state.activePaper;
+  if (!targetPaper || !targetPaper.pdfPath || state.readyPdfPaperId !== targetPaper.id) return;
   try {
-    await api.sendFullPdfToAi(state.activePaper.pdfPath);
-    showToast('📎 已将整篇 PDF 文件粘贴至右侧 AI（若网页未直接挂载，也可直接按住此按钮拖入右侧网页！）', 3800);
+    const res = await api.sendFullPdfToAi({
+      pdfPath: targetPaper.pdfPath,
+      paperId: targetPaper.id,
+      expectedProvider: state.aiState.provider,
+    });
+    if (res && res.confirmed) {
+      showToast('📎 整篇 PDF 附件已在右侧 AI 输入框确认就绪！', 3400);
+    } else {
+      showToast('📎 已尝试将整篇 PDF 粘贴至右侧 AI（若网页未直接挂载附件，可按住此按钮直接拖入右侧网页）', 4000);
+    }
   } catch (err) {
     showToast(`投喂 PDF 失败: ${err.message || err}`);
   }
 });
 
-// Native OS File Drag-Out from the "📎 投喂整篇 PDF" button straight onto Gemini / ChatGPT!
 el.btnSendFullPdf.addEventListener('dragstart', (e) => {
   e.preventDefault();
-  if (state.activePaper && state.activePaper.pdfPath) {
+  if (
+    state.activePaper &&
+    state.activePaper.pdfPath &&
+    state.readyPdfPaperId === state.activePaper.id
+  ) {
     api.startPdfNativeDrag(state.activePaper.pdfPath);
   }
 });
@@ -1167,7 +1860,6 @@ el.btnImportPdf.addEventListener('click', async () => {
   }
 });
 
-// Drag & drop PDF files onto left paper list or center reader
 for (const dropZone of [el.paperList, el.pdfScrollContainer]) {
   dropZone.addEventListener('dragover', (e) => {
     e.preventDefault();
@@ -1195,11 +1887,12 @@ for (const dropZone of [el.paperList, el.pdfScrollContainer]) {
   });
 }
 
-// ==================== SETTINGS MODAL (HIDES NATIVE WEBVIEW WHILE OPEN) ====================
+// ==================== SETTINGS MODAL (SAFE NOTES DIR SWITCH & MIGRATION) ====================
 function openSettingsModal() {
   el.cfgZoteroDir.value = state.config.zoteroDataDir || '';
   el.cfgZoteroAttDir.value = state.config.zoteroAttachmentBaseDir || '';
   el.cfgNotesDir.value = state.config.notesDir || '';
+  el.cfgMigrateNotes.checked = false;
   el.cfgAiProxy.value = state.config.aiProxyRules || '';
   el.cfgAutoSwitchSession.checked = state.config.autoSwitchPaperSession !== false;
   el.cfgAutoBindSession.checked = state.config.autoBindNewSession !== false;
@@ -1223,7 +1916,6 @@ el.btnPickZoteroDir.addEventListener('click', async () => {
     title: '选择 Zotero 数据目录（含 zotero.sqlite）',
     defaultPath: el.cfgZoteroDir.value,
   });
-  // Keep WebContentsView hidden while modal remains open
   api.setAiVisible(false);
   if (!res.canceled && res.dirPath) el.cfgZoteroDir.value = res.dirPath;
 });
@@ -1247,15 +1939,73 @@ el.btnPickNotesDir.addEventListener('click', async () => {
 });
 
 el.btnSaveSettings.addEventListener('click', async () => {
-  state.config = await api.updateConfig({
-    zoteroDataDir: el.cfgZoteroDir.value.trim(),
-    zoteroAttachmentBaseDir: el.cfgZoteroAttDir.value.trim(),
-    notesDir: el.cfgNotesDir.value.trim(),
-    aiProxyRules: el.cfgAiProxy.value.trim(),
-    autoSwitchPaperSession: el.cfgAutoSwitchSession.checked,
-    autoBindNewSession: el.cfgAutoBindSession.checked,
-  });
+  const nextNotesDir = el.cfgNotesDir.value.trim();
+  if (!nextNotesDir) {
+    showToast('⚠️ Markdown 笔记存储目录不能为空');
+    el.cfgNotesDir.focus();
+    return;
+  }
+
+  // 1. Always commit & await uncommitted edits to the OLD directory BEFORE switching directories!
+  const flushRes = await flushAllDirtyNoteDrafts();
+  if (!flushRes.ok) {
+    return;
+  }
+
+  const oldNotesDir = state.config.notesDir || '';
+  const dirChanged = nextNotesDir !== oldNotesDir;
+  let migrationSummary = null;
+
+  try {
+    if (dirChanged) {
+      migrationSummary = await api.changeNotesDir({
+        newNotesDir: nextNotesDir,
+        migrate: el.cfgMigrateNotes.checked,
+      });
+    }
+
+    state.config = await api.updateConfig({
+      zoteroDataDir: el.cfgZoteroDir.value.trim(),
+      zoteroAttachmentBaseDir: el.cfgZoteroAttDir.value.trim(),
+      notesDir: nextNotesDir,
+      aiProxyRules: el.cfgAiProxy.value.trim(),
+      autoSwitchPaperSession: el.cfgAutoSwitchSession.checked,
+      autoBindNewSession: el.cfgAutoBindSession.checked,
+    });
+  } catch (err) {
+    showToast(`保存设置失败: ${err.message || err}`, 4000);
+    return;
+  }
+
   closeSettingsModal();
+
+  // 2. If notesDir changed, clear old-directory drafts and immediately reload active paper's note from the new directory!
+  if (dirChanged) {
+    state.noteDrafts.clear();
+    if (state.activePaper) {
+      const targetPaper = state.activePaper;
+      const openSeqSnapshot = state.paperOpenSeq;
+      try {
+        const reloaded = await api.reloadPaperNote(targetPaper);
+        if (state.activePaper && state.activePaper.id === targetPaper.id && state.paperOpenSeq === openSeqSnapshot) {
+          state.notePath = reloaded.notePath;
+          const freshDraft = ensureNoteDraft(targetPaper, {
+            notePath: reloaded.notePath,
+            content: reloaded.content,
+            resetClean: true,
+          });
+          el.noteFileLabel.textContent = reloaded.notePath.split(/[/\\]/).pop();
+          el.noteFileLabel.title = reloaded.notePath;
+          el.noteEditor.value = reloaded.content;
+          updateNoteSaveStatusUi(freshDraft);
+          if (state.notePreviewMode) renderNotePreview();
+        }
+      } catch (err) {
+        showToast(`重新加载新目录笔记失败: ${err.message || err}`);
+      }
+    }
+  }
+
   const libs = await api.refreshLibrary();
   state.zoteroLibrary = libs.zoteroLibrary;
   state.localLibrary = libs.localLibrary;
@@ -1264,7 +2014,15 @@ el.btnSaveSettings.addEventListener('click', async () => {
   updateZoteroStatusBadge();
   renderCollections();
   renderPaperList();
-  showToast('设置已保存并重新同步文献库');
+
+  if (migrationSummary && migrationSummary.conflicts && migrationSummary.conflicts.length > 0) {
+    showToast(
+      `设置已保存：新目录存在 ${migrationSummary.conflicts.length} 个同名异文笔记，已保留新目录原件并另存迁移副本`,
+      5000
+    );
+  } else {
+    showToast('设置已保存并重新同步文献库');
+  }
 });
 
 // ==================== BOOTSTRAP ====================
@@ -1284,6 +2042,17 @@ async function initApp() {
   renderCollections();
   renderPaperList();
   syncAiBounds();
+
+  window.__scholarDockReady = true;
 }
+
+// Expose read-only diagnostic & test trigger helpers on window for automated Electron integration tests
+window.__scholarDockDebug = {
+  getState: () => state,
+  selectAndOpenPaper,
+  dispatchScreenshotForPaper,
+  flushAllDirtyNoteDrafts,
+  scrollToPage,
+};
 
 initApp();

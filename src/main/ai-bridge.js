@@ -1,10 +1,10 @@
 'use strict';
 
 const fs = require('fs');
+const zlib = require('zlib');
 const { execFileSync } = require('child_process');
 const {
   WebContentsView,
-  BrowserWindow,
   session,
   clipboard,
   nativeImage,
@@ -31,6 +31,109 @@ const AI_PROVIDERS = {
 
 const PARTITION_NAME = 'persist:scholardock-ai-web';
 
+// Precomputed CRC32 table for generating a 100% valid decodable PNG icon for native OS file drag
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32Buffer(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(typeAscii, dataBuf) {
+  const typeBuf = Buffer.from(typeAscii, 'ascii');
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(dataBuf.length, 0);
+  const crcInput = Buffer.concat([typeBuf, dataBuf]);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32Buffer(crcInput), 0);
+  return Buffer.concat([lenBuf, typeBuf, dataBuf, crcBuf]);
+}
+
+let cachedDragPngBuffer = null;
+
+/**
+ * Build a spec-valid 24x24 RGBA PDF badge PNG buffer guaranteed to decode with `!nativeImage.isEmpty()`.
+ */
+function buildValidPdfDragIconBuffer() {
+  if (cachedDragPngBuffer) return cachedDragPngBuffer;
+  const width = 24;
+  const height = 24;
+  const stride = 1 + width * 4;
+  const raw = Buffer.alloc(height * stride, 0);
+
+  for (let y = 0; y < height; y++) {
+    const rowOffset = y * stride;
+    raw[rowOffset] = 0; // Filter type 0 (None)
+    for (let x = 0; x < width; x++) {
+      const px = rowOffset + 1 + x * 4;
+      const insideCard = x >= 3 && x <= 20 && y >= 2 && y <= 21;
+      if (!insideCard) {
+        raw[px] = 0;
+        raw[px + 1] = 0;
+        raw[px + 2] = 0;
+        raw[px + 3] = 0;
+        continue;
+      }
+      const isBorder = x === 3 || x === 20 || y === 2 || y === 21;
+      const isFold = x >= 15 && y <= 7;
+      const isTextLine =
+        (y === 11 || y === 14 || y === 17) && x >= 6 && x <= (y === 17 ? 14 : 17);
+      if (isBorder) {
+        raw[px] = 37;
+        raw[px + 1] = 99;
+        raw[px + 2] = 235;
+        raw[px + 3] = 255;
+      } else if (isFold || isTextLine) {
+        raw[px] = 255;
+        raw[px + 1] = 255;
+        raw[px + 2] = 255;
+        raw[px + 3] = 255;
+      } else {
+        raw[px] = 59;
+        raw[px + 1] = 130;
+        raw[px + 2] = 246;
+        raw[px + 3] = 242;
+      }
+    }
+  }
+
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth 8
+  ihdr[9] = 6; // color type 6 (RGBA)
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  const compressed = zlib.deflateSync(raw);
+  cachedDragPngBuffer = Buffer.concat([
+    signature,
+    makePngChunk('IHDR', ihdr),
+    makePngChunk('IDAT', compressed),
+    makePngChunk('IEND', Buffer.alloc(0)),
+  ]);
+  return cachedDragPngBuffer;
+}
+
+function getPdfDragIcon() {
+  return nativeImage.createFromBuffer(buildValidPdfDragIconBuffer());
+}
+
 /**
  * Determine whether a URL points to a specific saved conversation thread rather than a blank home page.
  */
@@ -39,16 +142,45 @@ function isSpecificConversationUrl(provider, rawUrl) {
   try {
     const u = new URL(rawUrl);
     if (provider === 'gemini' && u.hostname.includes('gemini.google.com')) {
-      return /^\/app\/[a-zA-Z0-9_-]{5,}/.test(u.pathname) || /^\/gem\/[^/]+\/[a-zA-Z0-9_-]{5,}/.test(u.pathname);
+      return (
+        /^\/app\/[a-zA-Z0-9_-]{5,}/.test(u.pathname) ||
+        /^\/gem\/[^/]+\/[a-zA-Z0-9_-]{5,}/.test(u.pathname)
+      );
     }
-    if (provider === 'chatgpt' && (u.hostname.includes('chatgpt.com') || u.hostname.includes('chat.openai.com'))) {
+    if (
+      provider === 'chatgpt' &&
+      (u.hostname.includes('chatgpt.com') || u.hostname.includes('chat.openai.com'))
+    ) {
       return /\/c\/[a-zA-Z0-9-]{8,}/.test(u.pathname);
     }
     if (provider === 'claude' && u.hostname.includes('claude.ai')) {
       return /^\/chat\/[a-zA-Z0-9-]{8,}/.test(u.pathname);
     }
+    // Support local/offline synthetic test thread URLs when testing AiWebViewManager offline
+    if (
+      u.hostname === '127.0.0.1' ||
+      u.hostname === 'localhost' ||
+      u.protocol === 'scholardock-test:'
+    ) {
+      return (
+        /^\/app\/[a-zA-Z0-9_-]{4,}/.test(u.pathname) ||
+        /^\/c\/[a-zA-Z0-9_-]{4,}/.test(u.pathname) ||
+        /^\/chat\/[a-zA-Z0-9_-]{4,}/.test(u.pathname)
+      );
+    }
   } catch (_) {}
   return false;
+}
+
+function normalizeComparableUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  try {
+    const u = new URL(rawUrl);
+    const cleanPath = u.pathname.replace(/\/+$/, '') || '/';
+    return `${u.origin}${cleanPath}${u.search}`;
+  } catch (_) {
+    return String(rawUrl).trim();
+  }
 }
 
 /**
@@ -78,8 +210,7 @@ function isAuthOrSameAppPopup(rawUrl) {
 }
 
 /**
- * Build a clean standard desktop Chrome User-Agent matching Electron's underlying Chromium version
- * so Google OAuth and Cloudflare Turnstile treat the embedded browser identically to desktop Chrome.
+ * Build a clean standard desktop Chrome User-Agent matching Electron's underlying Chromium version.
  */
 function buildCleanChromeUserAgent() {
   const chromeVer = process.versions.chrome || '130.0.0.0';
@@ -93,7 +224,7 @@ function buildCleanChromeUserAgent() {
 }
 
 /**
- * Put a local file onto the Windows system FileDropList clipboard (CF_HDROP) using built-in PowerShell.
+ * Put a local file onto the OS system FileDropList clipboard (CF_HDROP on Windows).
  */
 function writeFileToSystemClipboard(filePath) {
   if (!filePath || !fs.existsSync(filePath)) {
@@ -119,30 +250,98 @@ function writeFileToSystemClipboard(filePath) {
     );
     return { method: 'macos-nsfilenames', ok: true };
   }
-  // Linux fallback: write URI list & plain path
   const uri = `file://${filePath}\r\n`;
   clipboard.writeBuffer('text/uri-list', Buffer.from(uri, 'utf8'));
   return { method: 'linux-uri-list', ok: true };
 }
 
 class AiWebViewManager {
-  constructor({ mainWindow, storage, onStateChange }) {
+  constructor({
+    mainWindow,
+    storage,
+    onStateChange,
+    providers = AI_PROVIDERS,
+    partitionName = PARTITION_NAME,
+  }) {
     this.mainWindow = mainWindow;
     this.storage = storage;
     this.onStateChange = onStateChange || (() => {});
+    this.providers = providers;
+    this.partitionName = partitionName;
+
     this.views = new Map(); // provider -> WebContentsView
-    this.activeProvider = storage.getConfig().activeAiProvider || 'gemini';
+    this.viewStates = new Map(); // provider -> internal tracking object
+    this.suppressedAutoBind = new Map(); // `${paperId}::${provider}` -> Set<comparableUrl>
+
+    const configuredProvider = storage.getConfig().activeAiProvider || 'gemini';
+    this.activeProvider = this.providers[configuredProvider] ? configuredProvider : 'gemini';
     this.bounds = { x: 800, y: 84, width: 480, height: 700 };
     this.visible = true;
     this.currentPaperId = null;
+    this.paperContextEpoch = 0;
     this.cleanUa = buildCleanChromeUserAgent();
 
     this._initSessionHygiene();
     this.applyProxyConfig();
   }
 
+  _getMeta(provider) {
+    return this.providers[provider] || this.providers.gemini || AI_PROVIDERS.gemini;
+  }
+
+  _ensureViewState(provider) {
+    if (!this.viewStates.has(provider)) {
+      this.viewStates.set(provider, {
+        provider,
+        url: '',
+        title: '',
+        isLoading: false,
+        isTransitioning: false,
+        pendingTargetUrl: '',
+        transitionToken: 0,
+        readyPromise: Promise.resolve(),
+        resolveReady: null,
+      });
+    }
+    return this.viewStates.get(provider);
+  }
+
+  _suppressKey(paperId, provider) {
+    return `${paperId}::${provider}`;
+  }
+
+  _suppressUrlForPaper(paperId, provider, rawUrl) {
+    if (!paperId || !provider || !rawUrl) return;
+    const norm = normalizeComparableUrl(rawUrl);
+    if (!norm) return;
+    const key = this._suppressKey(paperId, provider);
+    if (!this.suppressedAutoBind.has(key)) {
+      this.suppressedAutoBind.set(key, new Set());
+    }
+    this.suppressedAutoBind.get(key).add(norm);
+  }
+
+  _clearSuppressedUrlForPaper(paperId, provider, rawUrl) {
+    if (!paperId || !provider) return;
+    const key = this._suppressKey(paperId, provider);
+    const set = this.suppressedAutoBind.get(key);
+    if (!set) return;
+    if (!rawUrl) {
+      set.clear();
+    } else {
+      set.delete(normalizeComparableUrl(rawUrl));
+    }
+  }
+
+  _isUrlSuppressedForPaper(paperId, provider, rawUrl) {
+    if (!paperId || !provider || !rawUrl) return false;
+    const set = this.suppressedAutoBind.get(this._suppressKey(paperId, provider));
+    if (!set) return false;
+    return set.has(normalizeComparableUrl(rawUrl));
+  }
+
   async applyProxyConfig() {
-    const ses = session.fromPartition(PARTITION_NAME);
+    const ses = session.fromPartition(this.partitionName);
     const rawRule = String((this.storage.getConfig() && this.storage.getConfig().aiProxyRules) || '').trim();
     if (!rawRule) {
       await ses.setProxy({ mode: 'system' });
@@ -154,31 +353,112 @@ class AiWebViewManager {
   }
 
   _initSessionHygiene() {
-    const ses = session.fromPartition(PARTITION_NAME);
+    const ses = session.fromPartition(this.partitionName);
     ses.setUserAgent(this.cleanUa);
 
-    // Replace "Electron" brand token in Sec-CH-UA client hints so Google OAuth doesn't flag embedded browser
     const major = (process.versions.chrome || '130').split('.')[0];
-    ses.webRequest.onBeforeSendHeaders((details, callback) => {
-      const headers = { ...details.requestHeaders };
-      for (const key of Object.keys(headers)) {
-        if (key.toLowerCase() === 'sec-ch-ua' && typeof headers[key] === 'string') {
-          headers[key] = `"Chromium";v="${major}", "Google Chrome";v="${major}", "Not?A_Brand";v="99"`;
+    if (!ses.__scholarDockHeadersHooked) {
+      ses.__scholarDockHeadersHooked = true;
+      ses.webRequest.onBeforeSendHeaders((details, callback) => {
+        const headers = { ...details.requestHeaders };
+        for (const key of Object.keys(headers)) {
+          if (key.toLowerCase() === 'sec-ch-ua' && typeof headers[key] === 'string') {
+            headers[key] = `"Chromium";v="${major}", "Google Chrome";v="${major}", "Not?A_Brand";v="99"`;
+          }
         }
+        headers['User-Agent'] = this.cleanUa;
+        callback({ requestHeaders: headers });
+      });
+    }
+  }
+
+  _markTransitionStart(provider, targetUrl) {
+    const st = this._ensureViewState(provider);
+    if (st.resolveReady) {
+      st.resolveReady();
+      st.resolveReady = null;
+    }
+    st.transitionToken += 1;
+    const token = st.transitionToken;
+    st.isTransitioning = true;
+    st.pendingTargetUrl = targetUrl || '';
+
+    let resolver = null;
+    st.readyPromise = new Promise((resolve) => {
+      resolver = resolve;
+    });
+    st.resolveReady = () => {
+      if (st.transitionToken === token) {
+        st.isTransitioning = false;
+        st.pendingTargetUrl = '';
       }
-      headers['User-Agent'] = this.cleanUa;
-      callback({ requestHeaders: headers });
+      if (resolver) {
+        const r = resolver;
+        resolver = null;
+        r();
+      }
+    };
+  }
+
+  _markTransitionSettled(provider) {
+    const st = this._ensureViewState(provider);
+    if (st.resolveReady) {
+      const fn = st.resolveReady;
+      st.resolveReady = null;
+      fn();
+    } else {
+      st.isTransitioning = false;
+      st.pendingTargetUrl = '';
+    }
+  }
+
+  _loadUrlTracked(provider, view, targetUrl) {
+    this._markTransitionStart(provider, targetUrl);
+    view.webContents.loadURL(targetUrl).catch(() => {
+      this._markTransitionSettled(provider);
     });
   }
 
-  _getOrCreateView(provider) {
+  async _waitForViewReady(provider, timeoutMs = 8000) {
+    const view = this._getOrCreateView(provider);
+    const st = this._ensureViewState(provider);
+    if (!st.isTransitioning && !view.webContents.isLoading()) {
+      return;
+    }
+    const waitLoad = new Promise((resolve) => {
+      const wc = view.webContents;
+      if (!st.isTransitioning && !wc.isLoading()) {
+        resolve();
+        return;
+      }
+      const cleanup = () => {
+        wc.removeListener('did-stop-loading', onDone);
+        wc.removeListener('did-fail-load', onDone);
+      };
+      const onDone = () => {
+        cleanup();
+        resolve();
+      };
+      wc.on('did-stop-loading', onDone);
+      wc.on('did-fail-load', onDone);
+    });
+
+    await Promise.race([
+      Promise.all([st.readyPromise, waitLoad]),
+      new Promise((r) => setTimeout(r, timeoutMs)),
+    ]);
+  }
+
+  _getOrCreateView(provider, { initialUrl } = {}) {
     if (this.views.has(provider)) {
       return this.views.get(provider);
     }
-    const meta = AI_PROVIDERS[provider] || AI_PROVIDERS.gemini;
+    const meta = this._getMeta(provider);
+    const st = this._ensureViewState(provider);
+
     const view = new WebContentsView({
       webPreferences: {
-        partition: PARTITION_NAME,
+        partition: this.partitionName,
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
@@ -188,7 +468,6 @@ class AiWebViewManager {
 
     view.webContents.setUserAgent(this.cleanUa);
 
-    // Allow OAuth login popups inside the exact same persistent partition; open external links in OS browser
     view.webContents.setWindowOpenHandler(({ url }) => {
       if (isAuthOrSameAppPopup(url)) {
         return {
@@ -199,7 +478,7 @@ class AiWebViewManager {
             parent: this.mainWindow,
             autoHideMenuBar: true,
             webPreferences: {
-              partition: PARTITION_NAME,
+              partition: this.partitionName,
               contextIsolation: true,
               nodeIntegration: false,
               sandbox: true,
@@ -217,55 +496,78 @@ class AiWebViewManager {
       childWin.webContents.setUserAgent(this.cleanUa);
     });
 
-    const emitNav = () => {
-      const currentUrl = view.webContents.getURL();
+    const handleViewEvent = (eventType, navigatedUrl = '') => {
+      if (view.webContents.isDestroyed()) return;
+      const currentUrl = navigatedUrl || view.webContents.getURL();
+      st.url = currentUrl;
+      st.title = view.webContents.getTitle();
+      st.isLoading = view.webContents.isLoading();
+
+      if (eventType === 'did-stop-loading') {
+        this._markTransitionSettled(provider);
+      }
+
+      // Background views ONLY update their own cached state and NEVER emit or auto-bind foreground state
+      if (provider !== this.activeProvider) {
+        return;
+      }
+
       let autoBound = false;
+      const isCommittedNavigation =
+        eventType === 'did-navigate' || eventType === 'did-navigate-in-page';
       const cfg = this.storage.getConfig();
+
+      // Auto-bind ONLY on committed URL navigation in the active foreground view for an unsuppressed new thread
       if (
-        provider === this.activeProvider &&
+        isCommittedNavigation &&
         this.currentPaperId &&
         cfg.autoBindNewSession &&
-        isSpecificConversationUrl(provider, currentUrl)
+        isSpecificConversationUrl(provider, currentUrl) &&
+        !this._isUrlSuppressedForPaper(this.currentPaperId, provider, currentUrl)
       ) {
-        const binding = this.storage.getBinding(this.currentPaperId);
-        if (!binding.sessions || !binding.sessions[provider]) {
-          this.storage.bindSessionUrl(this.currentPaperId, provider, currentUrl);
-          autoBound = true;
+        // Ignore stale navigation events belonging to an aborted transition away from an old thread
+        const pendingNorm = normalizeComparableUrl(st.pendingTargetUrl);
+        const currentNorm = normalizeComparableUrl(currentUrl);
+        const isNavigatingToBlankHome =
+          st.isTransitioning &&
+          pendingNorm &&
+          pendingNorm !== currentNorm &&
+          !isSpecificConversationUrl(provider, st.pendingTargetUrl);
+
+        if (!isNavigatingToBlankHome) {
+          const binding = this.storage.getBinding(this.currentPaperId);
+          if (!binding.sessions || !binding.sessions[provider]) {
+            this.storage.bindSessionUrl(this.currentPaperId, provider, currentUrl);
+            autoBound = true;
+          }
         }
       }
-      this.onStateChange({
-        provider,
-        url: currentUrl,
-        title: view.webContents.getTitle(),
-        isLoading: view.webContents.isLoading(),
-        canGoBack: view.webContents.navigationHistory
-          ? view.webContents.navigationHistory.canGoBack()
-          : view.webContents.canGoBack(),
-        canGoForward: view.webContents.navigationHistory
-          ? view.webContents.navigationHistory.canGoForward()
-          : view.webContents.canGoForward(),
-        isSpecificThread: isSpecificConversationUrl(provider, currentUrl),
-        autoBound,
-        paperId: this.currentPaperId,
-      });
+
+      this.onStateChange(this._buildPublicState(provider, view, { autoBound }));
     };
 
-    view.webContents.on('did-navigate', emitNav);
-    view.webContents.on('did-navigate-in-page', emitNav);
-    view.webContents.on('did-start-loading', emitNav);
-    view.webContents.on('did-stop-loading', emitNav);
-    view.webContents.on('page-title-updated', emitNav);
+    view.webContents.on('did-navigate', (_ev, url) => handleViewEvent('did-navigate', url));
+    view.webContents.on('did-navigate-in-page', (_ev, url, isMainFrame) => {
+      if (isMainFrame === false) return;
+      handleViewEvent('did-navigate-in-page', url);
+    });
+    view.webContents.on('did-start-loading', () => handleViewEvent('did-start-loading'));
+    view.webContents.on('did-stop-loading', () => handleViewEvent('did-stop-loading'));
+    view.webContents.on('page-title-updated', () => handleViewEvent('page-title-updated'));
 
-    view.webContents.on('did-fail-load', async (_ev, errorCode, errorDescription, validatedURL, isMainFrame) => {
-      if (!isMainFrame || errorCode === -3) return; // Ignore ERR_ABORTED or subframe cancellations
-      if (String(validatedURL || '').startsWith('data:')) return;
-      const targetUrl = validatedURL || meta.homeUrl;
-      let resolvedProxy = 'SYSTEM';
-      try {
-        resolvedProxy = await session.fromPartition(PARTITION_NAME).resolveProxy(targetUrl);
-      } catch (_) {}
+    view.webContents.on(
+      'did-fail-load',
+      async (_ev, errorCode, errorDescription, validatedURL, isMainFrame) => {
+        if (!isMainFrame || errorCode === -3) return;
+        this._markTransitionSettled(provider);
+        if (String(validatedURL || '').startsWith('data:')) return;
+        const targetUrl = validatedURL || meta.homeUrl;
+        let resolvedProxy = 'SYSTEM';
+        try {
+          resolvedProxy = await session.fromPartition(this.partitionName).resolveProxy(targetUrl);
+        } catch (_) {}
 
-      const errHtml = `<!DOCTYPE html>
+        const errHtml = `<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="UTF-8"><style>
   body { margin:0; height:100vh; display:flex; align-items:center; justify-content:center; background:#0b1120; color:#e2e8f0; font-family:"Segoe UI","Microsoft YaHei UI",sans-serif; padding:24px; box-sizing:border-box; }
   .card { max-width:390px; background:#111827; border:1px solid #293548; border-radius:12px; padding:22px; box-shadow:0 12px 30px rgba(0,0,0,0.45); }
@@ -283,12 +585,34 @@ class AiWebViewManager {
     <button onclick="location.href=${JSON.stringify(targetUrl).replace(/"/g, '&quot;')}">↻ 重新连接 ${meta.name}</button>
   </div>
 </body></html>`;
-      view.webContents.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(errHtml)}`);
-    });
+        if (!view.webContents.isDestroyed()) {
+          view.webContents
+            .loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(errHtml)}`)
+            .catch(() => {});
+        }
+      }
+    );
 
-    view.webContents.loadURL(meta.homeUrl);
     this.views.set(provider, view);
+    const startUrl = initialUrl || meta.homeUrl;
+    this._loadUrlTracked(provider, view, startUrl);
     return view;
+  }
+
+  _buildPublicState(provider, view, { autoBound = false } = {}) {
+    const wc = view.webContents;
+    const currentUrl = wc.getURL() || this._getMeta(provider).homeUrl;
+    return {
+      provider,
+      url: currentUrl,
+      title: wc.getTitle(),
+      isLoading: wc.isLoading(),
+      canGoBack: wc.navigationHistory ? wc.navigationHistory.canGoBack() : wc.canGoBack(),
+      canGoForward: wc.navigationHistory ? wc.navigationHistory.canGoForward() : wc.canGoForward(),
+      isSpecificThread: isSpecificConversationUrl(provider, currentUrl),
+      autoBound,
+      paperId: this.currentPaperId,
+    };
   }
 
   init() {
@@ -296,7 +620,7 @@ class AiWebViewManager {
   }
 
   switchProvider(provider) {
-    const targetProvider = AI_PROVIDERS[provider] ? provider : 'gemini';
+    const targetProvider = this.providers[provider] ? provider : 'gemini';
     this.activeProvider = targetProvider;
     this.storage.updateConfig({ activeAiProvider: targetProvider });
 
@@ -308,20 +632,20 @@ class AiWebViewManager {
 
     const activeView = this._getOrCreateView(targetProvider);
     if (this.visible) {
-      this.mainWindow.contentView.addChildView(activeView);
+      try {
+        this.mainWindow.contentView.addChildView(activeView);
+      } catch (_) {}
       activeView.setBounds(this.bounds);
     }
 
-    const currentUrl = activeView.webContents.getURL() || AI_PROVIDERS[targetProvider].homeUrl;
-    this.onStateChange({
-      provider: targetProvider,
-      url: currentUrl,
-      title: activeView.webContents.getTitle(),
-      isLoading: activeView.webContents.isLoading(),
-      isSpecificThread: isSpecificConversationUrl(targetProvider, currentUrl),
-      paperId: this.currentPaperId,
-    });
-    return { provider: targetProvider, url: currentUrl };
+    // If a paper is already open, ensure pre-existing unrelated thread on this provider is suppressed or switched
+    if (this.currentPaperId) {
+      this.setActivePaper(this.currentPaperId);
+    }
+
+    const publicState = this._buildPublicState(targetProvider, activeView);
+    this.onStateChange(publicState);
+    return { provider: targetProvider, url: publicState.url };
   }
 
   setBounds(rect) {
@@ -354,26 +678,114 @@ class AiWebViewManager {
     }
   }
 
+  /**
+   * Switch active paper context.
+   * - Never lets an unbound paper inherit the previous paper's open thread.
+   * - When `autoSwitchPaperSession` is true:
+   *   - Bound paper -> navigates to `boundUrl` if not already there.
+   *   - Unbound paper -> navigates to blank `homeUrl` if currently on a specific thread (or uninitialized)
+   *     and tracks readiness so subsequent paste calls wait until the blank conversation is ready.
+   */
   setActivePaper(paperId) {
-    this.currentPaperId = paperId;
+    this.paperContextEpoch += 1;
+    this.currentPaperId = paperId || null;
     if (!paperId) return { switched: false };
+
+    const provider = this.activeProvider;
+    const meta = this._getMeta(provider);
     const cfg = this.storage.getConfig();
     const binding = this.storage.getBinding(paperId);
-    const boundUrl = binding.sessions && binding.sessions[this.activeProvider];
+    const boundUrl = binding.sessions && binding.sessions[provider];
 
-    if (cfg.autoSwitchPaperSession && boundUrl) {
-      const view = this._getOrCreateView(this.activeProvider);
-      if (view.webContents.getURL() !== boundUrl) {
-        view.webContents.loadURL(boundUrl);
-      }
-      return { switched: true, url: boundUrl };
+    const existingView = this.views.get(provider);
+    const existingUrl = existingView ? existingView.webContents.getURL() : '';
+
+    // Any specific conversation already open before switching to an unbound (or differently bound) paper
+    // belongs to prior context and must NEVER auto-bind to this paper automatically.
+    if (
+      existingUrl &&
+      isSpecificConversationUrl(provider, existingUrl) &&
+      normalizeComparableUrl(existingUrl) !== normalizeComparableUrl(boundUrl || '')
+    ) {
+      this._suppressUrlForPaper(paperId, provider, existingUrl);
     }
-    return { switched: false, boundUrl: boundUrl || null };
+
+    if (!cfg.autoSwitchPaperSession) {
+      return { switched: false, boundUrl: boundUrl || null };
+    }
+
+    if (boundUrl) {
+      const view = this._getOrCreateView(provider, { initialUrl: boundUrl });
+      if (normalizeComparableUrl(view.webContents.getURL()) !== normalizeComparableUrl(boundUrl)) {
+        this._loadUrlTracked(provider, view, boundUrl);
+      }
+      return { switched: true, mode: 'bound', url: boundUrl };
+    }
+
+    // Unbound paper with autoSwitchPaperSession=true -> ensure blank home conversation
+    const homeUrl = meta.homeUrl;
+    const view = this._getOrCreateView(provider, { initialUrl: homeUrl });
+    const currentUrl = view.webContents.getURL();
+    const alreadyOnBlankHome =
+      currentUrl &&
+      !isSpecificConversationUrl(provider, currentUrl) &&
+      normalizeComparableUrl(currentUrl) === normalizeComparableUrl(homeUrl);
+
+    if (!alreadyOnBlankHome) {
+      this._loadUrlTracked(provider, view, homeUrl);
+      return { switched: true, mode: 'blank', url: homeUrl };
+    }
+
+    return { switched: false, mode: 'blank-ready', boundUrl: null, url: homeUrl };
+  }
+
+  /**
+   * Explicitly bind the foreground view's current URL to `paperId` and lift any suppression on that URL.
+   */
+  bindCurrentUrlToPaper(paperId) {
+    const provider = this.activeProvider;
+    const url = this.getCurrentUrl();
+    this._clearSuppressedUrlForPaper(paperId, provider, url);
+    const binding = this.storage.bindSessionUrl(paperId, provider, url);
+    return {
+      binding,
+      allBindings: this.storage.getAllBindings(),
+      url,
+      provider,
+    };
+  }
+
+  /**
+   * Explicitly unbind `paperId` on the active provider and suppress the unbound URL (and current URL)
+   * so `did-start-loading` / title events / reloads on that old conversation never re-bind it.
+   */
+  unbindPaperSession(paperId) {
+    const provider = this.activeProvider;
+    const prevBinding = this.storage.getBinding(paperId);
+    const prevBoundUrl = prevBinding && prevBinding.sessions && prevBinding.sessions[provider];
+    const currentUrl = this.getCurrentUrl();
+
+    if (prevBoundUrl) {
+      this._suppressUrlForPaper(paperId, provider, prevBoundUrl);
+    }
+    if (currentUrl && isSpecificConversationUrl(provider, currentUrl)) {
+      this._suppressUrlForPaper(paperId, provider, currentUrl);
+    }
+
+    const binding = this.storage.bindSessionUrl(paperId, provider, null);
+    return {
+      binding,
+      allBindings: this.storage.getAllBindings(),
+      provider,
+    };
   }
 
   navigate(actionOrUrl) {
-    const view = this._getOrCreateView(this.activeProvider);
+    const provider = this.activeProvider;
+    const meta = this._getMeta(provider);
+    const view = this._getOrCreateView(provider);
     const wc = view.webContents;
+
     if (actionOrUrl === 'back') {
       if (wc.navigationHistory ? wc.navigationHistory.canGoBack() : wc.canGoBack()) wc.goBack();
     } else if (actionOrUrl === 'forward') {
@@ -381,109 +793,290 @@ class AiWebViewManager {
     } else if (actionOrUrl === 'reload') {
       wc.reload();
     } else if (actionOrUrl === 'home' || actionOrUrl === 'new-chat') {
-      wc.loadURL(AI_PROVIDERS[this.activeProvider].homeUrl);
-    } else if (typeof actionOrUrl === 'string' && /^https?:\/\//i.test(actionOrUrl)) {
-      wc.loadURL(actionOrUrl);
+      // Suppress current thread URL for current unbound paper during transition to new-chat
+      const curUrl = wc.getURL();
+      if (this.currentPaperId && isSpecificConversationUrl(provider, curUrl)) {
+        const b = this.storage.getBinding(this.currentPaperId);
+        if (!b.sessions || !b.sessions[provider]) {
+          this._suppressUrlForPaper(this.currentPaperId, provider, curUrl);
+        }
+      }
+      this._loadUrlTracked(provider, view, meta.homeUrl);
+    } else if (typeof actionOrUrl === 'string' && /^(https?:|file:|data:|scholardock-test:)/i.test(actionOrUrl)) {
+      this._loadUrlTracked(provider, view, actionOrUrl);
     }
     return { url: wc.getURL() };
   }
 
   getCurrentUrl() {
     const view = this.views.get(this.activeProvider);
-    return view ? view.webContents.getURL() : AI_PROVIDERS[this.activeProvider].homeUrl;
+    return view ? view.webContents.getURL() : this._getMeta(this.activeProvider).homeUrl;
+  }
+
+  _assertTargetContextMatches({ expectedPaperId, expectedProvider } = {}) {
+    if (expectedProvider && expectedProvider !== this.activeProvider) {
+      throw new Error('右侧 AI 服务标签已切换，已取消向旧页面粘贴');
+    }
+    if (expectedPaperId && this.currentPaperId && expectedPaperId !== this.currentPaperId) {
+      throw new Error('当前阅读文献已切换，已取消向旧文献会话粘贴');
+    }
   }
 
   /**
-   * Focus the prompt input element inside Gemini / ChatGPT / Claude without mutating its DOM state,
-   * so a subsequent native Chromium paste() lands directly at the user's cursor.
+   * Verify page readiness and focus a real, visible prompt input element inside the active AI webpage.
+   * Returns `{ found: false }` instead of ignoring missing input boxes!
    */
-  async _focusPromptInput(view) {
-    view.webContents.focus();
+  async _prepareAndFocusPromptInput(provider, expectedContext = {}) {
+    await this._waitForViewReady(provider, 8000);
+    this._assertTargetContextMatches(expectedContext);
+
+    const view = this._getOrCreateView(provider);
+    const wc = view.webContents;
+    if (wc.isDestroyed()) {
+      throw new Error('右侧 AI 视图已销毁');
+    }
+    const currentUrl = wc.getURL();
+    if (!currentUrl || currentUrl === 'about:blank' || currentUrl.startsWith('data:text/html')) {
+      throw new Error('右侧 AI 页面尚未就绪或连接异常，请等待页面加载完成后重试');
+    }
+
+    wc.focus();
+    let probe = null;
     try {
-      await view.webContents.executeJavaScript(
+      probe = await wc.executeJavaScript(
         `(() => {
-          const active = document.activeElement;
-          if (active && (active.tagName === 'TEXTAREA' || active.isContentEditable)) {
-            return true;
+          function isUsableInput(el) {
+            if (!el || el.disabled || el.readOnly) return false;
+            const style = window.getComputedStyle(el);
+            if (!style || style.display === 'none' || style.visibility === 'hidden') return false;
+            const rect = el.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0;
           }
-          const selectors = [
-            '#prompt-textarea',
-            'rich-textarea [contenteditable="true"]',
-            '.ql-editor[contenteditable="true"]',
-            'div.ProseMirror[contenteditable="true"]',
-            'div[contenteditable="true"][role="textbox"]',
-            'textarea'
-          ];
-          for (const sel of selectors) {
-            const el = document.querySelector(sel);
-            if (el && el.offsetParent !== null) {
-              el.focus();
-              if (el.isContentEditable) {
-                const selObj = window.getSelection();
-                const range = document.createRange();
-                range.selectNodeContents(el);
-                range.collapse(false);
-                selObj.removeAllRanges();
-                selObj.addRange(range);
+          function countAttachments() {
+            const q = document.querySelectorAll(
+              '[data-attachment], [data-testid*="attachment"], [data-testid*="file"], img[src^="blob:"], .attachment-chip, [aria-label*="Remove file"], [aria-label*="移除"]'
+            );
+            return q ? q.length : 0;
+          }
+          function readTextLen(el) {
+            if (!el) return 0;
+            const raw = el.tagName === 'TEXTAREA' || el.tagName === 'INPUT' ? el.value : el.innerText;
+            return String(raw || '').trim().length;
+          }
+
+          let target = null;
+          let matchedSelector = 'activeElement';
+          const active = document.activeElement;
+          if (active && (active.tagName === 'TEXTAREA' || active.isContentEditable) && isUsableInput(active)) {
+            target = active;
+          } else {
+            const selectors = [
+              '#prompt-textarea',
+              'rich-textarea [contenteditable="true"]',
+              '.ql-editor[contenteditable="true"]',
+              'div.ProseMirror[contenteditable="true"]',
+              'div[contenteditable="true"][role="textbox"]',
+              '[contenteditable="true"]',
+              'textarea'
+            ];
+            for (const sel of selectors) {
+              const candidate = document.querySelector(sel);
+              if (isUsableInput(candidate)) {
+                target = candidate;
+                matchedSelector = sel;
+                break;
               }
-              return true;
             }
           }
-          return false;
+
+          if (!target) {
+            return { found: false };
+          }
+
+          target.focus();
+          if (target.isContentEditable) {
+            const selObj = window.getSelection();
+            const range = document.createRange();
+            range.selectNodeContents(target);
+            range.collapse(false);
+            selObj.removeAllRanges();
+            selObj.addRange(range);
+          }
+
+          return {
+            found: true,
+            selector: matchedSelector,
+            tagName: target.tagName,
+            textLen: readTextLen(target),
+            attachmentCount: countAttachments(),
+          };
         })();`,
         true
       );
-    } catch (_) {}
-    await new Promise((r) => setTimeout(r, 45));
+    } catch (err) {
+      throw new Error(`无法访问右侧 AI 页面输入框: ${err.message || err}`);
+    }
+
+    if (!probe || !probe.found) {
+      throw new Error('未在右侧 AI 页面找到可用的对话输入框（请确认已登录并进入对话界面）');
+    }
+
+    await new Promise((r) => setTimeout(r, 35));
+    this._assertTargetContextMatches(expectedContext);
+    return { view, probe };
+  }
+
+  async _inspectPostPasteStatus(view, { expectAttachment = false, expectTextSnippet = '', beforeProbe }) {
+    await new Promise((r) => setTimeout(r, 95));
+    if (view.webContents.isDestroyed()) {
+      return { confirmed: false, status: 'paste_attempted' };
+    }
+    try {
+      const check = await view.webContents.executeJavaScript(
+        `(() => {
+          const active = document.activeElement;
+          let textVal = '';
+          if (active && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT')) {
+            textVal = active.value || '';
+          } else if (active && active.isContentEditable) {
+            textVal = active.innerText || '';
+          } else {
+            const fallback = document.querySelector('#prompt-textarea, [contenteditable="true"], textarea');
+            if (fallback) textVal = fallback.value || fallback.innerText || '';
+          }
+          const attNodes = document.querySelectorAll(
+            '[data-attachment], [data-testid*="attachment"], [data-testid*="file"], img[src^="blob:"], .attachment-chip, [aria-label*="Remove file"], [aria-label*="移除"]'
+          );
+          return {
+            textVal: String(textVal || ''),
+            textLen: String(textVal || '').trim().length,
+            attachmentCount: attNodes ? attNodes.length : 0,
+          };
+        })();`,
+        true
+      );
+      if (expectAttachment) {
+        const confirmed = check.attachmentCount > (beforeProbe ? beforeProbe.attachmentCount : 0);
+        return {
+          confirmed,
+          status: confirmed ? 'confirmed' : 'paste_attempted',
+        };
+      }
+      const snippet = String(expectTextSnippet || '').trim().slice(0, 18);
+      const confirmed =
+        check.textLen > (beforeProbe ? beforeProbe.textLen : 0) ||
+        Boolean(snippet && check.textVal.includes(snippet));
+      return {
+        confirmed,
+        status: confirmed ? 'confirmed' : 'paste_attempted',
+      };
+    } catch (_) {
+      return { confirmed: false, status: 'paste_attempted' };
+    }
   }
 
   /**
    * Paste formatted quote / prompt text natively into the active AI webpage input box.
    */
-  async pasteTextToAi(text) {
-    const view = this._getOrCreateView(this.activeProvider);
-    clipboard.writeText(String(text || ''));
-    await this._focusPromptInput(view);
+  async pasteTextToAi(text, options = {}) {
+    const provider = options.expectedProvider || this.activeProvider;
+    const expectedContext = {
+      expectedPaperId: options.expectedPaperId || this.currentPaperId,
+      expectedProvider: provider,
+    };
+    const { view, probe } = await this._prepareAndFocusPromptInput(provider, expectedContext);
+
+    const textStr = String(text || '');
+    clipboard.writeText(textStr);
     view.webContents.paste();
-    return { ok: true, provider: this.activeProvider };
+
+    const verify = await this._inspectPostPasteStatus(view, {
+      expectAttachment: false,
+      expectTextSnippet: textStr,
+      beforeProbe: probe,
+    });
+
+    return {
+      ok: true,
+      provider,
+      status: verify.status,
+      confirmed: verify.confirmed,
+    };
   }
 
   /**
-   * Paste a cropped high-DPI screenshot PNG natively into the active AI webpage attachment bar,
-   * optionally followed by a context caption on the clipboard or second paste.
+   * Paste a cropped high-DPI screenshot PNG natively into the active AI webpage attachment bar.
    */
-  async pasteImageToAi(dataUrl, captionText = '') {
-    const view = this._getOrCreateView(this.activeProvider);
+  async pasteImageToAi(dataUrl, captionText = '', options = {}) {
     const img = nativeImage.createFromDataURL(dataUrl);
     if (img.isEmpty()) {
       throw new Error('截图为空，无法粘贴到 AI 输入框');
     }
+
+    const provider = options.expectedProvider || this.activeProvider;
+    const expectedContext = {
+      expectedPaperId: options.expectedPaperId || this.currentPaperId,
+      expectedProvider: provider,
+    };
+    const { view, probe } = await this._prepareAndFocusPromptInput(provider, expectedContext);
+
     clipboard.writeImage(img);
-    await this._focusPromptInput(view);
     view.webContents.paste();
 
+    const imgVerify = await this._inspectPostPasteStatus(view, {
+      expectAttachment: true,
+      beforeProbe: probe,
+    });
+
     if (captionText) {
-      await new Promise((r) => setTimeout(r, 180));
+      await new Promise((r) => setTimeout(r, 120));
+      this._assertTargetContextMatches(expectedContext);
       clipboard.writeText(captionText);
       view.webContents.paste();
     }
-    return { ok: true, provider: this.activeProvider };
+
+    return {
+      ok: true,
+      provider,
+      status: imgVerify.status,
+      confirmed: imgVerify.confirmed,
+    };
   }
 
   /**
-   * Put the full PDF file onto the OS FileDropList clipboard (CF_HDROP on Windows) and natively paste it
-   * into the active Gemini / ChatGPT prompt box.
+   * Put the full PDF file onto the OS FileDropList clipboard (CF_HDROP on Windows) and natively paste it.
    */
-  async pastePdfFileToAi(pdfPath) {
-    const view = this._getOrCreateView(this.activeProvider);
+  async pastePdfFileToAi(pdfPath, options = {}) {
+    if (!pdfPath || !fs.existsSync(pdfPath)) {
+      throw new Error(`文件不存在: ${pdfPath}`);
+    }
+    const provider = options.expectedProvider || this.activeProvider;
+    const expectedContext = {
+      expectedPaperId: options.expectedPaperId || this.currentPaperId,
+      expectedProvider: provider,
+    };
+    const { view, probe } = await this._prepareAndFocusPromptInput(provider, expectedContext);
+
     const clipRes = writeFileToSystemClipboard(pdfPath);
-    await this._focusPromptInput(view);
     view.webContents.paste();
-    return { ok: true, provider: this.activeProvider, method: clipRes.method };
+
+    const verify = await this._inspectPostPasteStatus(view, {
+      expectAttachment: true,
+      beforeProbe: probe,
+    });
+
+    return {
+      ok: true,
+      provider,
+      method: clipRes.method,
+      status: verify.status,
+      confirmed: verify.confirmed,
+    };
   }
 
   destroy() {
-    for (const [, v] of this.views.entries()) {
+    for (const [provider, v] of this.views.entries()) {
+      this._markTransitionSettled(provider);
       try {
         if (this.mainWindow && !this.mainWindow.isDestroyed()) {
           this.mainWindow.contentView.removeChildView(v);
@@ -505,4 +1098,6 @@ module.exports = {
   isSpecificConversationUrl,
   isAuthOrSameAppPopup,
   buildCleanChromeUserAgent,
+  buildValidPdfDragIconBuffer,
+  getPdfDragIcon,
 };
