@@ -21,7 +21,13 @@ export function createPdfScheduler({
   attachRegionCropListeners,
   onActivePage,
   onPageRendered,
+  previewCache,
+  previewOrder,
 }) {
+  const initialPreviewCache = previewCache instanceof Map ? new Map(previewCache) : new Map();
+  const initialPreviewOrder = Array.isArray(previewOrder)
+    ? previewOrder.filter((page) => initialPreviewCache.has(page))
+    : [...initialPreviewCache.keys()];
   const genState = {
     paperId: paper.id,
     openReqId,
@@ -36,8 +42,8 @@ export function createPdfScheduler({
     visiblePages: new Map(),
     preloadPages: new Set(),
     liveCanvases: new Map(),
-    previewCache: new Map(),
-    previewOrder: [],
+    previewCache: initialPreviewCache,
+    previewOrder: initialPreviewOrder,
     thumbnailRefs: new Map(),
     schedulerTimer: null,
     destroyed: false,
@@ -92,6 +98,19 @@ export function createPdfScheduler({
       if (!candidates.length) break;
       releaseCanvas(candidates[0]);
     }
+  }
+
+  function attachPreviewImage(slot, preview) {
+    let image = slot.querySelector('.pdf-page-preview');
+    if (!image) {
+      image = document.createElement('img');
+      image.className = 'pdf-page-preview';
+      image.alt = 'PDF 页面预览';
+      image.draggable = false;
+      slot.insertBefore(image, slot.firstChild);
+    }
+    image.src = preview;
+    return image;
   }
 
   function setPreview(pageNum, canvas, slot) {
@@ -369,6 +388,7 @@ export function createPdfScheduler({
   }
 
   function build() {
+    el.pdfPagesList.replaceChildren();
     for (let pageNum = 1; pageNum <= state.totalPages; pageNum++) {
       const slot = document.createElement('div');
       slot.className = 'pdf-page-slot';
@@ -381,9 +401,14 @@ export function createPdfScheduler({
         slot.style.height = Math.floor(initialViewport.height) + 'px';
       }
       slot.style.setProperty('--scale-factor', String(genState.scale || 1.25));
-      const skeleton = document.createElement('div');
-      skeleton.className = 'pdf-page-skeleton';
-      slot.appendChild(skeleton);
+      const cachedPreview = genState.previewCache.get(pageNum);
+      if (cachedPreview) {
+        attachPreviewImage(slot, cachedPreview);
+      } else {
+        const skeleton = document.createElement('div');
+        skeleton.className = 'pdf-page-skeleton';
+        slot.appendChild(skeleton);
+      }
       const badge = document.createElement('span');
       badge.className = 'pdf-page-badge';
       badge.textContent = 'P.' + pageNum;

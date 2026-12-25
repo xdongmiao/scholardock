@@ -230,6 +230,7 @@ function setViewMode(mode) {
   const navWidth = state.viewMode === 'reader' && state.readerNavOpen ? Number(state.desiredReaderNavWidth) || Number(state.config.readerNavWidth) || 240 : 0;
   document.documentElement.style.setProperty('--reader-nav-width', navWidth + 'px');
   document.body.classList.toggle('reader-nav-collapsed', state.viewMode !== 'reader' || !state.readerNavOpen);
+  el.btnToggleNav?.classList.toggle('active', state.viewMode === 'reader' && state.readerNavOpen);
   clampLayoutToWindow?.();
   api.setAiVisible(state.viewMode === 'reader');
   renderTopTabs();
@@ -301,6 +302,8 @@ const { setupSplitters, syncAiBounds, applySavedLayout, clampLayoutToWindow } = 
   rerenderAllPdfPages: reader.rerenderAllPdfPages,
   toggleReaderNav: reader.toggleReaderNav,
 });
+window.__scholarDockClampLayout = clampLayoutToWindow;
+window.__scholarDockSyncAiBounds = syncAiBounds;
 setupSettings({ ...ui, notes, syncAiBounds, syncAiSendControlsEnabled, setCropMode, refreshLibrary });
 
 // ==================== NOTES DRAWER & BIDIRECTIONAL PAGE LINKS ====================
@@ -373,6 +376,7 @@ window.__scholarDockDebug = {
       ...(gen?.stats || {}),
       liveCanvases: gen?.liveCanvases?.size || 0,
       renderedPages: gen?.renderedPages?.size || 0,
+      previewCache: gen?.previewCache?.size || 0,
       renderingPages: gen?.renderingPages?.size || 0,
       pendingPages: gen?.pendingPages?.size || 0,
     };

@@ -139,7 +139,9 @@ export function setupLayout({ state, api, el, hideSelectionToolbar, rerenderAllP
     bindDrag(
       el.splitterRight,
       (ev) => {
-        const currentLeftW = el.leftPane.getBoundingClientRect().width;
+        const currentLeftW = state.viewMode === 'reader'
+          ? (state.readerNavOpen ? el.readerNavPane.getBoundingClientRect().width : 0)
+          : el.leftPane.getBoundingClientRect().width;
         const maxRightAllowed = Math.min(
           MAX_RIGHT_PANE_WIDTH,
           Math.max(

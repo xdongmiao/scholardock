@@ -143,6 +143,30 @@ async function run() {
   assert.ok(stats.liveCanvases <= 18);
   assert.ok(stats.canvasResets >= 1);
   assert.notEqual(await runJs("getComputedStyle(document.querySelector('[data-page=\"145\"]')).backgroundColor"), 'rgb(0, 0, 0)');
+  const previewCacheBeforeZoom = stats.previewCache;
+  assert.ok(previewCacheBeforeZoom > 0);
+  await runJs("(() => { const select = document.querySelector('#zoom-select'); select.value = '1.5'; select.dispatchEvent(new Event('change', { bubbles: true })); })()");
+  await until(() => runJs('window.__scholarDockDebug.getState().scaleMode === "1.5" && document.querySelectorAll(".pdf-page-slot").length === 150'), 'zoom rebuild without duplicate slots', 45000);
+  await until(() => runJs('window.__scholarDockDebug.getPdfRenderStats().previewCache >= ' + previewCacheBeforeZoom), 'preview cache reuse after zoom', 45000);
+  assert.equal(await runJs('document.querySelectorAll(".pdf-page-slot").length'), 150);
+  assert.ok((await runJs('window.__scholarDockDebug.getPdfRenderStats().previewCache')) >= previewCacheBeforeZoom);
+
+  await runJs('window.__scholarDockDebug.scrollToPage(85, false, { persist: false });');
+  await until(() => runJs('[...document.querySelectorAll(".outline-item.active")].some((node) => node.textContent.trim() === "Methods")'), 'Methods chapter highlight');
+  const activeChapter = await runJs('[...document.querySelectorAll(".outline-item.active")].map((node) => node.textContent.trim())');
+  assert.deepEqual(activeChapter, ['Methods']);
+
+  await runJs("(() => { const input = document.querySelector('#outline-search-input'); input.value = 'Results'; input.dispatchEvent(new Event('input', { bubbles: true })); })()");
+  await until(() => runJs('[...document.querySelectorAll(".outline-item")].some((node) => node.textContent.trim() === "Results" && !node.closest(".outline-row").classList.contains("hidden"))'), 'Results outline search');
+  const searchSnapshot = await runJs('(() => [...document.querySelectorAll(".outline-row")].map((row) => ({ text: row.querySelector(".outline-item")?.textContent.trim(), hidden: row.classList.contains("hidden") })) )()');
+  const introRow = searchSnapshot.find((row) => row.text === 'Introduction');
+  const methodsRow = searchSnapshot.find((row) => row.text === 'Methods');
+  const resultsRow = searchSnapshot.find((row) => row.text === 'Results');
+  assert.equal(introRow.hidden, true);
+  assert.equal(methodsRow.hidden, false);
+  assert.equal(resultsRow.hidden, false);
+  assert.equal(await runJs('document.querySelector(".outline-children").classList.contains("collapsed")'), false);
+  await runJs("(() => { const input = document.querySelector('#outline-search-input'); input.value = ''; input.dispatchEvent(new Event('input', { bubbles: true })); })()");
   passed.push('scheduler');
 
   const paperB = { id: 'local:SECOND-130', source: 'local', key: 'SECOND-130', title: '第二篇文献', pdfPath, pdfExists: true };
@@ -151,13 +175,18 @@ async function run() {
   assert.equal(await runJs('document.querySelectorAll("#reader-tabs-list .reader-tab").length'), 2);
   await runJs('document.querySelector("#tab-workspace").click()');
   assert.equal(await runJs('document.body.classList.contains("workspace-mode")'), true);
+  assert.equal(await runJs('getComputedStyle(document.querySelector("#left-pane")).display'), "grid");
+  await runJs('document.querySelector("#collection-tree .collection-item").click()');
+  assert.equal(await runJs('document.querySelector("#tab-workspace").textContent'), "📁 全部文献");
   assert.equal(await runJs('getComputedStyle(document.querySelector("#right-pane")).display === "none"'), true);
   await runJs('document.querySelector("#reader-tabs-list .reader-tab").click()');
   await until(() => runJs('document.body.classList.contains("reader-mode")'), 'reader tab activation');
   await runJs('document.querySelector("#btn-toggle-nav").click()');
   assert.equal(await runJs('document.body.classList.contains("reader-nav-collapsed")'), true);
+  assert.equal(await runJs('document.querySelector("#btn-toggle-nav").classList.contains("active")'), false);
   await runJs('document.querySelector("#btn-toggle-nav").click()');
   assert.equal(await runJs('document.body.classList.contains("reader-nav-collapsed")'), false);
+  assert.equal(await runJs('document.querySelector("#btn-toggle-nav").classList.contains("active")'), true);
   await runJs('window.__scholarDockDebug.closePaperTab("local:SECOND-130")');
   await runJs('window.__scholarDockDebug.closePaperTab("local:LONG-130")');
   await until(() => runJs('document.body.classList.contains("workspace-mode")'), 'workspace after closing tabs');

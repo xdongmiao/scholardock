@@ -89,6 +89,7 @@ export function setupLibrary({ state, api, el, showToast, selectAndOpenPaper }) 
         el.paperListTitle.textContent = entry.label.replace(/^[^\s]+\s/, '');
         renderCollections();
         renderPaperList();
+        window.__scholarDockRenderTopTabs?.();
       });
       el.collectionTree.appendChild(li);
     }

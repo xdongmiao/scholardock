@@ -1293,3 +1293,34 @@ body.reader-mode #center-pane {
   color: #bfdbfe;
   cursor: pointer;
 }
+body.workspace-mode #left-pane {
+  display: grid;
+  grid-template-columns: minmax(220px, 240px) minmax(0, 1fr);
+  grid-template-rows: auto auto auto minmax(0, 1fr);
+  min-width: 0;
+  overflow: hidden;
+}
+body.workspace-mode #left-pane > .brand-header,
+body.workspace-mode #left-pane > .left-toolbar,
+body.workspace-mode #left-pane > .wal-warning-banner {
+  grid-column: 1 / -1;
+}
+body.workspace-mode #left-pane > .collections-section {
+  grid-column: 1;
+  grid-row: 4;
+  max-height: none;
+  min-height: 0;
+  overflow-y: auto;
+  border-right: 1px solid var(--border);
+  border-bottom: 0;
+}
+body.workspace-mode #left-pane > .papers-section {
+  grid-column: 2;
+  grid-row: 4;
+  min-width: 0;
+  min-height: 0;
+  border-left: 1px solid rgba(41, 53, 72, 0.45);
+}
+body.workspace-mode #left-pane > .papers-section .section-caption {
+  padding-left: 16px;
+}

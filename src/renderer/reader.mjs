@@ -372,7 +372,8 @@ export function setupReader({
   async function buildPdfPageSlots(
     paper = state.activePaper,
     openReqId = state.paperOpenSeq,
-    renderGen = state.pdfRenderGen
+    renderGen = state.pdfRenderGen,
+    reusePreview = null
   ) {
     const doc = state.pdfDoc;
     if (!doc || !paper) return null;
@@ -405,6 +406,8 @@ export function setupReader({
           state.currentRenderState.outlineFallbackTimer = setTimeout(() => { void renderOutline(); }, 80);
         }
       },
+      previewCache: reusePreview?.cache,
+      previewOrder: reusePreview?.order,
     });
     const genState = scheduler.genState;
     genState.scheduler = scheduler;
@@ -437,6 +440,10 @@ export function setupReader({
   async function rerenderAllPdfPages() {
     if (!state.pdfDoc || !state.activePaper) return;
     const keepPage = state.currentPage;
+    const reusePreview = state.currentRenderState ? {
+      cache: state.currentRenderState.previewCache,
+      order: state.currentRenderState.previewOrder,
+    } : null;
     const openReqId = state.paperOpenSeq;
 
     if (state.pageObserver) {
@@ -450,7 +457,7 @@ export function setupReader({
     if (state.currentRenderState?.scheduler) state.currentRenderState.scheduler.cancelAll();
 
     const renderGen = ++state.pdfRenderGen;
-    await buildPdfPageSlots(state.activePaper, openReqId, renderGen);
+    await buildPdfPageSlots(state.activePaper, openReqId, renderGen, reusePreview);
     if (openReqId !== state.paperOpenSeq || renderGen !== state.pdfRenderGen) return;
 
     scrollToPage(keepPage, false, { persist: false });
@@ -464,6 +471,7 @@ export function setupReader({
       if (state.currentRenderState?.scheduler?.focusPage) state.currentRenderState.scheduler.focusPage(clamped);
       slot.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'start' });
       state.currentPage = clamped;
+      updateNavActivePage(clamped);
       el.pageJumpInput.value = String(clamped);
       if (persist && state.activePaper) {
         persistReadingProgress({
@@ -476,10 +484,22 @@ export function setupReader({
   }
 
   function updateNavActivePage(page) {
-    for (const node of document.querySelectorAll('.outline-item, .thumbnail-item')) {
-      node.classList.toggle('active', Number(node.dataset.page) === Number(page));
+    const currentPage = Number(page) || 1;
+    const outlineItems = [...document.querySelectorAll('.outline-item')];
+    const validOutlineItems = outlineItems.filter((node) => {
+      const entryPage = Number(node.dataset.page);
+      return Number.isFinite(entryPage) && entryPage > 0;
+    });
+    let activeOutline = validOutlineItems[0] || null;
+    for (const node of validOutlineItems) {
+      if (Number(node.dataset.page) <= currentPage) activeOutline = node;
+    }
+    for (const node of outlineItems) node.classList.toggle('active', node === activeOutline);
+    for (const node of document.querySelectorAll('.thumbnail-item')) {
+      node.classList.toggle('active', Number(node.dataset.page) === currentPage);
     }
   }
+
 
   async function resolveOutlinePage(destination) {
     try {
@@ -624,9 +644,57 @@ export function setupReader({
     el.readerThumbnailsPanel.classList.toggle('hidden', state.readerNavView !== 'thumbnails');
   }
 
+  function filterOutlineTree(query) {
+    const list = el.readerOutlinePanel.querySelector('.outline-list');
+    if (!list) return;
+    const normalized = String(query || '').trim().toLowerCase();
+    const childrenLists = [...list.querySelectorAll('.outline-children')];
+    if (!normalized) {
+      for (const row of list.querySelectorAll('.outline-row')) row.classList.remove('hidden');
+      for (const children of childrenLists) {
+        children.classList.remove('hidden');
+        if (children.dataset.preSearchCollapsed === '1') children.classList.add('collapsed');
+        else if (children.dataset.preSearchCollapsed === '0') children.classList.remove('collapsed');
+        delete children.dataset.preSearchCollapsed;
+        delete children.dataset.searchExpanded;
+      }
+      return;
+    }
+
+    const filterList = (parent) => {
+      let anyMatch = false;
+      const rows = [...parent.children].filter((node) => node.classList.contains('outline-row'));
+      for (const row of rows) {
+        const item = row.querySelector(':scope > .outline-item');
+        const ownMatch = Boolean(item && item.textContent.toLowerCase().includes(normalized));
+        const sibling = row.nextElementSibling;
+        const childList = sibling?.classList.contains('outline-children') ? sibling : null;
+        const childMatch = childList ? filterList(childList) : false;
+        const visible = ownMatch || childMatch;
+        row.classList.toggle('hidden', !visible);
+        if (childList) {
+          if (!childList.dataset.preSearchCollapsed) {
+            childList.dataset.preSearchCollapsed = childList.classList.contains('collapsed') ? '1' : '0';
+          }
+          childList.classList.toggle('hidden', !childMatch);
+          if (childMatch) {
+            childList.classList.remove('collapsed');
+            childList.dataset.searchExpanded = '1';
+          }
+        }
+        anyMatch = anyMatch || visible;
+      }
+      return anyMatch;
+    };
+    filterList(list);
+  }
+
   function toggleReaderNav(force) {
     state.readerNavOpen = typeof force === 'boolean' ? force : !state.readerNavOpen;
     document.body.classList.toggle('reader-nav-collapsed', !state.readerNavOpen);
+    el.btnToggleNav.classList.toggle('active', state.readerNavOpen);
+    window.__scholarDockClampLayout?.();
+    requestAnimationFrame(() => window.__scholarDockSyncAiBounds?.());
     document.documentElement.style.setProperty('--reader-nav-width', (state.readerNavOpen ? (Number(state.desiredReaderNavWidth) || Number(state.config.readerNavWidth) || 240) : 0) + 'px');
     const readerNavWidth = Number(state.desiredReaderNavWidth) || Number(state.config.readerNavWidth) || 240;
     state.desiredReaderNavWidth = readerNavWidth;
@@ -926,10 +994,7 @@ export function setupReader({
   el.btnCropMode.addEventListener('click', () => setCropMode(!state.cropMode));
   el.btnNavOutline.addEventListener('click', () => setReaderNavView('outline'));
   el.btnNavThumbnails.addEventListener('click', () => setReaderNavView('thumbnails'));
-  el.outlineSearchInput.addEventListener('input', () => {
-    const query = el.outlineSearchInput.value.trim().toLowerCase();
-    for (const item of el.readerOutlinePanel.querySelectorAll('.outline-item')) item.classList.toggle('hidden', query && !item.textContent.toLowerCase().includes(query));
-  });
+  el.outlineSearchInput.addEventListener('input', () => filterOutlineTree(el.outlineSearchInput.value));
   el.btnToggleNav.addEventListener('click', () => toggleReaderNav());
   window.addEventListener('keydown', (event) => {
     if (event.ctrlKey && event.key.toLowerCase() === 'b' && !event.altKey) { event.preventDefault(); toggleReaderNav(); }
