@@ -25,6 +25,7 @@ async function buildWindowsPortable() {
       /^\/dist($|\/)/,
       /^\/test($|\/)/,
       /^\/scripts($|\/)/,
+      /^\/check-.*\.cjs$/i,
       /\.map$/i,
       /node_modules\/sql\.js\/dist\/(?!sql-wasm-inline\.js$)/i,
       /node_modules\/pdfjs-dist\/build\/pdf\.(?!min\.mjs$|worker\.min\.mjs$)/i,

@@ -1427,36 +1427,10 @@ class AiWebViewManager {
     }
   }
 
-  async _prepareAndFocusPromptInput(provider, expectedContext = {}) {
-    const callContext = {
-      ...expectedContext,
-      expectedEpoch:
-        expectedContext.expectedEpoch !== undefined
-          ? expectedContext.expectedEpoch
-          : this.paperContextEpoch,
-    };
-
-    await this._waitForViewReady(provider, 8000);
-    this._assertTargetContextMatches(callContext);
-
-    const view = this._getOrCreateView(provider);
-    const st = this._ensureViewState(provider);
-    const wc = view.webContents;
-    if (wc.isDestroyed()) {
+  async _focusAndProbePromptInput(wc) {
+    if (!wc || wc.isDestroyed()) {
       throw new Error('右侧 AI 视图已销毁');
     }
-    if (st.isTransitioning || wc.isLoading()) {
-      throw new Error('右侧目标对话仍在加载中，请等待页面就绪后重试');
-    }
-    this._assertLivePageMatchesPaperBinding(provider, view);
-    if (
-      this.currentPaperId &&
-      (st.confirmedContextEpoch !== this.paperContextEpoch ||
-        st.confirmedPaperId !== this.currentPaperId)
-    ) {
-      throw new Error('右侧目标文献对话上下文尚未确认就绪，请稍候重试');
-    }
-
     wc.focus();
     let probe = null;
     try {
@@ -1537,11 +1511,86 @@ class AiWebViewManager {
     if (!probe || !probe.found) {
       throw new Error('未在右侧 AI 页面找到可用的对话输入框（请确认已登录并进入对话界面）');
     }
+    return probe;
+  }
+
+  _assertSamePasteTargetAsInitial(provider, view, initialUrl, callContext) {
+    this._assertTargetContextMatches(callContext);
+    const st = this._ensureViewState(provider);
+    const wc = view.webContents;
+    if (wc.isDestroyed()) {
+      throw new Error('右侧 AI 视图已销毁');
+    }
+    if (st.isTransitioning || wc.isLoading()) {
+      throw new Error('右侧页面在粘贴中途正在加载或跳转，已停止粘贴附加说明');
+    }
+
+    const liveUrl = wc.getURL();
+    const initId = extractConversationIdentity(provider, initialUrl, this.providers);
+    const liveId = extractConversationIdentity(provider, liveUrl, this.providers);
+    if (!liveId.trustedOrigin || liveId.isAuthPage) {
+      throw new Error('右侧页面已离开有效对话界面，已停止粘贴附加说明');
+    }
+
+    // Enforce identical conversation target across Phase 1 (image) and Phase 2 (caption)
+    // for BOTH bound papers (`initId.threadId` set) AND unbound papers (`initId.threadId === null`)!
+    if (initId.threadId) {
+      if (liveId.threadId !== initId.threadId) {
+        throw new Error('右侧对话线程在图片粘贴后发生切换，已停止向新对话粘贴说明文字');
+      }
+    } else if (
+      liveId.threadId !== null ||
+      String(liveId.origin || '').toLowerCase() !== String(initId.origin || '').toLowerCase()
+    ) {
+      throw new Error('右侧空白对话页面在图片粘贴后跳转至其他会话，已停止粘贴说明文字');
+    }
+
+    this._assertLivePageMatchesPaperBinding(provider, view);
+    if (
+      this.currentPaperId &&
+      (st.confirmedContextEpoch !== this.paperContextEpoch ||
+        st.confirmedPaperId !== this.currentPaperId)
+    ) {
+      throw new Error('右侧目标文献对话上下文已失效，已停止粘贴附加说明');
+    }
+  }
+
+  async _prepareAndFocusPromptInput(provider, expectedContext = {}) {
+    const callContext = {
+      ...expectedContext,
+      expectedEpoch:
+        expectedContext.expectedEpoch !== undefined
+          ? expectedContext.expectedEpoch
+          : this.paperContextEpoch,
+    };
+
+    await this._waitForViewReady(provider, 8000);
+    this._assertTargetContextMatches(callContext);
+
+    const view = this._getOrCreateView(provider);
+    const st = this._ensureViewState(provider);
+    const wc = view.webContents;
+    if (wc.isDestroyed()) {
+      throw new Error('右侧 AI 视图已销毁');
+    }
+    if (st.isTransitioning || wc.isLoading()) {
+      throw new Error('右侧目标对话仍在加载中，请等待页面就绪后重试');
+    }
+    this._assertLivePageMatchesPaperBinding(provider, view);
+    if (
+      this.currentPaperId &&
+      (st.confirmedContextEpoch !== this.paperContextEpoch ||
+        st.confirmedPaperId !== this.currentPaperId)
+    ) {
+      throw new Error('右侧目标文献对话上下文尚未确认就绪，请稍候重试');
+    }
+
+    const initialUrl = wc.getURL();
+    const probe = await this._focusAndProbePromptInput(wc);
 
     await new Promise((r) => setTimeout(r, 35));
-    this._assertTargetContextMatches(callContext);
-    this._assertLivePageMatchesPaperBinding(provider, view);
-    return { view, probe, callContext };
+    this._assertSamePasteTargetAsInitial(provider, view, initialUrl, callContext);
+    return { view, probe, callContext, initialUrl };
   }
 
   async _inspectPostPasteStatus(view, { expectAttachment = false, expectTextSnippet = '', beforeProbe }) {
@@ -1632,7 +1681,7 @@ class AiWebViewManager {
       expectedProvider: provider,
       expectedEpoch: this.paperContextEpoch,
     };
-    const { view, probe, callContext } = await this._prepareAndFocusPromptInput(
+    const { view, probe, callContext, initialUrl } = await this._prepareAndFocusPromptInput(
       provider,
       expectedContext
     );
@@ -1647,13 +1696,31 @@ class AiWebViewManager {
 
     if (captionText) {
       await new Promise((r) => setTimeout(r, this.captionDelayMs));
-      this._assertTargetContextMatches(callContext);
+      try {
+        // Re-verify live URL, original thread/blank target, loading state, AND usable input box BEFORE touching clipboard for caption!
+        this._assertSamePasteTargetAsInitial(provider, view, initialUrl, callContext);
+        await this._focusAndProbePromptInput(view.webContents);
+        this._assertSamePasteTargetAsInitial(provider, view, initialUrl, callContext);
+      } catch (captionErr) {
+        return {
+          ok: true,
+          partial: true,
+          captionSkipped: true,
+          captionError: captionErr.message || String(captionErr),
+          provider,
+          status: 'partial_image_only',
+          confirmed: imgVerify.confirmed,
+        };
+      }
       this.clipboardAdapter.writeText(captionText);
       await this.clipboardAdapter.pasteToWebContents(view.webContents);
     }
 
     return {
       ok: true,
+      partial: false,
+      captionSkipped: false,
+      captionError: null,
       provider,
       status: imgVerify.status,
       confirmed: imgVerify.confirmed,

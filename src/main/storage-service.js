@@ -53,47 +53,129 @@ function compareFileNames(a, b) {
   return process.platform === 'win32' ? s1.toLowerCase() === s2.toLowerCase() : s1 === s2;
 }
 
+const DEFAULT_FRONT_MATTER_MAX_BYTES = 65536;
+
+function parseYamlIdentityBlock(yamlBlock) {
+  if (!yamlBlock) {
+    return { paperId: '', title: '', doi: '' };
+  }
+  const parseField = (fieldName) => {
+    const re = new RegExp(`^${fieldName}:\\s*(.+)$`, 'm');
+    const m = yamlBlock.match(re);
+    if (!m) return '';
+    let val = m[1].trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    ) {
+      val = val.slice(1, -1).replace(/\\"/g, '"');
+    }
+    return val.trim();
+  };
+  return {
+    paperId: parseField('paper_id'),
+    title: parseField('title'),
+    doi: parseField('doi'),
+  };
+}
+
 /**
- * Fast 1KB header reader to extract YAML front matter identity (`paper_id`, `title`, `doi`)
- * without loading entire large Markdown files.
+ * Explicit 5-state YAML front-matter reader (`no-front-matter`, `parsed`, `truncated-eof`, `exceeded-limit`, `read-error`).
+ * Reads 4 KB initially and expands up to `maxBytes` (64 KB default) when a front-matter fence is open,
+ * while still extracting complete newline-terminated `paper_id` fields on truncated or over-limit headers.
  */
-function readMarkdownFrontMatterIdentity(filePath) {
+function readMarkdownFrontMatterIdentity(filePath, { maxBytes = DEFAULT_FRONT_MATTER_MAX_BYTES } = {}) {
   let fd = null;
   try {
     fd = fs.openSync(filePath, 'r');
-    const buf = Buffer.alloc(1024);
-    const bytesRead = fs.readSync(fd, buf, 0, 1024, 0);
-    if (bytesRead <= 0) return { hasFrontMatter: false, paperId: '', title: '', doi: '' };
-    const head = buf.subarray(0, bytesRead).toString('utf8').replace(/^\uFEFF/, '');
-    if (!/^---\r?\n/.test(head)) {
-      return { hasFrontMatter: false, paperId: '', title: '', doi: '' };
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      return {
+        status: 'read-error',
+        hasFrontMatter: false,
+        paperId: '',
+        title: '',
+        doi: '',
+        error: 'not-a-regular-file',
+      };
     }
-    const endMatch = head.slice(4).match(/\r?\n---(?:\r?\n|$)/);
-    if (!endMatch) {
-      return { hasFrontMatter: false, paperId: '', title: '', doi: '' };
+    const fileSize = stat.size;
+    if (fileSize <= 0) {
+      return { status: 'no-front-matter', hasFrontMatter: false, paperId: '', title: '', doi: '' };
     }
-    const yamlBlock = head.slice(4, 4 + endMatch.index);
-    const parseField = (fieldName) => {
-      const re = new RegExp(`^${fieldName}:\\s*(.+)$`, 'm');
-      const m = yamlBlock.match(re);
-      if (!m) return '';
-      let val = m[1].trim();
-      if (
-        (val.startsWith('"') && val.endsWith('"')) ||
-        (val.startsWith("'") && val.endsWith("'"))
-      ) {
-        val = val.slice(1, -1).replace(/\\"/g, '"');
-      }
-      return val.trim();
-    };
+
+    const firstLen = Math.min(fileSize, Math.min(4096, maxBytes));
+    let buf = Buffer.alloc(firstLen);
+    let totalRead = fs.readSync(fd, buf, 0, firstLen, 0);
+    if (totalRead <= 0) {
+      return { status: 'no-front-matter', hasFrontMatter: false, paperId: '', title: '', doi: '' };
+    }
+
+    let head = buf.subarray(0, totalRead).toString('utf8').replace(/^\uFEFF/, '');
+    if (/^---[ \t]*$/.test(head) && totalRead >= fileSize) {
+      return { status: 'truncated-eof', hasFrontMatter: true, paperId: '', title: '', doi: '' };
+    }
+    const openMatch = head.match(/^---[ \t]*\r?\n/);
+    if (!openMatch) {
+      return { status: 'no-front-matter', hasFrontMatter: false, paperId: '', title: '', doi: '' };
+    }
+
+    const findCloseFence = (textAfterOpen, reachedEof) =>
+      reachedEof
+        ? textAfterOpen.match(/(?:^|\r?\n)---[ \t]*(?:\r?\n|$)/)
+        : textAfterOpen.match(/(?:^|\r?\n)---[ \t]*\r?\n/);
+
+    let afterOpen = head.slice(openMatch[0].length);
+    let reachedEof = totalRead >= fileSize;
+    let endMatch = findCloseFence(afterOpen, reachedEof);
+
+    if (!endMatch && !reachedEof && totalRead < maxBytes) {
+      const targetLen = Math.min(fileSize, maxBytes);
+      const larger = Buffer.alloc(targetLen);
+      buf.copy(larger, 0, 0, totalRead);
+      const extra = fs.readSync(fd, larger, totalRead, targetLen - totalRead, totalRead);
+      totalRead += Math.max(0, extra);
+      buf = larger;
+      head = buf.subarray(0, totalRead).toString('utf8').replace(/^\uFEFF/, '');
+      afterOpen = head.slice(openMatch[0].length);
+      reachedEof = totalRead >= fileSize;
+      endMatch = findCloseFence(afterOpen, reachedEof);
+    }
+
+    if (endMatch) {
+      const yamlBlock = afterOpen.slice(0, endMatch.index);
+      return {
+        status: 'parsed',
+        hasFrontMatter: true,
+        ...parseYamlIdentityBlock(yamlBlock),
+      };
+    }
+
+    if (reachedEof) {
+      return {
+        status: 'truncated-eof',
+        hasFrontMatter: true,
+        ...parseYamlIdentityBlock(afterOpen),
+      };
+    }
+
+    // Header exceeded `maxBytes` without closing `---`: only parse complete `\n`-terminated lines
+    const lastNl = afterOpen.lastIndexOf('\n');
+    const completePrefix = lastNl >= 0 ? afterOpen.slice(0, lastNl) : '';
     return {
+      status: 'exceeded-limit',
       hasFrontMatter: true,
-      paperId: parseField('paper_id'),
-      title: parseField('title'),
-      doi: parseField('doi'),
+      ...parseYamlIdentityBlock(completePrefix),
     };
-  } catch (_) {
-    return { hasFrontMatter: false, paperId: '', title: '', doi: '' };
+  } catch (err) {
+    return {
+      status: 'read-error',
+      hasFrontMatter: false,
+      paperId: '',
+      title: '',
+      doi: '',
+      error: err.message || String(err),
+    };
   } finally {
     if (fd !== null) {
       try {
@@ -101,6 +183,34 @@ function readMarkdownFrontMatterIdentity(filePath) {
       } catch (_) {}
     }
   }
+}
+
+/**
+ * Classify file ownership against `(targetPaperId, legacyId)`:
+ * - `'owned'`: verified `paper_id` matches `targetPaperId` or `legacyId` on a valid/complete line.
+ * - `'conflict'`: explicit `paper_id` belongs to a DIFFERENT paper (hard veto!).
+ * - `'indeterminate'`: read error, truncated unclosed header, or header exceeded limit with no matching `paper_id`
+ *   (must preserve original file untouched and create/use a separate note file!).
+ * - `'headerless'`: cleanly read file with either no front matter or a closed front matter containing no `paper_id`.
+ */
+function classifyFrontMatterOwnership(fm, targetPaperId, legacyId = '') {
+  if (!fm || fm.status === 'read-error') {
+    return 'indeterminate';
+  }
+  const matchesSelf =
+    Boolean(fm.paperId) &&
+    (fm.paperId === targetPaperId || (Boolean(legacyId) && fm.paperId === legacyId));
+
+  if (fm.paperId && !matchesSelf) {
+    return 'conflict';
+  }
+  if (matchesSelf) {
+    return fm.status === 'truncated-eof' ? 'indeterminate' : 'owned';
+  }
+  if (fm.status === 'no-front-matter' || fm.status === 'parsed') {
+    return 'headerless';
+  }
+  return 'indeterminate';
 }
 
 class StorageService {
@@ -405,13 +515,17 @@ class StorageService {
 
     const legacyId = paper && paper.key ? `zotero:${paper.key}` : '';
     const fm = readMarkdownFrontMatterIdentity(candPath);
+    const verdict = classifyFrontMatterOwnership(fm, targetPaperId, legacyId);
 
-    // 1. Explicit front-matter paper_id check: hard veto if it belongs to ANY other paper!
-    if (fm.paperId) {
-      return fm.paperId === targetPaperId || (Boolean(legacyId) && fm.paperId === legacyId);
+    // 1. Hard veto on explicit paper_id conflict OR indeterminate (truncated / over-limit / unreadable) header!
+    if (verdict === 'conflict' || verdict === 'indeterminate') {
+      return false;
+    }
+    if (verdict === 'owned') {
+      return true;
     }
 
-    // 2. Without explicit `paper_id` in front matter, NEVER auto-claim unless an actual binding existed!
+    // 2. `verdict === 'headerless'`: NEVER auto-claim unless an actual prior binding existed!
     if (!hasLegacyBinding) {
       return false;
     }
@@ -529,27 +643,49 @@ class StorageService {
       const legacyBinding = this.bindings[bindingKey] || {};
       const existingTarget = this.bindings[targetId] || {};
 
+      // Carry over non-file metadata (sessions, lastPage, scale), but ONLY carry over `noteFile` / `noteFilesByDir`
+      // after verifying the file does not have a conflicting or indeterminate front-matter identity!
+      const verifiedLegacyDirMap = {};
+      for (const [dKey, mappedName] of Object.entries(legacyBinding.noteFilesByDir || {})) {
+        if (dKey === activeDirKey) continue;
+        verifiedLegacyDirMap[dKey] = mappedName;
+      }
+
       const merged = {
         ...legacyBinding,
         ...existingTarget,
+        noteFile: existingTarget.noteFile || null,
         unambiguousLegacyKey: true,
         sessions: {
           ...(legacyBinding.sessions || {}),
           ...(existingTarget.sessions || {}),
         },
         noteFilesByDir: {
-          ...(legacyBinding.noteFilesByDir || {}),
+          ...verifiedLegacyDirMap,
           ...(existingTarget.noteFilesByDir || {}),
         },
       };
 
       const targetMapped = merged.noteFilesByDir[activeDirKey];
       const targetMappedBase = targetMapped ? path.basename(targetMapped) : '';
-      const targetMappedExists = Boolean(
-        targetMappedBase && getDirIndex().filesByLower.has(targetMappedBase.toLowerCase())
-      );
+      let targetMappedValid = false;
+      if (targetMappedBase && getDirIndex().filesByLower.has(targetMappedBase.toLowerCase())) {
+        const targetMappedPath = path.join(activeDir, targetMappedBase);
+        targetMappedValid = this._verifyLegacyCandidateFile(targetMappedPath, matchedItem, {
+          legacyBinding: existingTarget,
+          hasLegacyBinding: true,
+          dirKey: activeDirKey,
+          targetPaperId: targetId,
+        });
+        if (!targetMappedValid) {
+          delete merged.noteFilesByDir[activeDirKey];
+          if (merged.noteFile && compareFileNames(path.basename(merged.noteFile), targetMappedBase)) {
+            merged.noteFile = null;
+          }
+        }
+      }
 
-      if (!targetMappedExists) {
+      if (!targetMappedValid) {
         const verifiedLegacyPath = this._findVerifiedLegacyNoteInDir(
           matchedItem,
           legacyBinding,
@@ -720,12 +856,16 @@ class StorageService {
         if (isRegularFile) {
           const fm = readMarkdownFrontMatterIdentity(resolvedPath);
           const legacyId = paper && paper.key ? `zotero:${paper.key}` : '';
-          if (
-            fm.paperId &&
-            fm.paperId !== paper.id &&
-            !(legacyId && fm.paperId === legacyId)
-          ) {
-            throw new Error(`目标笔记文件归属文献 (${fm.paperId}) 与当前文献 (${paper.id}) 不一致，已拒绝写入`);
+          const verdict = classifyFrontMatterOwnership(fm, paper.id, legacyId);
+          if (verdict === 'conflict') {
+            throw new Error(
+              `目标笔记文件归属文献 (${fm.paperId}) 与当前文献 (${paper.id}) 不一致，已拒绝写入`
+            );
+          }
+          if (verdict === 'indeterminate') {
+            throw new Error(
+              `目标笔记文件头状态异常 (${fm.status}) 无法确认文献归属，已保留原件并拒绝写入`
+            );
           }
         }
       }
@@ -734,14 +874,22 @@ class StorageService {
     return effectiveDir;
   }
 
-  resolveNotePath(paper, targetNotesDir = this.config.notesDir) {
+  resolveNotePath(paper, targetNotesDir = this.config.notesDir, options = {}) {
+    const fmMaxBytes = options.frontMatterMaxBytes || DEFAULT_FRONT_MATTER_MAX_BYTES;
     const dirKey = normalizeDirKey(targetNotesDir);
     const binding = this.getBinding(paper.id);
+    const legacyId = paper && paper.key ? `zotero:${paper.key}` : '';
     const dirMapped = binding.noteFilesByDir && binding.noteFilesByDir[dirKey];
 
     if (dirMapped) {
       const candidate = path.isAbsolute(dirMapped) ? dirMapped : path.join(targetNotesDir, dirMapped);
-      if (fs.existsSync(candidate)) return candidate;
+      if (fs.existsSync(candidate)) {
+        const fm = readMarkdownFrontMatterIdentity(candidate, { maxBytes: fmMaxBytes });
+        const verdict = classifyFrontMatterOwnership(fm, paper.id, legacyId);
+        if (verdict !== 'conflict' && verdict !== 'indeterminate') {
+          return candidate;
+        }
+      }
     }
 
     // Legacy single noteFile compatibility: allowed for local items, libraryID=1, or uniquely migrated non-1 library record
@@ -753,6 +901,7 @@ class StorageService {
         ? binding.noteFile
         : path.join(targetNotesDir, binding.noteFile);
       if (
+        fs.existsSync(legacyCandidate) &&
         this._verifyLegacyCandidateFile(legacyCandidate, paper, {
           legacyBinding: binding,
           hasLegacyBinding: true,
@@ -760,10 +909,14 @@ class StorageService {
           targetPaperId: paper.id,
         })
       ) {
-        this.updateBinding(paper.id, {
-          noteFilesByDir: { [dirKey]: path.basename(legacyCandidate) },
-        });
-        return legacyCandidate;
+        const fm = readMarkdownFrontMatterIdentity(legacyCandidate, { maxBytes: fmMaxBytes });
+        const verdict = classifyFrontMatterOwnership(fm, paper.id, legacyId);
+        if (verdict !== 'conflict' && verdict !== 'indeterminate') {
+          this.updateBinding(paper.id, {
+            noteFilesByDir: { [dirKey]: path.basename(legacyCandidate) },
+          });
+          return legacyCandidate;
+        }
       }
     }
 
@@ -776,12 +929,16 @@ class StorageService {
         { hasLegacyBinding: true }
       );
       if (verifiedInTarget) {
-        const baseName = path.basename(verifiedInTarget);
-        this.updateBinding(paper.id, {
-          noteFile: baseName,
-          noteFilesByDir: { [dirKey]: baseName },
-        });
-        return verifiedInTarget;
+        const fm = readMarkdownFrontMatterIdentity(verifiedInTarget, { maxBytes: fmMaxBytes });
+        const verdict = classifyFrontMatterOwnership(fm, paper.id, legacyId);
+        if (verdict !== 'conflict' && verdict !== 'indeterminate') {
+          const baseName = path.basename(verifiedInTarget);
+          this.updateBinding(paper.id, {
+            noteFile: baseName,
+            noteFilesByDir: { [dirKey]: baseName },
+          });
+          return verifiedInTarget;
+        }
       }
     }
 
@@ -794,15 +951,27 @@ class StorageService {
       slug,
     ].filter(Boolean);
 
-    let fileName = `${parts.join('_')}.md`;
-    // If an existing file at `fileName` has conflicting front-matter `paper_id`, disambiguate instead of overwriting!
-    const defaultPath = path.join(targetNotesDir, fileName);
-    if (fs.existsSync(defaultPath)) {
-      const fm = readMarkdownFrontMatterIdentity(defaultPath);
-      const legacyId = paper && paper.key ? `zotero:${paper.key}` : '';
-      if (fm.paperId && fm.paperId !== paper.id && !(legacyId && fm.paperId === legacyId)) {
-        const idHash = crypto.createHash('sha1').update(String(paper.id)).digest('hex').slice(0, 6);
-        fileName = `${parts.join('_')}_${idHash}.md`;
+    const stem = parts.join('_');
+    let fileName = `${stem}.md`;
+    const isUnsafeExistingFile = (candFile) => {
+      const candPath = path.join(targetNotesDir, candFile);
+      if (this._isNoteFileClaimedByOtherPaper(dirKey, candFile, paper.id)) {
+        return true;
+      }
+      if (!fs.existsSync(candPath)) {
+        return false;
+      }
+      const fm = readMarkdownFrontMatterIdentity(candPath, { maxBytes: fmMaxBytes });
+      const verdict = classifyFrontMatterOwnership(fm, paper.id, legacyId);
+      return verdict === 'conflict' || verdict === 'indeterminate';
+    };
+
+    if (isUnsafeExistingFile(fileName)) {
+      const idHash = crypto.createHash('sha1').update(String(paper.id)).digest('hex').slice(0, 6);
+      fileName = `${stem}_${idHash}.md`;
+      let seq = 2;
+      while (isUnsafeExistingFile(fileName)) {
+        fileName = `${stem}_${idHash}_${seq++}.md`;
       }
     }
 
@@ -946,4 +1115,6 @@ module.exports = {
   StorageService,
   sanitizeFilename,
   buildPaperStorageSlug,
+  readMarkdownFrontMatterIdentity,
+  classifyFrontMatterOwnership,
 };

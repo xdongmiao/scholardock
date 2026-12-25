@@ -1275,6 +1275,100 @@ async function runAllSuites() {
     report.passed.push('Audit-3 (1.1.1 复审): 失效绑定拦截/同线程查询参数重定向、切换中禁绑、同篇草稿保留、截图写笔记失败单重试、渲染零未处理拒绝、重载失败只读锁定');
 
     // =========================================================================
+    // 8C (Suite 10/11). Audit-4 (1.1.2 第四轮审查) Additional Edge Cases:
+    //    - Unbound paper screenshot paste: blank `/app` jumps via SPA pushState to `/app/hijackedFromBlank`
+    //      right after image paste -> caption paste MUST abort, clipboard MUST NOT receive caption text,
+    //      and local note excerpt MUST still be preserved!
+    //    - Settings save failure (`changeNotesDir` error) MUST unlock editor & buttons cleanly without losing state
+    // =========================================================================
+    storage.bindSessionUrl(paperC.id, 'gemini', null);
+    await wc.executeJavaScript(
+      `window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperC)})`
+    );
+    await aiManager._waitForViewReady('gemini', 5000);
+    await sleep(100);
+
+    // Install one-shot MutationObserver on `#attachments` in unbound `/app` to simulate SPA navigation right after image paste
+    await aiManager.views.get('gemini').webContents.executeJavaScript(`(() => {
+      document.getElementById('prompt-textarea').value = '';
+      const host = document.getElementById('attachments');
+      const obs = new MutationObserver(() => {
+        obs.disconnect();
+        history.pushState({}, '', '/app/hijackedFromBlank');
+        document.getElementById('prompt-textarea').value = '';
+      });
+      obs.observe(host, { childList: true });
+    })()`);
+
+    await wc.executeJavaScript(`(() => {
+      const st = window.__scholarDockDebug.getState();
+      return window.__scholarDockDebug.dispatchScreenshotForPaper({
+        originPaper: { ...st.activePaper },
+        originOpenSeq: st.paperOpenSeq,
+        pageNum: 2,
+        dataUrl: ${JSON.stringify(onePxPng)},
+        alsoSaveToNote: true,
+      });
+    })()`);
+    await sleep(120);
+
+    const unboundHijackPromptVal = await aiManager.views
+      .get('gemini')
+      .webContents.executeJavaScript(`document.getElementById('prompt-textarea').value`);
+    assert.equal(
+      unboundHijackPromptVal,
+      '',
+      'Caption text must NOT be pasted after unbound /app jumped to /app/hijackedFromBlank'
+    );
+    assert.equal(
+      isolatedClipboard.getState().kind,
+      'image',
+      'Clipboard must not be overwritten with caption text when Phase-2 target changed'
+    );
+    const noteCAfterPartial = fs.readFileSync(storage.resolveNotePath(paperC, notesDirThird), 'utf8');
+    assert.ok(
+      noteCAfterPartial.includes('[P.2](#page=2)'),
+      'Local note excerpt must still be saved when caption paste is skipped due to thread change'
+    );
+
+    // Settings save error unlock: if `changeNotesDir` throws, editor and buttons must unlock cleanly
+    const origChangeNotesDir = storage.changeNotesDirectory.bind(storage);
+    storage.changeNotesDirectory = async () => {
+      throw new Error('SIMULATED_CHANGE_NOTES_DIR_ERROR');
+    };
+    try {
+      const failTargetDir = path.join(tmpRoot, 'notes-should-not-switch');
+      await wc.executeJavaScript(`(() => {
+        document.getElementById('btn-open-settings').click();
+        document.getElementById('cfg-notes-dir').value = ${JSON.stringify(failTargetDir)};
+        document.getElementById('cfg-migrate-notes').checked = false;
+        document.getElementById('btn-save-settings').click();
+      })()`);
+      await sleep(180);
+
+      const unlockedAfterSaveErr = await wc.executeJavaScript(`({
+        isSaving: window.__scholarDockDebug.getState().isSavingSettings,
+        isSwitching: window.__scholarDockDebug.getState().isSwitchingNotesDir,
+        editorDisabled: document.getElementById('note-editor').disabled,
+        saveBtnDisabled: document.getElementById('btn-save-settings').disabled,
+        cancelBtnDisabled: document.getElementById('btn-cancel-settings').disabled,
+        notesDir: window.__scholarDockDebug.getState().config.notesDir,
+      })`);
+      assert.equal(unlockedAfterSaveErr.isSaving, false);
+      assert.equal(unlockedAfterSaveErr.isSwitching, false);
+      assert.equal(unlockedAfterSaveErr.editorDisabled, false, 'Editor must unlock on settings save failure');
+      assert.equal(unlockedAfterSaveErr.saveBtnDisabled, false);
+      assert.equal(unlockedAfterSaveErr.cancelBtnDisabled, false);
+      assert.equal(unlockedAfterSaveErr.notesDir, notesDirThird);
+
+      await wc.executeJavaScript(`document.getElementById('btn-cancel-settings').click()`);
+      await sleep(60);
+    } finally {
+      storage.changeNotesDirectory = origChangeNotesDir;
+    }
+    report.passed.push('Audit-4 (1.1.2 第四轮审查补充): 未绑定首页中途切入新线程阻断说明文字串会话且保留本地笔记、目录切换异常返回完整解锁');
+
+    // =========================================================================
     // 9. Audit-2 Static Gap 1: Close-Window Renderer Flush Timeout Blocks Silent Exit & Prompts User, Then Flushes on Retry/Close
     // =========================================================================
     const noteCPathThird = storage.resolveNotePath(paperC, notesDirThird);

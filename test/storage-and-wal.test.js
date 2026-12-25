@@ -7,7 +7,11 @@ const path = require('node:path');
 const os = require('node:os');
 const { DatabaseSync } = require('node:sqlite');
 
-const { StorageService } = require('../src/main/storage-service');
+const {
+  StorageService,
+  readMarkdownFrontMatterIdentity,
+  classifyFrontMatterOwnership,
+} = require('../src/main/storage-service');
 const { loadZoteroSqliteLibrary } = require('../src/main/zotero-service');
 
 test('StorageService rejects empty notesDir, serializes per-paper note writes, and protects notesDir switch conflicts', async () => {
@@ -461,6 +465,176 @@ test('loadZoteroSqliteLibrary reads uncheckpointed WAL transactions (new attachm
     assert.ok(degraded.walWarning, 'Corrupted WAL must surface explicit walWarning');
   } finally {
     nativeDb.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Audit-4 P1-2: YAML front-matter reader distinguishes no-front-matter, parsed (short & >1KB), truncated-eof, exceeded-limit, read-error, and blocks legacy mapping collisions', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-rev-yaml-'));
+  const userDataDir = path.join(tmpRoot, 'userData');
+  const notesDir = path.join(tmpRoot, 'notes');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  fs.mkdirSync(notesDir, { recursive: true });
+
+  try {
+    // 1. no-front-matter
+    const headerlessFile = path.join(notesDir, 'headerless.md');
+    fs.writeFileSync(headerlessFile, '# Plain Markdown\nNo YAML fence here.\n', 'utf8');
+    const fmNoHeader = readMarkdownFrontMatterIdentity(headerlessFile);
+    assert.equal(fmNoHeader.status, 'no-front-matter');
+    assert.equal(classifyFrontMatterOwnership(fmNoHeader, 'zotero:1:ANY', null), 'headerless');
+
+    // 2. short header (< 1 KB): owned vs conflict
+    const shortFile = path.join(notesDir, 'short.md');
+    fs.writeFileSync(shortFile, '---\npaper_id: "zotero:1:SHORT_OWNER"\ntitle: "Short"\n---\nbody\n', 'utf8');
+    const fmShort = readMarkdownFrontMatterIdentity(shortFile);
+    assert.equal(fmShort.status, 'parsed');
+    assert.equal(fmShort.paperId, 'zotero:1:SHORT_OWNER');
+    assert.equal(classifyFrontMatterOwnership(fmShort, 'zotero:1:SHORT_OWNER', null), 'owned');
+    assert.equal(classifyFrontMatterOwnership(fmShort, 'zotero:2:SHORT_OWNER', 'zotero:SHORT_OWNER'), 'conflict');
+
+    // 3. long header (> 1 KB, < 64 KB) with paper_id placed BOTH before and after 4.5 KB of authors
+    const bigAuthors = Array.from({ length: 140 }, (_, i) => `Dr. Long Author Name Number ${i}`).join(', ');
+    const longHeaderBottomId = path.join(notesDir, 'long-bottom-id.md');
+    fs.writeFileSync(
+      longHeaderBottomId,
+      `---\ntitle: "Long Authors"\nauthors: "${bigAuthors}"\npaper_id: "zotero:1:OTHERKEY"\n---\n# Body\n`,
+      'utf8'
+    );
+    const fmLong = readMarkdownFrontMatterIdentity(longHeaderBottomId);
+    assert.equal(fmLong.status, 'parsed');
+    assert.equal(fmLong.paperId, 'zotero:1:OTHERKEY');
+    assert.equal(classifyFrontMatterOwnership(fmLong, 'zotero:3:LONGKEY1', 'zotero:LONGKEY1'), 'conflict');
+
+    // 4. truncated-eof header (starts with `---\n` and hits EOF with no closing `---`)
+    const truncWithConflict = path.join(notesDir, 'trunc-conflict.md');
+    fs.writeFileSync(truncWithConflict, `---\npaper_id: "local:FOREIGN"\nauthors: "${bigAuthors}"`, 'utf8');
+    const fmTruncConflict = readMarkdownFrontMatterIdentity(truncWithConflict);
+    assert.equal(fmTruncConflict.status, 'truncated-eof');
+    assert.equal(fmTruncConflict.paperId, 'local:FOREIGN');
+    assert.equal(classifyFrontMatterOwnership(fmTruncConflict, 'zotero:1:TARGET', null), 'conflict');
+
+    const truncNoId = path.join(notesDir, 'Paper_L1_TRUNCKEY.md');
+    const truncNoIdRaw = `---\ntitle: "Truncated Without Paper ID"\nauthors: "${bigAuthors}"\nunfinished_field: "still open`;
+    fs.writeFileSync(truncNoId, truncNoIdRaw, 'utf8');
+    const fmTruncNoId = readMarkdownFrontMatterIdentity(truncNoId);
+    assert.equal(fmTruncNoId.status, 'truncated-eof');
+    assert.equal(fmTruncNoId.paperId, '');
+    assert.equal(classifyFrontMatterOwnership(fmTruncNoId, 'zotero:1:TRUNCKEY', 'zotero:TRUNCKEY'), 'indeterminate');
+
+    // 5. exceeded-limit header (> 64 KB open YAML block)
+    const hugePadding = 'A'.repeat(70 * 1024);
+    const overLimitConflictTop = path.join(notesDir, 'overlimit-conflict.md');
+    fs.writeFileSync(
+      overLimitConflictTop,
+      `---\npaper_id: "zotero:1:TOP_FOREIGN"\nhuge: "${hugePadding}"\n---\n`,
+      'utf8'
+    );
+    const fmOverConflict = readMarkdownFrontMatterIdentity(overLimitConflictTop);
+    assert.equal(fmOverConflict.status, 'exceeded-limit');
+    assert.equal(fmOverConflict.paperId, 'zotero:1:TOP_FOREIGN');
+    assert.equal(classifyFrontMatterOwnership(fmOverConflict, 'zotero:1:MINE', null), 'conflict');
+
+    const overLimitUnknown = path.join(notesDir, 'Paper_L1_HUGEKEY1.md');
+    const overLimitUnknownRaw = `---\nhuge: "${hugePadding}"\npaper_id: "zotero:1:BURIED_PAST_64K"\n---\nORIGINAL_HUGE_BODY\n`;
+    fs.writeFileSync(overLimitUnknown, overLimitUnknownRaw, 'utf8');
+    const fmOverUnknown = readMarkdownFrontMatterIdentity(overLimitUnknown);
+    assert.equal(fmOverUnknown.status, 'exceeded-limit');
+    assert.equal(fmOverUnknown.paperId, '');
+    assert.equal(classifyFrontMatterOwnership(fmOverUnknown, 'zotero:1:HUGEKEY1', 'zotero:HUGEKEY1'), 'indeterminate');
+
+    // 6. read-error (passing directory instead of regular file)
+    const dirTarget = path.join(notesDir, 'dir-as-md.md');
+    fs.mkdirSync(dirTarget, { recursive: true });
+    const fmDirErr = readMarkdownFrontMatterIdentity(dirTarget);
+    assert.equal(fmDirErr.status, 'read-error');
+    assert.equal(classifyFrontMatterOwnership(fmDirErr, 'zotero:1:ANY', null), 'indeterminate');
+
+    // 7. End-to-end StorageService protection across truncated, exceeded-limit, and legacy mapping conflicts
+    const legacyConflictFile = path.join(notesDir, 'Paper_LONGKEY1.md');
+    const legacyConflictRaw = `---\npaper_id: "zotero:1:OTHERKEY"\ntitle: "Other"\nauthors: "${bigAuthors}"\n---\n\nFOREIGN_BODY\n`;
+    fs.writeFileSync(legacyConflictFile, legacyConflictRaw, 'utf8');
+
+    fs.writeFileSync(
+      path.join(userDataDir, 'paper-bindings.json'),
+      JSON.stringify(
+        {
+          'zotero:LONGKEY1': {
+            noteFile: 'Paper_LONGKEY1.md',
+            noteFilesByDir: { [path.resolve(notesDir).toLowerCase()]: 'Paper_LONGKEY1.md' },
+            lastPage: 4,
+          },
+        },
+        null,
+        2
+      ),
+      'utf8'
+    );
+
+    const storage = new StorageService({
+      userDataDir,
+      defaultZoteroInfo: { dataDir: path.join(tmpRoot, 'Zotero'), attachmentBaseDir: '' },
+      defaultDocumentsDir: tmpRoot,
+    });
+    storage.updateConfig({ notesDir });
+
+    const paperLong = {
+      id: 'zotero:3:LONGKEY1',
+      source: 'zotero',
+      libraryID: 3,
+      key: 'LONGKEY1',
+      title: 'Paper',
+      authors: [],
+      year: '',
+    };
+    const paperTrunc = {
+      id: 'zotero:1:TRUNCKEY',
+      source: 'zotero',
+      libraryID: 1,
+      key: 'TRUNCKEY',
+      title: 'Paper',
+      authors: [],
+      year: '',
+    };
+    const paperHuge = {
+      id: 'zotero:1:HUGEKEY1',
+      source: 'zotero',
+      libraryID: 1,
+      key: 'HUGEKEY1',
+      title: 'Paper',
+      authors: [],
+      year: '',
+    };
+
+    storage.migrateLegacyZoteroBindings([paperLong, paperTrunc, paperHuge]);
+
+    // (a) Legacy mapping conflict with >2KB header -> preserves Paper_LONGKEY1.md & creates Paper_L3_LONGKEY1.md
+    const openedLong = await storage.loadOrInitNote(paperLong);
+    assert.equal(path.basename(openedLong.notePath), 'Paper_L3_LONGKEY1.md');
+    await storage.appendToNote(paperLong, 'TARGET_LONG_EXCERPT');
+    assert.equal(fs.readFileSync(legacyConflictFile, 'utf8'), legacyConflictRaw);
+    await assert.rejects(
+      storage.saveNote(paperLong, 'OVERWRITE_ATTEMPT', {
+        expectedNotePath: legacyConflictFile,
+        expectedNotesDir: notesDir,
+      }),
+      /映射不一致|归属冲突/
+    );
+
+    // (b) Truncated header without confirmed paper_id -> preserves Paper_L1_TRUNCKEY.md & creates disambiguated file
+    const openedTrunc = await storage.loadOrInitNote(paperTrunc);
+    assert.notEqual(openedTrunc.notePath, truncNoId);
+    assert.match(path.basename(openedTrunc.notePath), /^Paper_L1_TRUNCKEY_[0-9a-f]{6,8}\.md$/);
+    await storage.appendToNote(paperTrunc, 'SAFE_TRUNC_EXCERPT');
+    assert.equal(fs.readFileSync(truncNoId, 'utf8'), truncNoIdRaw);
+
+    // (c) Exceeded-limit (>64 KB) header without confirmed paper_id -> preserves Paper_L1_HUGEKEY1.md & creates disambiguated file
+    const openedHuge = await storage.loadOrInitNote(paperHuge);
+    assert.notEqual(openedHuge.notePath, overLimitUnknown);
+    assert.match(path.basename(openedHuge.notePath), /^Paper_L1_HUGEKEY1_[0-9a-f]{6,8}\.md$/);
+    await storage.appendToNote(paperHuge, 'SAFE_HUGE_EXCERPT');
+    assert.equal(fs.readFileSync(overLimitUnknown, 'utf8'), overLimitUnknownRaw);
+  } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

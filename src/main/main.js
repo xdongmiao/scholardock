@@ -435,6 +435,9 @@ function registerIpcHandlers(deps = {}) {
 
     return {
       ok: !pasteError,
+      partial: Boolean(pasteRes && pasteRes.partial),
+      captionSkipped: Boolean(pasteRes && pasteRes.captionSkipped),
+      captionError: (pasteRes && pasteRes.captionError) || null,
       provider: (pasteRes && pasteRes.provider) || curAi.activeProvider,
       status: pasteRes ? pasteRes.status : 'aborted',
       confirmed: Boolean(pasteRes && pasteRes.confirmed),
