@@ -1,11 +1,16 @@
 import {
   getDocument,
   GlobalWorkerOptions,
-  TextLayer,
 } from '../../node_modules/pdfjs-dist/build/pdf.min.mjs';
+import { createPdfScheduler } from './pdf-scheduler.mjs';
 
 GlobalWorkerOptions.workerSrc = new URL(
   '../../node_modules/pdfjs-dist/build/pdf.worker.min.mjs',
+  import.meta.url
+).toString();
+const PDF_CMAP_URL = new URL('../../node_modules/pdfjs-dist/cmaps/', import.meta.url).toString();
+const PDF_STANDARD_FONT_URL = new URL(
+  '../../node_modules/pdfjs-dist/standard_fonts/',
   import.meta.url
 ).toString();
 
@@ -139,14 +144,7 @@ export function setupReader({
       state.activePageObserver.disconnect();
       state.activePageObserver = null;
     }
-    if (state.currentRenderState && state.currentRenderState.renderTasks) {
-      for (const [, task] of state.currentRenderState.renderTasks.entries()) {
-        try {
-          task.cancel();
-        } catch (_) {}
-      }
-      state.currentRenderState.renderTasks.clear();
-    }
+    if (state.currentRenderState?.scheduler) state.currentRenderState.scheduler.cancelAll();
     state.currentRenderState = null;
 
     if (state.activeLoadingTask) {
@@ -175,6 +173,16 @@ export function setupReader({
 
   async function selectAndOpenPaper(paper) {
     if (!paper || !paper.id || state.isSwitchingNotesDir) return;
+    if (window.__scholarDockSetViewMode) {
+      window.__scholarDockSetViewMode('reader');
+    } else {
+      state.viewMode = 'reader';
+      document.body.classList.remove('workspace-mode');
+      document.body.classList.add('reader-mode');
+      document.body.classList.toggle('reader-nav-collapsed', !state.readerNavOpen);
+      document.documentElement.style.setProperty('--reader-nav-width', (state.readerNavOpen ? (Number(state.desiredReaderNavWidth) || Number(state.config.readerNavWidth) || 240) : 0) + 'px');
+      api.setAiVisible(true);
+    }
     const prevPaper = state.activePaper;
     const isSamePaper = Boolean(prevPaper && prevPaper.id === paper.id);
     const openReqId = ++state.paperOpenSeq;
@@ -185,6 +193,10 @@ export function setupReader({
       state.notePath = '';
     }
     state.activePaper = paper;
+    if (Array.isArray(state.openPaperTabs) && !state.openPaperTabs.some((tab) => tab.paper.id === paper.id)) {
+      state.openPaperTabs.push({ paper: { ...paper } });
+    }
+    window.__scholarDockRenderTopTabs?.();
     state.readyPdfPaperId = null;
     state.aiState = {
       ...state.aiState,
@@ -295,7 +307,12 @@ export function setupReader({
     const rawBytes = await api.readPdfBytes(paper.pdfPath);
     if (openReqId !== state.paperOpenSeq) return;
 
-    const loadingTask = getDocument({ data: rawBytes });
+    const loadingTask = getDocument({
+      data: rawBytes,
+      cMapUrl: PDF_CMAP_URL,
+      cMapPacked: true,
+      standardFontDataUrl: PDF_STANDARD_FONT_URL,
+    });
     state.activeLoadingTask = loadingTask;
 
     let pdfDoc = null;
@@ -336,7 +353,7 @@ export function setupReader({
       `.pdf-page-slot[data-page="${state.currentPage}"]`
     );
     if (initialSlot) {
-      await renderSinglePdfPage(state.currentPage, initialSlot, state.currentRenderState);
+      await renderSinglePdfPage(state.currentPage, initialSlot, state.currentRenderState, { mustKeep: true, waitForText: true });
       if (openReqId !== state.paperOpenSeq || renderGen !== state.pdfRenderGen) return;
     }
 
@@ -358,106 +375,44 @@ export function setupReader({
     renderGen = state.pdfRenderGen
   ) {
     const doc = state.pdfDoc;
-    if (!doc || !paper) return;
-
+    if (!doc || !paper) return null;
     const firstPage = await doc.getPage(1);
     if (openReqId !== state.paperOpenSeq || renderGen !== state.pdfRenderGen || state.pdfDoc !== doc) {
-      return;
+      return null;
     }
-
     const targetScale = await computeTargetScale(firstPage);
     if (openReqId !== state.paperOpenSeq || renderGen !== state.pdfRenderGen || state.pdfDoc !== doc) {
-      return;
+      return null;
     }
-
     state.numericScale = targetScale;
-    const defaultVp = firstPage.getViewport({ scale: targetScale });
-
-    el.pdfPagesList.innerHTML = '';
-    const genState = {
-      paperId: paper.id,
+    const scheduler = createPdfScheduler({
+      state,
+      el,
+      doc,
+      paper,
       openReqId,
       renderGen,
-      doc,
       scale: targetScale,
-      renderedPages: new Set(),
-      renderingPages: new Map(),
-      renderTasks: new Map(),
-    };
+      initialViewport: firstPage.getViewport({ scale: targetScale }),
+      attachRegionCropListeners,
+      onActivePage: (page) => {
+        persistReadingProgress({ paperId: paper.id, page, scale: state.scaleMode });
+        updateNavActivePage(page);
+      },
+      onPageRendered: () => {
+        if (!state.currentRenderState?.outlineEmbedded) {
+          clearTimeout(state.currentRenderState?.outlineFallbackTimer);
+          state.currentRenderState.outlineFallbackTimer = setTimeout(() => { void renderOutline(); }, 80);
+        }
+      },
+    });
+    const genState = scheduler.genState;
+    genState.scheduler = scheduler;
     state.currentRenderState = genState;
-
-    for (let pageNum = 1; pageNum <= state.totalPages; pageNum++) {
-      const slot = document.createElement('div');
-      slot.className = 'pdf-page-slot';
-      slot.dataset.page = String(pageNum);
-      slot.dataset.paperId = paper.id;
-      slot.dataset.openSeq = String(openReqId);
-      slot.dataset.renderGen = String(renderGen);
-      slot.style.width = `${Math.floor(defaultVp.width)}px`;
-      slot.style.height = `${Math.floor(defaultVp.height)}px`;
-      slot.style.setProperty('--scale-factor', String(defaultVp.scale));
-
-      const badge = document.createElement('span');
-      badge.className = 'pdf-page-badge';
-      badge.textContent = `P.${pageNum}`;
-      slot.appendChild(badge);
-
-      attachRegionCropListeners(slot, pageNum, paper, openReqId);
-      el.pdfPagesList.appendChild(slot);
-    }
-
-    state.pageObserver = new IntersectionObserver(
-      (entries) => {
-        if (openReqId !== state.paperOpenSeq || renderGen !== state.pdfRenderGen) {
-          return;
-        }
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            const p = Number(entry.target.dataset.page);
-            renderSinglePdfPage(p, entry.target, genState);
-          }
-        }
-      },
-      {
-        root: el.pdfScrollContainer,
-        rootMargin: '900px 0px',
-        threshold: 0.01,
-      }
-    );
-
-    state.activePageObserver = new IntersectionObserver(
-      (entries) => {
-        if (openReqId !== state.paperOpenSeq || renderGen !== state.pdfRenderGen) {
-          return;
-        }
-        let bestPage = null;
-        let bestRatio = 0;
-        for (const entry of entries) {
-          if (entry.isIntersecting && entry.intersectionRatio > bestRatio) {
-            bestRatio = entry.intersectionRatio;
-            bestPage = Number(entry.target.dataset.page);
-          }
-        }
-        if (bestPage) {
-          state.currentPage = bestPage;
-          el.pageJumpInput.value = String(bestPage);
-          persistReadingProgress({
-            paperId: paper.id,
-            page: bestPage,
-            scale: state.scaleMode,
-          });
-        }
-      },
-      {
-        root: el.pdfScrollContainer,
-        threshold: [0.25, 0.5, 0.75],
-      }
-    );
-
-    for (const slot of el.pdfPagesList.querySelectorAll('.pdf-page-slot')) {
-      state.pageObserver.observe(slot);
-      state.activePageObserver.observe(slot);
-    }
+    scheduler.build();
+    renderThumbnails(genState);
+    void renderOutline();
+    return genState;
   }
 
   function isRenderGenAlive(genState) {
@@ -470,72 +425,15 @@ export function setupReader({
     );
   }
 
-  async function renderSinglePdfPage(pageNum, slotEl, genState = state.currentRenderState) {
-    if (!isRenderGenAlive(genState)) return null;
-    if (genState.renderedPages.has(pageNum)) return null;
-    if (genState.renderingPages.has(pageNum)) {
-      return genState.renderingPages.get(pageNum);
-    }
-
-    const job = (async () => {
-      const page = await genState.doc.getPage(pageNum);
-      if (!isRenderGenAlive(genState)) return;
-
-      const scale = genState.scale || 1.25;
-      const viewport = page.getViewport({ scale });
-      const dpr = window.devicePixelRatio || 1;
-
-      slotEl.style.width = `${Math.floor(viewport.width)}px`;
-      slotEl.style.height = `${Math.floor(viewport.height)}px`;
-      slotEl.style.setProperty('--scale-factor', String(viewport.scale));
-
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.floor(viewport.width * dpr);
-      canvas.height = Math.floor(viewport.height * dpr);
-      canvas.style.width = `${Math.floor(viewport.width)}px`;
-      canvas.style.height = `${Math.floor(viewport.height)}px`;
-      canvas.dataset.dpr = String(dpr);
-
-      const ctx = canvas.getContext('2d', { alpha: false });
-      const transform = dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null;
-      const renderTask = page.render({ canvasContext: ctx, transform, viewport });
-      genState.renderTasks.set(pageNum, renderTask);
-
-      await renderTask.promise;
-      genState.renderTasks.delete(pageNum);
-      if (!isRenderGenAlive(genState)) return;
-
-      slotEl.insertBefore(canvas, slotEl.firstChild);
-
-      const textContent = await page.getTextContent();
-      if (!isRenderGenAlive(genState)) return;
-
-      const textLayerDiv = document.createElement('div');
-      textLayerDiv.className = 'textLayer';
-      slotEl.appendChild(textLayerDiv);
-
-      const textLayer = new TextLayer({
-        textContentSource: textContent,
-        container: textLayerDiv,
-        viewport,
-      });
-      await textLayer.render();
-      if (!isRenderGenAlive(genState)) return;
-
-      genState.renderedPages.add(pageNum);
-      genState.renderingPages.delete(pageNum);
-    })().catch((err) => {
-      genState.renderTasks.delete(pageNum);
-      genState.renderingPages.delete(pageNum);
-      if (err && err.name === 'RenderingCancelledException') return;
-      if (!isRenderGenAlive(genState)) return;
-      console.error('Render PDF page failed:', pageNum, err);
-    });
-
-    genState.renderingPages.set(pageNum, job);
-    return job;
+  function renderSinglePdfPage(
+    pageNum,
+    slotEl,
+    genState = state.currentRenderState,
+    { mustKeep = false, waitForText = false } = {}
+  ) {
+    if (!isRenderGenAlive(genState) || !genState.scheduler) return Promise.resolve();
+    return genState.scheduler.queue(pageNum, slotEl, { mustKeep, waitForText });
   }
-
   async function rerenderAllPdfPages() {
     if (!state.pdfDoc || !state.activePaper) return;
     const keepPage = state.currentPage;
@@ -549,14 +447,7 @@ export function setupReader({
       state.activePageObserver.disconnect();
       state.activePageObserver = null;
     }
-    if (state.currentRenderState && state.currentRenderState.renderTasks) {
-      for (const [, task] of state.currentRenderState.renderTasks.entries()) {
-        try {
-          task.cancel();
-        } catch (_) {}
-      }
-      state.currentRenderState.renderTasks.clear();
-    }
+    if (state.currentRenderState?.scheduler) state.currentRenderState.scheduler.cancelAll();
 
     const renderGen = ++state.pdfRenderGen;
     await buildPdfPageSlots(state.activePaper, openReqId, renderGen);
@@ -570,7 +461,7 @@ export function setupReader({
     const clamped = Math.min(state.totalPages, Math.max(1, Number(pageNum) || 1));
     const slot = el.pdfPagesList.querySelector(`.pdf-page-slot[data-page="${clamped}"]`);
     if (slot) {
-      renderSinglePdfPage(clamped, slot, state.currentRenderState);
+      if (state.currentRenderState?.scheduler?.focusPage) state.currentRenderState.scheduler.focusPage(clamped);
       slot.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'start' });
       state.currentPage = clamped;
       el.pageJumpInput.value = String(clamped);
@@ -582,6 +473,166 @@ export function setupReader({
         });
       }
     }
+  }
+
+  function updateNavActivePage(page) {
+    for (const node of document.querySelectorAll('.outline-item, .thumbnail-item')) {
+      node.classList.toggle('active', Number(node.dataset.page) === Number(page));
+    }
+  }
+
+  async function resolveOutlinePage(destination) {
+    try {
+      const dest = typeof destination === 'string' ? await state.pdfDoc.getDestination(destination) : destination;
+      if (!dest || !dest[0]) return null;
+      const ref = dest[0];
+      return typeof ref === 'number' ? ref + 1 : (await state.pdfDoc.getPageIndex(ref)) + 1;
+    } catch (_) { return null; }
+  }
+
+  async function renderOutline() {
+    if (!el.readerOutlinePanel || !state.pdfDoc) return;
+    el.readerOutlinePanel.replaceChildren();
+    const list = document.createElement('ul');
+    list.className = 'outline-list';
+    const outline = await state.pdfDoc.getOutline().catch(() => null);
+    const items = Array.isArray(outline) && outline.length ? outline : [];
+    if (state.currentRenderState) state.currentRenderState.outlineEmbedded = items.length > 0;
+
+    const addItems = async (entries, parent, depth = 0) => {
+      for (const item of entries) {
+        const row = document.createElement('li');
+        row.className = 'outline-row';
+        row.style.paddingLeft = (depth * 12) + 'px';
+
+        const hasChildren = Array.isArray(item.items) && item.items.length > 0;
+        const toggle = document.createElement('button');
+        toggle.type = 'button';
+        toggle.className = 'outline-toggle';
+        toggle.textContent = hasChildren ? '▾' : '';
+        toggle.disabled = !hasChildren;
+        toggle.setAttribute('aria-label', hasChildren ? '展开或折叠子目录' : '');
+        row.appendChild(toggle);
+
+        const page = await resolveOutlinePage(item.dest);
+        const button = document.createElement('button');
+        button.className = 'outline-item';
+        button.dataset.page = String(page || '');
+        button.textContent = item.title || '未命名章节';
+        button.title = item.title || '';
+        if (page) button.addEventListener('click', () => scrollToPage(page, true, { persist: true }));
+        row.appendChild(button);
+        parent.appendChild(row);
+
+        if (hasChildren) {
+          const children = document.createElement('ul');
+          children.className = 'outline-children';
+          await addItems(item.items, children, depth + 1);
+          parent.appendChild(children);
+          toggle.addEventListener('click', (event) => {
+            event.stopPropagation();
+            const collapsed = children.classList.toggle('collapsed');
+            toggle.textContent = collapsed ? '▸' : '▾';
+          });
+        }
+      }
+    };
+
+    if (items.length) {
+      await addItems(items, list);
+    } else {
+      const renderedPages = [...(state.currentRenderState?.renderedPages || [])].sort((a, b) => a - b);
+      const fallbackEntries = [];
+      for (const pageNum of renderedPages.slice(0, 24)) {
+        try {
+          const page = await state.pdfDoc.getPage(pageNum);
+          const content = await page.getTextContent();
+          const title = content.items
+            .map((item) => String(item.str || '').trim())
+            .filter(Boolean)
+            .join(' ')
+            .replace(/\s+/g, ' ')
+            .slice(0, 96);
+          if (title) fallbackEntries.push({ page: pageNum, title });
+        } catch (_) {}
+      }
+      if (fallbackEntries.length) {
+        const heading = document.createElement('div');
+        heading.className = 'outline-empty';
+        heading.textContent = 'PDF 没有内嵌书签，以下章节来自已加载页面';
+        list.appendChild(heading);
+        const switchToThumbs = document.createElement('button');
+        switchToThumbs.className = 'outline-switch-thumbnails';
+        switchToThumbs.type = 'button';
+        switchToThumbs.textContent = '查看页面缩略图';
+        switchToThumbs.addEventListener('click', () => setReaderNavView('thumbnails'));
+        list.appendChild(switchToThumbs);
+        for (const entry of fallbackEntries) {
+          const button = document.createElement('button');
+          button.className = 'outline-item outline-fallback-item';
+          button.dataset.page = String(entry.page);
+          button.textContent = entry.title;
+          button.title = '第 ' + entry.page + ' 页';
+          button.addEventListener('click', () => scrollToPage(entry.page, true, { persist: true }));
+          list.appendChild(button);
+        }
+      } else {
+        const fallback = document.createElement('div');
+        fallback.className = 'outline-empty';
+        fallback.textContent = 'PDF 没有内嵌书签，已切换到页面缩略图。';
+        list.appendChild(fallback);
+        const switchToThumbs = document.createElement('button');
+        switchToThumbs.className = 'outline-switch-thumbnails';
+        switchToThumbs.type = 'button';
+        switchToThumbs.textContent = '查看页面缩略图';
+        switchToThumbs.addEventListener('click', () => setReaderNavView('thumbnails'));
+        list.appendChild(switchToThumbs);
+      }
+    }
+    el.readerOutlinePanel.appendChild(list);
+    updateNavActivePage(state.currentPage);
+  }
+  function renderThumbnails(genState = state.currentRenderState) {
+    if (!el.readerThumbnailsPanel || !genState) return;
+    el.readerThumbnailsPanel.replaceChildren();
+    const fragment = document.createDocumentFragment();
+    for (let page = 1; page <= state.totalPages; page++) {
+      const button = document.createElement('button');
+      button.className = 'thumbnail-item';
+      button.dataset.page = String(page);
+      button.title = '第 ' + page + ' 页';
+      const preview = document.createElement('span');
+      preview.className = 'thumbnail-preview';
+      const cached = genState.previewCache.get(page);
+      if (cached) preview.style.backgroundImage = 'url("' + cached + '")';
+      const label = document.createElement('span');
+      label.textContent = 'P.' + page;
+      button.append(preview, label);
+      button.addEventListener('click', () => scrollToPage(page, true, { persist: true }));
+      genState.thumbnailRefs.set(page, preview);
+      fragment.appendChild(button);
+    }
+    el.readerThumbnailsPanel.appendChild(fragment);
+    updateNavActivePage(state.currentPage);
+  }
+
+  function setReaderNavView(view) {
+    state.readerNavView = view === 'thumbnails' ? 'thumbnails' : 'outline';
+    el.btnNavOutline.classList.toggle('active', state.readerNavView === 'outline');
+    el.btnNavThumbnails.classList.toggle('active', state.readerNavView === 'thumbnails');
+    el.readerOutlinePanel.classList.toggle('hidden', state.readerNavView !== 'outline');
+    el.readerThumbnailsPanel.classList.toggle('hidden', state.readerNavView !== 'thumbnails');
+  }
+
+  function toggleReaderNav(force) {
+    state.readerNavOpen = typeof force === 'boolean' ? force : !state.readerNavOpen;
+    document.body.classList.toggle('reader-nav-collapsed', !state.readerNavOpen);
+    document.documentElement.style.setProperty('--reader-nav-width', (state.readerNavOpen ? (Number(state.desiredReaderNavWidth) || Number(state.config.readerNavWidth) || 240) : 0) + 'px');
+    const readerNavWidth = Number(state.desiredReaderNavWidth) || Number(state.config.readerNavWidth) || 240;
+    state.desiredReaderNavWidth = readerNavWidth;
+    api.updateConfig({ readerNavOpen: state.readerNavOpen, readerNavWidth });
+    syncAiSendControlsEnabled();
+    if (state.pdfDoc && state.scaleMode === 'page-width') rerenderAllPdfPages();
   }
 
   // ==================== TEXT SELECTION -> QUOTE / EXPLAIN / TRANSLATE / NOTE ====================
@@ -873,6 +924,16 @@ export function setupReader({
   });
 
   el.btnCropMode.addEventListener('click', () => setCropMode(!state.cropMode));
+  el.btnNavOutline.addEventListener('click', () => setReaderNavView('outline'));
+  el.btnNavThumbnails.addEventListener('click', () => setReaderNavView('thumbnails'));
+  el.outlineSearchInput.addEventListener('input', () => {
+    const query = el.outlineSearchInput.value.trim().toLowerCase();
+    for (const item of el.readerOutlinePanel.querySelectorAll('.outline-item')) item.classList.toggle('hidden', query && !item.textContent.toLowerCase().includes(query));
+  });
+  el.btnToggleNav.addEventListener('click', () => toggleReaderNav());
+  window.addEventListener('keydown', (event) => {
+    if (event.ctrlKey && event.key.toLowerCase() === 'b' && !event.altKey) { event.preventDefault(); toggleReaderNav(); }
+  });
 
   el.btnSendFullPdf.addEventListener('click', async () => {
     const targetPaper = state.activePaper;
@@ -926,6 +987,8 @@ export function setupReader({
     selectAndOpenPaper,
     rerenderAllPdfPages,
     hideSelectionToolbar,
+    clearPdfViewer,
+    toggleReaderNav,
     scrollToPage,
     setCropMode,
     syncAiSendControlsEnabled,

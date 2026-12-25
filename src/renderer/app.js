@@ -20,6 +20,10 @@ const state = {
   selectedCollectionId: 'all', // 'all' | 'local' | 'bound' | 'col:<id>'
   searchQuery: '',
   activePaper: null,
+  viewMode: 'workspace',
+  openPaperTabs: [],
+  readerNavView: 'outline',
+  readerNavOpen: true,
 
   // Monotonic request / generation tokens to isolate overlapping async opens & renders
   paperOpenSeq: 0,
@@ -70,12 +74,26 @@ const state = {
 
 // ==================== DOM ELEMENTS ====================
 const el = {
+  topTabBar: document.getElementById('top-tab-bar'),
+  tabWorkspace: document.getElementById('tab-workspace'),
+  readerTabsList: document.getElementById('reader-tabs-list'),
+  readerTabsPrev: document.getElementById('reader-tabs-prev'),
+  readerTabsNext: document.getElementById('reader-tabs-next'),
+  topBtnSettings: document.getElementById('top-btn-settings'),
   leftPane: document.getElementById('left-pane'),
   centerPane: document.getElementById('center-pane'),
   rightPane: document.getElementById('right-pane'),
   splitterLeft: document.getElementById('splitter-left'),
   splitterRight: document.getElementById('splitter-right'),
   splitterNotes: document.getElementById('splitter-notes'),
+  readerNavPane: document.getElementById('reader-nav-pane'),
+  splitterNav: document.getElementById('splitter-nav'),
+  btnToggleNav: document.getElementById('btn-toggle-nav'),
+  btnNavOutline: document.getElementById('btn-nav-outline'),
+  btnNavThumbnails: document.getElementById('btn-nav-thumbnails'),
+  outlineSearchInput: document.getElementById('outline-search-input'),
+  readerOutlinePanel: document.getElementById('reader-outline-panel'),
+  readerThumbnailsPanel: document.getElementById('reader-thumbnails-panel'),
 
   zoteroBadge: document.getElementById('zotero-status-badge'),
   zoteroWalWarning: document.getElementById('zotero-wal-warning'),
@@ -168,15 +186,120 @@ const renderNotePreview = createNotePreview({ ...ui, scrollToPage: (...args) => 
 const notes = createNoteSessions({ ...ui, renderNotePreview });
 const { flushAllDirtyNoteDrafts } = notes;
 const dispatchScreenshotForPaper = setupScreenshots({ ...ui, notes });
-const library = setupLibrary({ ...ui, selectAndOpenPaper: paper => reader.selectAndOpenPaper(paper) });
+function renderTopTabs() {
+  if (!el.readerTabsList) return;
+  el.tabWorkspace.textContent = `📁 ${el.paperListTitle?.textContent || '工作空间'}`;
+  el.tabWorkspace.classList.toggle('active', state.viewMode === 'workspace');
+  el.readerTabsList.replaceChildren();
+  for (const tab of state.openPaperTabs) {
+    const button = document.createElement('button');
+    button.className = `top-tab reader-tab${state.activePaper?.id === tab.paper.id ? ' active' : ''}`;
+    button.dataset.paperId = tab.paper.id;
+    button.title = tab.paper.title;
+    const title = document.createElement('span');
+    title.className = 'reader-tab-title';
+    title.textContent = `📄 ${tab.paper.title}`;
+    const close = document.createElement('button');
+    close.className = 'reader-tab-close';
+    close.type = 'button';
+    close.textContent = '×';
+    close.title = '关闭文献标签';
+    close.addEventListener('click', (event) => {
+      event.stopPropagation();
+      closePaperTab(tab.paper.id);
+    });
+    button.append(title, close);
+    button.addEventListener('click', () => {
+      setViewMode('reader');
+      reader.selectAndOpenPaper(tab.paper);
+    });
+    button.addEventListener('auxclick', (event) => {
+      if (event.button === 1) {
+        event.preventDefault();
+        closePaperTab(tab.paper.id);
+      }
+    });
+    el.readerTabsList.appendChild(button);
+  }
+}
+
+function setViewMode(mode) {
+  state.viewMode = mode === 'reader' ? 'reader' : 'workspace';
+  document.body.classList.toggle('reader-mode', state.viewMode === 'reader');
+  document.body.classList.toggle('workspace-mode', state.viewMode === 'workspace');
+  const navWidth = state.viewMode === 'reader' && state.readerNavOpen ? Number(state.desiredReaderNavWidth) || Number(state.config.readerNavWidth) || 240 : 0;
+  document.documentElement.style.setProperty('--reader-nav-width', navWidth + 'px');
+  document.body.classList.toggle('reader-nav-collapsed', state.viewMode !== 'reader' || !state.readerNavOpen);
+  clampLayoutToWindow?.();
+  api.setAiVisible(state.viewMode === 'reader');
+  renderTopTabs();
+  if (state.viewMode === 'reader') requestAnimationFrame(() => syncAiBounds());
+}
+
+function openPaperFromUi(paper) {
+  if (!paper || !paper.id) return;
+  const existing = state.openPaperTabs.find((tab) => tab.paper.id === paper.id);
+  if (existing) existing.paper = { ...existing.paper, ...paper };
+  else state.openPaperTabs.push({ paper: { ...paper } });
+  setViewMode('reader');
+  renderTopTabs();
+  return reader.selectAndOpenPaper(paper);
+}
+
+async function closePaperTab(paperId) {
+  const index = state.openPaperTabs.findIndex((tab) => tab.paper.id === paperId);
+  if (index < 0) return;
+  await notes.flushPaperNoteDraft(paperId);
+  const wasActive = state.activePaper?.id === paperId;
+  state.openPaperTabs.splice(index, 1);
+  if (!wasActive) {
+    renderTopTabs();
+    return;
+  }
+  const next = state.openPaperTabs[index] || state.openPaperTabs[index - 1];
+  if (next) {
+    setViewMode('reader');
+    renderTopTabs();
+    await reader.selectAndOpenPaper(next.paper);
+  } else {
+    reader.clearPdfViewer();
+    state.activePaper = null;
+    state.notePath = '';
+    setViewMode('workspace');
+    renderCollections();
+    renderPaperList();
+  }
+}
+
+function activateWorkspace() {
+  setViewMode('workspace');
+}
+
+el.tabWorkspace.addEventListener('click', activateWorkspace);
+el.topBtnSettings.addEventListener('click', () => el.btnOpenSettings.click());
+el.readerTabsPrev.addEventListener('click', () => el.readerTabsList.scrollBy({ left: -240, behavior: 'smooth' }));
+el.readerTabsNext.addEventListener('click', () => el.readerTabsList.scrollBy({ left: 240, behavior: 'smooth' }));
+el.readerTabsList.addEventListener('wheel', (event) => {
+  if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+    event.preventDefault();
+    el.readerTabsList.scrollBy({ left: event.deltaY, behavior: 'auto' });
+  }
+}, { passive: false });
+
+window.__scholarDockRenderTopTabs = renderTopTabs;
+window.__scholarDockSetViewMode = setViewMode;
+const library = setupLibrary({ ...ui, selectAndOpenPaper: openPaperFromUi });
 const { renderCollections, renderPaperList, updateZoteroStatusBadge, refreshLibrary } = library;
 const { updateSessionBindUi, updateProviderTabsUi } = setupAiPanel({
   ...ui, renderPaperList, syncAiSendControlsEnabled: () => reader.syncAiSendControlsEnabled(),
 });
 const reader = setupReader({ ...ui, notes, dispatchScreenshotForPaper, renderPaperList, updateSessionBindUi });
 const { selectAndOpenPaper, scrollToPage, setCropMode, syncAiSendControlsEnabled, isNoteOperationReadyForActivePaper } = reader;
-const { setupSplitters, syncAiBounds, applySavedLayout } = setupLayout({
-  ...ui, hideSelectionToolbar: reader.hideSelectionToolbar, rerenderAllPdfPages: reader.rerenderAllPdfPages,
+const { setupSplitters, syncAiBounds, applySavedLayout, clampLayoutToWindow } = setupLayout({
+  ...ui,
+  hideSelectionToolbar: reader.hideSelectionToolbar,
+  rerenderAllPdfPages: reader.rerenderAllPdfPages,
+  toggleReaderNav: reader.toggleReaderNav,
 });
 setupSettings({ ...ui, notes, syncAiBounds, syncAiSendControlsEnabled, setCropMode, refreshLibrary });
 
@@ -220,12 +343,15 @@ async function initApp() {
   state.bindings = boot.bindings || {};
   state.zoteroPing = boot.zoteroPing || { running: false };
   state.aiState = { ...state.aiState, ...(boot.aiState || {}) };
+  state.readerNavOpen = state.config.readerNavOpen !== false;
 
   applySavedLayout();
   updateProviderTabsUi(state.aiState.provider);
   updateZoteroStatusBadge();
   renderCollections();
   renderPaperList();
+  setViewMode('workspace');
+  renderTopTabs();
   syncAiBounds();
 
   window.__scholarDockReady = true;
@@ -238,6 +364,19 @@ window.__scholarDockDebug = {
   dispatchScreenshotForPaper,
   flushAllDirtyNoteDrafts,
   scrollToPage,
+  closePaperTab,
+  setViewMode,
+  getOpenPaperTabs: () => state.openPaperTabs,
+  getPdfRenderStats: () => {
+    const gen = state.currentRenderState;
+    return {
+      ...(gen?.stats || {}),
+      liveCanvases: gen?.liveCanvases?.size || 0,
+      renderedPages: gen?.renderedPages?.size || 0,
+      renderingPages: gen?.renderingPages?.size || 0,
+      pendingPages: gen?.pendingPages?.size || 0,
+    };
+  },
 };
 
 initApp();

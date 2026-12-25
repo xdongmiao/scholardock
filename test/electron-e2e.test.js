@@ -155,3 +155,22 @@ test('Sandboxed Markdown preview, navigation guards, PDF IPC, custom AI view and
   assert.equal(res.status, 0, result.error || res.stderr);
   assert.deepEqual(result.passed, ['preview', 'navigation', 'pdf', 'provider', 'proxy']);
 });
+
+
+test('ScholarDock 1.3.0 150-page PDF scheduler and Zotero-style workspace tabs', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-130-electron-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 180 }));
+  const report = path.join(root, 'electron-130-result.json');
+  const res = spawnSync(require('electron'), [path.join(__dirname, 'electron-130.js'), root, report], {
+    cwd: path.resolve(__dirname, '..'),
+    env: { ...process.env, SCHOLARDOCK_SKIP_AUTO_BOOT: '1' },
+    windowsHide: true,
+    encoding: 'utf8',
+    timeout: 90000,
+  });
+  assert.ok(fs.existsSync(report), String(res.error || res.stderr || res.stdout));
+  const result = JSON.parse(fs.readFileSync(report, 'utf8'));
+  assert.equal(res.status, 0, result.error || res.stderr || res.stdout);
+  assert.equal(result.error, null, result.error || '1.3.0 Electron runner failed');
+  assert.deepEqual(result.passed, ['scheduler', 'workspace-tabs']);
+});

@@ -53,6 +53,8 @@ class StorageService {
       rightPaneWidth: 480,
       notesDrawerHeight: 230,
       notesDrawerOpen: true,
+      readerNavOpen: true,
+      readerNavWidth: 240,
       authSessionResetV121: false,
     };
 

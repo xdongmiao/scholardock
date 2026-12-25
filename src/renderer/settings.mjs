@@ -26,7 +26,7 @@ export function setupSettings({
 
   function closeSettingsModal() {
     el.settingsModal.classList.add('hidden');
-    api.setAiVisible(true);
+    api.setAiVisible(state.viewMode === 'reader');
     syncAiBounds();
   }
   function handleCancelOrCloseSettings() {

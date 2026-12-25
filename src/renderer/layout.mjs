@@ -1,37 +1,57 @@
 const MIN_LEFT_PANE_WIDTH = 180;
 const MAX_LEFT_PANE_WIDTH = 480;
 const MIN_RIGHT_PANE_WIDTH = 280;
+const MIN_READER_NAV_WIDTH = 180;
+const MAX_READER_NAV_WIDTH = 360;
 const MAX_RIGHT_PANE_WIDTH = 900;
 const MIN_CENTER_PANE_WIDTH = 360;
 const SPLITTERS_TOTAL_WIDTH = 10;
 
 export function setupLayout({ state, api, el, hideSelectionToolbar, rerenderAllPdfPages }) {
   function clampSideWidthsForWindow(desiredLeft, desiredRight, winWidth = window.innerWidth) {
-    let leftW = Math.min(MAX_LEFT_PANE_WIDTH, Math.max(MIN_LEFT_PANE_WIDTH, Number(desiredLeft) || 280));
+    const leftW = Math.min(MAX_LEFT_PANE_WIDTH, Math.max(MIN_LEFT_PANE_WIDTH, Number(desiredLeft) || 280));
     let rightW = Math.min(
       MAX_RIGHT_PANE_WIDTH,
       Math.max(MIN_RIGHT_PANE_WIDTH, Number(desiredRight) || 480)
     );
 
+    if (state.viewMode === 'reader') {
+      const navW = state.readerNavOpen
+        ? Math.min(MAX_READER_NAV_WIDTH, Math.max(MIN_READER_NAV_WIDTH, Number(state.desiredReaderNavWidth) || 240))
+        : 0;
+      const maxReaderRight = Math.max(
+        MIN_RIGHT_PANE_WIDTH,
+        winWidth - navW - MIN_CENTER_PANE_WIDTH - SPLITTERS_TOTAL_WIDTH / 2
+      );
+      rightW = Math.min(rightW, maxReaderRight);
+      return { leftW, rightW };
+    }
+
     const maxSidesBudget = Math.max(
       MIN_LEFT_PANE_WIDTH + MIN_RIGHT_PANE_WIDTH,
       winWidth - MIN_CENTER_PANE_WIDTH - SPLITTERS_TOTAL_WIDTH
     );
-
     if (leftW + rightW > maxSidesBudget) {
       const ratio = leftW / (leftW + rightW);
-      leftW = Math.max(MIN_LEFT_PANE_WIDTH, Math.round(maxSidesBudget * ratio));
-      rightW = Math.max(MIN_RIGHT_PANE_WIDTH, maxSidesBudget - leftW);
-      if (leftW + rightW > maxSidesBudget) {
-        if (rightW > MIN_RIGHT_PANE_WIDTH) {
-          rightW = Math.max(MIN_RIGHT_PANE_WIDTH, maxSidesBudget - leftW);
-        }
-        if (leftW + rightW > maxSidesBudget) {
-          leftW = Math.max(MIN_LEFT_PANE_WIDTH, maxSidesBudget - rightW);
+      let nextLeft = Math.max(MIN_LEFT_PANE_WIDTH, Math.round(maxSidesBudget * ratio));
+      let nextRight = Math.max(MIN_RIGHT_PANE_WIDTH, maxSidesBudget - nextLeft);
+      if (nextLeft + nextRight > maxSidesBudget) {
+        nextRight = Math.max(MIN_RIGHT_PANE_WIDTH, maxSidesBudget - nextLeft);
+        if (nextLeft + nextRight > maxSidesBudget) {
+          nextLeft = Math.max(MIN_LEFT_PANE_WIDTH, maxSidesBudget - nextRight);
         }
       }
+      return { leftW: nextLeft, rightW: nextRight };
     }
     return { leftW, rightW };
+  }
+
+  function applyReaderNavLayout() {
+    const width = state.viewMode === 'reader' && state.readerNavOpen
+      ? Math.min(MAX_READER_NAV_WIDTH, Math.max(MIN_READER_NAV_WIDTH, Number(state.desiredReaderNavWidth) || 240))
+      : 0;
+    document.documentElement.style.setProperty('--reader-nav-width', width + 'px');
+    document.body.classList.toggle('reader-nav-collapsed', !state.readerNavOpen || state.viewMode !== 'reader');
   }
 
   function clampLayoutToWindow() {
@@ -42,11 +62,14 @@ export function setupLayout({ state, api, el, hideSelectionToolbar, rerenderAllP
     );
     el.leftPane.style.width = `${leftW}px`;
     el.rightPane.style.width = `${rightW}px`;
+    applyReaderNavLayout();
   }
 
   function applySavedLayout() {
     state.desiredLeftWidth = Number(state.config.leftPaneWidth) || 280;
     state.desiredRightWidth = Number(state.config.rightPaneWidth) || 480;
+    state.desiredReaderNavWidth = Number(state.config.readerNavWidth) || 240;
+    state.readerNavOpen = state.config.readerNavOpen !== false;
     clampLayoutToWindow();
 
     if (state.config.notesDrawerHeight) {
@@ -144,6 +167,24 @@ export function setupLayout({ state, api, el, hideSelectionToolbar, rerenderAllP
     );
 
     bindDrag(
+      el.splitterNav,
+      (ev) => {
+        if (!el.splitterNav || state.viewMode !== 'reader') return;
+        const rect = el.centerPane.getBoundingClientRect();
+        state.desiredReaderNavWidth = Math.min(
+          MAX_READER_NAV_WIDTH,
+          Math.max(MIN_READER_NAV_WIDTH, ev.clientX - rect.left)
+        );
+        applyReaderNavLayout();
+        syncAiBounds();
+      },
+      () => {
+        api.updateConfig({ readerNavWidth: Math.round(state.desiredReaderNavWidth) });
+        if (state.pdfDoc && state.scaleMode === 'page-width') rerenderAllPdfPages();
+      }
+    );
+
+    bindDrag(
       el.splitterNotes,
       (ev) => {
         const centerRect = el.centerPane.getBoundingClientRect();
@@ -156,7 +197,10 @@ export function setupLayout({ state, api, el, hideSelectionToolbar, rerenderAllP
       }
     );
 
-    const ro = new ResizeObserver(() => syncAiBounds());
+    const ro = new ResizeObserver(() => {
+      clampLayoutToWindow();
+      syncAiBounds();
+    });
     ro.observe(el.aiMount);
     let resizePdfTimer = null;
     window.addEventListener('resize', () => {
@@ -185,5 +229,5 @@ export function setupLayout({ state, api, el, hideSelectionToolbar, rerenderAllP
     api.updateConfig({ notesDrawerOpen: willOpen });
   });
 
-  return { setupSplitters, syncAiBounds, applySavedLayout };
+  return { setupSplitters, syncAiBounds, applySavedLayout, clampLayoutToWindow };
 }

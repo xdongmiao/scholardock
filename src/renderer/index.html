@@ -12,6 +12,13 @@
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
+  <header id="top-tab-bar" class="top-tab-bar">
+    <button id="tab-workspace" class="top-tab workspace-tab active" title="打开文献工作空间">📁 工作空间</button>
+    <button id="reader-tabs-prev" class="top-tab-scroll" title="向左滚动文献标签">‹</button>
+    <div id="reader-tabs-list" class="reader-tabs-list"></div>
+    <button id="reader-tabs-next" class="top-tab-scroll" title="向右滚动文献标签">›</button>
+    <button id="top-btn-settings" class="icon-btn top-settings-btn" title="设置">⚙</button>
+  </header>
   <div id="app-shell">
     <!-- ==================== LEFT PANE: LIBRARY ==================== -->
     <aside id="left-pane" class="pane-left">
@@ -54,8 +61,19 @@
 
     <!-- ==================== CENTER PANE: PDF READER + NOTES ==================== -->
     <main id="center-pane" class="pane-center">
+      <aside id="reader-nav-pane" class="reader-nav-pane">
+        <div class="reader-nav-switcher">
+          <button id="btn-nav-outline" class="nav-view-btn active" title="目录大纲">☷</button>
+          <button id="btn-nav-thumbnails" class="nav-view-btn" title="页面缩略图">▦</button>
+        </div>
+        <input id="outline-search-input" class="outline-search-input" type="search" placeholder="搜索目录..." />
+        <div id="reader-outline-panel" class="reader-nav-panel"></div>
+        <div id="reader-thumbnails-panel" class="reader-nav-panel hidden"></div>
+      </aside>
+      <div id="splitter-nav" class="splitter-nav" title="拖拽调整阅读导航栏宽度"></div>
       <!-- PDF Reader Toolbar -->
       <header class="reader-toolbar">
+        <button id="btn-toggle-nav" class="tool-btn nav-toggle-btn" title="收起或展开阅读导航栏（Ctrl+B）">☰</button>
         <div class="reader-meta">
           <span id="active-paper-title" class="paper-header-title">请在左侧选择或拖入一篇 PDF 文献</span>
         </div>

@@ -48,6 +48,8 @@ function verify(built, temp) {
     'dompurify/dist/purify.min.js',
     '@koromix/koffi-win32-x64/win32_x64/koffi.node',
     'pdfjs-dist/build/pdf.worker.min.mjs',
+    'pdfjs-dist/cmaps/Adobe-CNS1-0.bcmap',
+    'pdfjs-dist/standard_fonts/LiberationSans-Regular.ttf',
   ]) {
     assert.ok(fs.existsSync(path.join(modules, dependency)), dependency);
   }
