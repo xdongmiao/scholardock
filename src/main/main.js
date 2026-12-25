@@ -429,12 +429,10 @@ function registerIpcHandlers(deps = {}) {
     if (pasteError && !alsoSaveToNote) {
       throw new Error(pasteError);
     }
-    if (pasteError && noteError) {
-      throw new Error(`截图粘贴失败 (${pasteError})；写入笔记失败 (${noteError})`);
-    }
 
     return {
-      ok: !pasteError,
+      ok: !pasteError && !noteError,
+      pasteOk: !pasteError,
       partial: Boolean(pasteRes && pasteRes.partial),
       captionSkipped: Boolean(pasteRes && pasteRes.captionSkipped),
       captionError: (pasteRes && pasteRes.captionError) || null,

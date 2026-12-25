@@ -1427,64 +1427,188 @@ class AiWebViewManager {
     }
   }
 
-  async _focusAndProbePromptInput(wc) {
+  async _focusAndProbePromptInput(wc, options = {}) {
     if (!wc || wc.isDestroyed()) {
       throw new Error('右侧 AI 视图已销毁');
     }
+    const provider = String(options.provider || this.activeProvider || 'gemini').toLowerCase();
+    const createAnchorToken = String(options.createAnchorToken || '');
+    const requireAnchorToken = String(options.requireAnchorToken || '');
+    const expectedAnchorId = String(options.anchorId || '');
+
     wc.focus();
     let probe = null;
     try {
       probe = await wc.executeJavaScript(
         `(() => {
+          const opts = ${JSON.stringify({
+            provider,
+            createAnchorToken,
+            requireAnchorToken,
+            expectedAnchorId,
+          })};
+
           function isUsableInput(el) {
-            if (!el || el.disabled || el.readOnly) return false;
+            if (!el || !el.isConnected || el.disabled || el.readOnly) return false;
+            if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return false;
             const style = window.getComputedStyle(el);
             if (!style || style.display === 'none' || style.visibility === 'hidden') return false;
             const rect = el.getBoundingClientRect();
             return rect.width > 0 && rect.height > 0;
           }
+
+          function isLikelyUnrelatedField(el) {
+            if (!el) return true;
+            if (el.closest && el.closest('dialog, [role="dialog"], [aria-modal="true"], header, nav')) {
+              return true;
+            }
+            const meta = [
+              el.id || '',
+              el.name || '',
+              (el.getAttribute && el.getAttribute('aria-label')) || '',
+              (el.getAttribute && el.getAttribute('placeholder')) || '',
+              (el.getAttribute && el.getAttribute('data-testid')) || '',
+            ]
+              .join(' ')
+              .toLowerCase();
+            return /\\b(feedback|search|filter|rename|comment|title-input|find)\\b/.test(meta);
+          }
+
           function countAttachments() {
             const q = document.querySelectorAll(
               '[data-attachment], [data-testid*="attachment"], [data-testid*="file"], img[src^="blob:"], .attachment-chip, [aria-label*="Remove file"], [aria-label*="移除"]'
             );
             return q ? q.length : 0;
           }
+
           function readTextLen(el) {
             if (!el) return 0;
             const raw = el.tagName === 'TEXTAREA' || el.tagName === 'INPUT' ? el.value : el.innerText;
             return String(raw || '').trim().length;
           }
 
+          const providerSelectors =
+            opts.provider === 'chatgpt'
+              ? [
+                  '#prompt-textarea',
+                  'div#prompt-textarea[contenteditable="true"]',
+                  'form [data-testid*="composer"] [contenteditable="true"]',
+                  'div.ProseMirror[contenteditable="true"]',
+                  'div[contenteditable="true"][role="textbox"]',
+                ]
+              : opts.provider === 'claude'
+              ? [
+                  '#prompt-textarea',
+                  'div.ProseMirror[contenteditable="true"]',
+                  'fieldset [contenteditable="true"]',
+                  'div[contenteditable="true"][role="textbox"]',
+                ]
+              : [
+                  '#prompt-textarea',
+                  'rich-textarea .ql-editor[contenteditable="true"]',
+                  'rich-textarea [contenteditable="true"]',
+                  '.ql-editor[contenteditable="true"]',
+                  'div.ProseMirror[contenteditable="true"]',
+                  'div[contenteditable="true"][role="textbox"]',
+                ];
+
           let target = null;
-          let matchedSelector = 'activeElement';
-          const active = document.activeElement;
-          if (active && (active.tagName === 'TEXTAREA' || active.isContentEditable) && isUsableInput(active)) {
-            target = active;
+          let matchedSelector = '';
+
+          if (opts.requireAnchorToken) {
+            // Phase 2 (caption): strictly lock to the exact message editor (or its composer container) from Phase 1!
+            const anchored = document.querySelector(
+              '[data-sd-paste-anchor="' + opts.requireAnchorToken + '"]'
+            );
+            if (isUsableInput(anchored) && !isLikelyUnrelatedField(anchored)) {
+              target = anchored;
+              matchedSelector = 'paste-anchor';
+            } else {
+              const container = document.querySelector(
+                '[data-sd-paste-container="' + opts.requireAnchorToken + '"]'
+              );
+              if (container) {
+                for (const sel of [...providerSelectors, '[contenteditable="true"]', 'textarea']) {
+                  const cand = container.querySelector(sel);
+                  if (isUsableInput(cand) && !isLikelyUnrelatedField(cand)) {
+                    target = cand;
+                    matchedSelector = 'paste-container:' + sel;
+                    break;
+                  }
+                }
+              }
+              if (!target && opts.expectedAnchorId) {
+                const byId = document.getElementById(opts.expectedAnchorId);
+                if (isUsableInput(byId) && !isLikelyUnrelatedField(byId)) {
+                  target = byId;
+                  matchedSelector = '#' + opts.expectedAnchorId;
+                }
+              }
+            }
           } else {
-            const selectors = [
-              '#prompt-textarea',
-              'rich-textarea [contenteditable="true"]',
-              '.ql-editor[contenteditable="true"]',
-              'div.ProseMirror[contenteditable="true"]',
-              'div[contenteditable="true"][role="textbox"]',
-              '[contenteditable="true"]',
-              'textarea'
-            ];
-            for (const sel of selectors) {
-              const candidate = document.querySelector(sel);
-              if (isUsableInput(candidate)) {
-                target = candidate;
-                matchedSelector = sel;
-                break;
+            // Phase 1: prioritize provider-specific message composer selectors OVER arbitrary document.activeElement
+            for (const sel of providerSelectors) {
+              const candidates = document.querySelectorAll(sel);
+              for (const candidate of candidates) {
+                if (isUsableInput(candidate) && !isLikelyUnrelatedField(candidate)) {
+                  target = candidate;
+                  matchedSelector = sel;
+                  break;
+                }
+              }
+              if (target) break;
+            }
+
+            if (!target) {
+              const active = document.activeElement;
+              if (
+                active &&
+                (active.tagName === 'TEXTAREA' || active.isContentEditable) &&
+                isUsableInput(active) &&
+                !isLikelyUnrelatedField(active)
+              ) {
+                target = active;
+                matchedSelector = 'activeElement';
+              }
+            }
+
+            if (!target) {
+              for (const sel of ['main [contenteditable="true"]', 'form textarea', '[contenteditable="true"]', 'textarea']) {
+                const candidates = document.querySelectorAll(sel);
+                for (const candidate of candidates) {
+                  if (isUsableInput(candidate) && !isLikelyUnrelatedField(candidate)) {
+                    target = candidate;
+                    matchedSelector = sel;
+                    break;
+                  }
+                }
+                if (target) break;
               }
             }
           }
 
           if (!target) {
-            return { found: false };
+            return { found: false, reason: opts.requireAnchorToken ? 'anchor-not-found' : 'no-input' };
           }
 
           target.focus();
+          const activeAfterFocus = document.activeElement;
+          const focusConfirmed =
+            activeAfterFocus === target ||
+            Boolean(target.isContentEditable && activeAfterFocus && target.contains(activeAfterFocus));
+          if (!focusConfirmed) {
+            return { found: false, reason: 'focus-not-confirmed' };
+          }
+
+          if (opts.createAnchorToken) {
+            target.setAttribute('data-sd-paste-anchor', opts.createAnchorToken);
+            const container =
+              target.closest && target.closest('rich-textarea, form, fieldset, [data-testid*="composer"]');
+            if (container) {
+              container.setAttribute('data-sd-paste-container', opts.createAnchorToken);
+            }
+          }
+
           if (target.isContentEditable) {
             const selObj = window.getSelection();
             const range = document.createRange();
@@ -1498,6 +1622,7 @@ class AiWebViewManager {
             found: true,
             selector: matchedSelector,
             tagName: target.tagName,
+            elementId: target.id || '',
             textLen: readTextLen(target),
             attachmentCount: countAttachments(),
           };
@@ -1509,6 +1634,9 @@ class AiWebViewManager {
     }
 
     if (!probe || !probe.found) {
+      if (requireAnchorToken) {
+        throw new Error('右侧消息主编辑区无法重新确认焦点（焦点已切换至其他区域），已停止粘贴说明文字');
+      }
       throw new Error('未在右侧 AI 页面找到可用的对话输入框（请确认已登录并进入对话界面）');
     }
     return probe;
@@ -1586,7 +1714,10 @@ class AiWebViewManager {
     }
 
     const initialUrl = wc.getURL();
-    const probe = await this._focusAndProbePromptInput(wc);
+    const probe = await this._focusAndProbePromptInput(wc, {
+      provider,
+      createAnchorToken: expectedContext.createAnchorToken || '',
+    });
 
     await new Promise((r) => setTimeout(r, 35));
     this._assertSamePasteTargetAsInitial(provider, view, initialUrl, callContext);
@@ -1676,55 +1807,80 @@ class AiWebViewManager {
     }
 
     const provider = options.expectedProvider || this.activeProvider;
+    const pasteAnchorToken = `sd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const expectedContext = {
       expectedPaperId: options.expectedPaperId || this.currentPaperId,
       expectedProvider: provider,
       expectedEpoch: this.paperContextEpoch,
+      createAnchorToken: pasteAnchorToken,
     };
     const { view, probe, callContext, initialUrl } = await this._prepareAndFocusPromptInput(
       provider,
       expectedContext
     );
 
-    this.clipboardAdapter.writeImage(img, dataUrl);
-    await this.clipboardAdapter.pasteToWebContents(view.webContents);
-
-    const imgVerify = await this._inspectPostPasteStatus(view, {
-      expectAttachment: true,
-      beforeProbe: probe,
-    });
-
-    if (captionText) {
-      await new Promise((r) => setTimeout(r, this.captionDelayMs));
-      try {
-        // Re-verify live URL, original thread/blank target, loading state, AND usable input box BEFORE touching clipboard for caption!
-        this._assertSamePasteTargetAsInitial(provider, view, initialUrl, callContext);
-        await this._focusAndProbePromptInput(view.webContents);
-        this._assertSamePasteTargetAsInitial(provider, view, initialUrl, callContext);
-      } catch (captionErr) {
-        return {
-          ok: true,
-          partial: true,
-          captionSkipped: true,
-          captionError: captionErr.message || String(captionErr),
-          provider,
-          status: 'partial_image_only',
-          confirmed: imgVerify.confirmed,
-        };
-      }
-      this.clipboardAdapter.writeText(captionText);
+    try {
+      this.clipboardAdapter.writeImage(img, dataUrl);
       await this.clipboardAdapter.pasteToWebContents(view.webContents);
-    }
 
-    return {
-      ok: true,
-      partial: false,
-      captionSkipped: false,
-      captionError: null,
-      provider,
-      status: imgVerify.status,
-      confirmed: imgVerify.confirmed,
-    };
+      const imgVerify = await this._inspectPostPasteStatus(view, {
+        expectAttachment: true,
+        beforeProbe: probe,
+      });
+
+      if (captionText) {
+        await new Promise((r) => setTimeout(r, this.captionDelayMs));
+        try {
+          // Re-verify live URL, original thread/blank target, loading state, AND exact same message composer BEFORE touching clipboard for caption!
+          this._assertSamePasteTargetAsInitial(provider, view, initialUrl, callContext);
+          await this._focusAndProbePromptInput(view.webContents, {
+            provider,
+            requireAnchorToken: pasteAnchorToken,
+            anchorId: probe.elementId || '',
+          });
+          this._assertSamePasteTargetAsInitial(provider, view, initialUrl, callContext);
+        } catch (captionErr) {
+          return {
+            ok: true,
+            partial: true,
+            captionSkipped: true,
+            captionError: captionErr.message || String(captionErr),
+            provider,
+            status: 'partial_image_only',
+            confirmed: imgVerify.confirmed,
+          };
+        }
+        this.clipboardAdapter.writeText(captionText);
+        await this.clipboardAdapter.pasteToWebContents(view.webContents);
+      }
+
+      return {
+        ok: true,
+        partial: false,
+        captionSkipped: false,
+        captionError: null,
+        provider,
+        status: imgVerify.status,
+        confirmed: imgVerify.confirmed,
+      };
+    } finally {
+      if (view && view.webContents && !view.webContents.isDestroyed()) {
+        view.webContents
+          .executeJavaScript(
+            `(() => {
+              const token = ${JSON.stringify(pasteAnchorToken)};
+              for (const n of document.querySelectorAll('[data-sd-paste-anchor="' + token + '"]')) {
+                n.removeAttribute('data-sd-paste-anchor');
+              }
+              for (const n of document.querySelectorAll('[data-sd-paste-container="' + token + '"]')) {
+                n.removeAttribute('data-sd-paste-container');
+              }
+            })();`,
+            true
+          )
+          .catch(() => {});
+      }
+    }
   }
 
   async pastePdfFileToAi(pdfPath, options = {}) {

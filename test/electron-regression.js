@@ -1369,6 +1369,148 @@ async function runAllSuites() {
     report.passed.push('Audit-4 (1.1.2 第四轮审查补充): 未绑定首页中途切入新线程阻断说明文字串会话且保留本地笔记、目录切换异常返回完整解锁');
 
     // =========================================================================
+    // 8D (Suite 11/12). Audit-5 (1.1.3 第五轮审查) Additional Edge Cases:
+    //    - Cancel during `waiting-precommit` AFTER 1st screenshot already appended to active paper
+    //      while 2nd mutation is still pending -> editor immediately contains 1st screenshot link
+    //      on cancel, and typing + flushing preserves screenshot + edit with 0 false conflict!
+    //    - Phase 2 caption paste when `#prompt-textarea` is removed/unfocusable after image paste
+    //      while `#feedback` holds focus on the same URL -> aborts caption paste (`partial: true`)
+    //      so `#feedback` stays empty and clipboard is NOT overwritten with caption text!
+    // =========================================================================
+    await wc.executeJavaScript(
+      `window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperC)})`
+    );
+    await aiManager._waitForViewReady('gemini', 5000);
+    await sleep(100);
+
+    // (a) Remove `#prompt-textarea` & focus `#feedback` right after image paste -> caption must abort cleanly
+    await aiManager.views.get('gemini').webContents.executeJavaScript(`(() => {
+      const host = document.getElementById('attachments');
+      const obs = new MutationObserver(() => {
+        obs.disconnect();
+        const pt = document.getElementById('prompt-textarea');
+        if (pt) pt.remove();
+        const fb = document.createElement('textarea');
+        fb.id = 'feedback';
+        fb.style.width = '200px';
+        fb.style.height = '60px';
+        document.body.appendChild(fb);
+        fb.focus();
+      });
+      obs.observe(host, { childList: true });
+    })()`);
+
+    await wc.executeJavaScript(`(() => {
+      const st = window.__scholarDockDebug.getState();
+      return window.__scholarDockDebug.dispatchScreenshotForPaper({
+        originPaper: { ...st.activePaper },
+        originOpenSeq: st.paperOpenSeq,
+        pageNum: 3,
+        dataUrl: ${JSON.stringify(onePxPng)},
+        alsoSaveToNote: true,
+      });
+    })()`);
+    await sleep(120);
+
+    const feedbackValAfterAbort = await aiManager.views
+      .get('gemini')
+      .webContents.executeJavaScript(`(() => {
+        const fb = document.getElementById('feedback');
+        return fb ? fb.value : null;
+      })()`);
+    assert.equal(feedbackValAfterAbort, '', 'Caption must NEVER paste into #feedback when main composer vanished');
+    assert.equal(
+      isolatedClipboard.getState().kind,
+      'image',
+      'Clipboard must not be overwritten with caption when main composer cannot confirm focus'
+    );
+
+    // Restore clean `/app` view for cancel-after-completed-append test
+    await wc.executeJavaScript(
+      `window.__scholarDockDebug.selectAndOpenPaper(${JSON.stringify(paperC)})`
+    );
+    await aiManager._waitForViewReady('gemini', 5000);
+    await sleep(80);
+
+    // (b) Cancel settings save AFTER an append completed during `waiting-precommit`
+    const noteCBeforeCancelTest = fs.readFileSync(
+      storage.resolveNotePath(paperC, notesDirThird),
+      'utf8'
+    );
+    const linksBeforeCancelTest = (noteCBeforeCancelTest.match(/!\[.*?\]\(assets\//g) || []).length;
+
+    await wc.executeJavaScript(`(() => {
+      const st = window.__scholarDockDebug.getState();
+      let releaseHold;
+      const holdP = new Promise((r) => { releaseHold = r; });
+      st.pendingNoteMutations.add(holdP);
+      window.__releaseCancelHold = () => {
+        st.pendingNoteMutations.delete(holdP);
+        releaseHold();
+      };
+    })()`);
+
+    // Start screenshot BEFORE clicking Save Settings (delayed 260ms on note write),
+    // then open Settings & click Save, let the screenshot finish while `holdP` keeps
+    // settings in `waiting-precommit`, and THEN click Cancel synchronously!
+    hooks.screenshotNoteSaveDelayMs = 260;
+    await wc.executeJavaScript(`(() => {
+      const st = window.__scholarDockDebug.getState();
+      window.__cancelTestCrop = window.__scholarDockDebug.dispatchScreenshotForPaper({
+        originPaper: { ...st.activePaper },
+        originOpenSeq: st.paperOpenSeq,
+        pageNum: 1,
+        dataUrl: ${JSON.stringify(onePxPng)},
+        alsoSaveToNote: true,
+      });
+    })()`);
+    await sleep(40);
+
+    const tempCancelDir = path.join(tmpRoot, 'notes-cancel-after-append');
+    await wc.executeJavaScript(`(() => {
+      document.getElementById('btn-open-settings').click();
+      document.getElementById('cfg-notes-dir').value = ${JSON.stringify(tempCancelDir)};
+      document.getElementById('cfg-migrate-notes').checked = true;
+      document.getElementById('btn-save-settings').click();
+    })()`);
+
+    await wc.executeJavaScript(`window.__cancelTestCrop`);
+    hooks.screenshotNoteSaveDelayMs = 0;
+
+    // Now click Cancel synchronously while `holdP` was keeping settings in `waiting-precommit`!
+    await wc.executeJavaScript(`document.getElementById('btn-cancel-settings').click()`);
+    await wc.executeJavaScript(`window.__releaseCancelHold()`);
+
+    const cancelSnap = await wc.executeJavaScript(`({
+      edLinks: (document.getElementById('note-editor').value.match(/!\\[.*?\\]\\(assets\\//g) || []).length,
+      disabled: document.getElementById('note-editor').disabled,
+    })`);
+    assert.equal(cancelSnap.disabled, false);
+    assert.equal(
+      cancelSnap.edLinks,
+      linksBeforeCancelTest + 1,
+      'Cancelling during pre-commit wait must synchronously merge completed screenshot into editor'
+    );
+
+    await wc.executeJavaScript(`(() => {
+      const ed = document.getElementById('note-editor');
+      ed.value += '\\nAFTER_CANCEL_USER_EDIT\\n';
+      ed.dispatchEvent(new Event('input'));
+      return window.__scholarDockDebug.flushAllDirtyNoteDrafts();
+    })()`);
+    const noteCAfterCancelFlush = fs.readFileSync(
+      storage.resolveNotePath(paperC, notesDirThird),
+      'utf8'
+    );
+    assert.equal(
+      (noteCAfterCancelFlush.match(/!\[.*?\]\(assets\//g) || []).length,
+      linksBeforeCancelTest + 1,
+      'Subsequent edit after cancel must preserve completed screenshot link without conflict'
+    );
+    assert.ok(noteCAfterCancelFlush.includes('AFTER_CANCEL_USER_EDIT'));
+    report.passed.push('Audit-5 (1.1.3 第五轮审查补充): 主输入框移除时阻断说明贴入其他文本框、等待期取消同步合并已落盘截图且无伪冲突');
+
+    // =========================================================================
     // 9. Audit-2 Static Gap 1: Close-Window Renderer Flush Timeout Blocks Silent Exit & Prompts User, Then Flushes on Retry/Close
     // =========================================================================
     const noteCPathThird = storage.resolveNotePath(paperC, notesDirThird);

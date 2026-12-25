@@ -406,6 +406,7 @@ function ensureNoteDraft(
     notesDir = state.config.notesDir || '',
     notesDirEpoch = state.notesDirEpoch,
     content = '',
+    baseDiskVersion = '',
     resetClean = false,
   } = {}
 ) {
@@ -421,6 +422,9 @@ function ensureNoteDraft(
       notesDir: notesDir || (notePath ? notePath.replace(/[/\\][^/\\]+$/, '') : ''),
       notesDirEpoch: state.notesDirEpoch,
       content: content || '',
+      baseDiskVersion: baseDiskVersion || '',
+      conflictCopyPath: '',
+      conflictMessage: '',
       editRev: 0,
       persistedRev: 0,
       dirty: false,
@@ -449,6 +453,7 @@ function ensureNoteDraft(
     }
     if (!draft.notePath && notePath) draft.notePath = notePath;
     if (!draft.notesDir && notesDir) draft.notesDir = notesDir;
+    if (!draft.baseDiskVersion && baseDiskVersion) draft.baseDiskVersion = baseDiskVersion;
     return draft;
   }
 
@@ -458,12 +463,20 @@ function ensureNoteDraft(
   if (notesDir && (resetClean || !draft.notesDir)) {
     draft.notesDir = notesDir;
   }
+  if (baseDiskVersion && (resetClean || !draft.baseDiskVersion)) {
+    draft.baseDiskVersion = baseDiskVersion;
+  }
   if (resetClean) {
     if (draft.timer) {
       clearTimeout(draft.timer);
       draft.timer = null;
     }
     draft.content = content;
+    if (baseDiskVersion) {
+      draft.baseDiskVersion = baseDiskVersion;
+    }
+    draft.conflictCopyPath = '';
+    draft.conflictMessage = '';
     draft.persistedRev = draft.editRev;
     draft.lastSaveError = null;
   }
@@ -524,6 +537,10 @@ function updateNoteSaveStatusUi(draft) {
     el.noteSaveStatus.textContent = '⚠️ 保存失败（草稿已保留）';
     el.noteSaveStatus.title = draft.lastSaveError;
     el.noteSaveStatus.className = 'note-save-status error';
+  } else if (draft.conflictMessage) {
+    el.noteSaveStatus.textContent = '⚠️ 检测到外部修改（已另存冲突副本）';
+    el.noteSaveStatus.title = draft.conflictMessage;
+    el.noteSaveStatus.className = 'note-save-status error';
   } else if (draft.dirty) {
     el.noteSaveStatus.textContent = '● 待保存...';
     el.noteSaveStatus.title = '';
@@ -563,21 +580,50 @@ async function flushPaperNoteDraft(paperId) {
       const contentToWrite = draft.content;
       const expectedNotePath = draft.notePath || undefined;
       const expectedNotesDir = draft.notesDir || undefined;
+      const baseVersion = draft.baseDiskVersion || undefined;
+      const conflictCopyPath = draft.conflictCopyPath || undefined;
       try {
         const res = await api.saveNote(draft.paperSnapshot, contentToWrite, {
           expectedNotePath,
           expectedNotesDir,
+          baseVersion,
+          conflictCopyPath,
         });
         if (res && res.notePath && !draft.notePath && draft.notesDirEpoch === state.notesDirEpoch) {
           draft.notePath = res.notePath;
         }
         draft.lastSaveError = null;
-        if (draft.persistedRev < targetRev) {
-          draft.persistedRev = targetRev;
-        }
-        draft.dirty = draft.editRev > draft.persistedRev;
-        if (draft.notesDirEpoch === state.notesDirEpoch) {
-          updateNoteSaveStatusUi(draft);
+        if (res && res.conflict) {
+          const firstConflictNotice = !draft.conflictCopyPath;
+          draft.conflictCopyPath = res.conflictCopyPath || draft.conflictCopyPath;
+          const copyName = draft.conflictCopyPath
+            ? draft.conflictCopyPath.split(/[/\\]/).pop()
+            : '冲突副本';
+          draft.conflictMessage = `检测到外部修改（如 Obsidian）：原文件已保留外部内容，当前草稿已另存至 ${copyName}`;
+          if (draft.persistedRev < targetRev) {
+            draft.persistedRev = targetRev;
+          }
+          // Do NOT mark dirty or auto-retry overwriting the externally modified file!
+          draft.dirty = draft.editRev > draft.persistedRev;
+          if (draft.notesDirEpoch === state.notesDirEpoch) {
+            updateNoteSaveStatusUi(draft);
+          }
+          if (firstConflictNotice) {
+            showToast(`⚠️ ${draft.conflictMessage}`, 5200);
+          }
+        } else {
+          if (res && res.diskVersion) {
+            draft.baseDiskVersion = res.diskVersion;
+          }
+          draft.conflictCopyPath = '';
+          draft.conflictMessage = '';
+          if (draft.persistedRev < targetRev) {
+            draft.persistedRev = targetRev;
+          }
+          draft.dirty = draft.editRev > draft.persistedRev;
+          if (draft.notesDirEpoch === state.notesDirEpoch) {
+            updateNoteSaveStatusUi(draft);
+          }
         }
       } catch (err) {
         draft.dirty = true;
@@ -617,17 +663,44 @@ async function flushAllDirtyNoteDrafts() {
   return firstError ? { ok: false, error: firstError } : { ok: true };
 }
 
-function drainQueuedBlocksForNotePath(paperId, targetNotePath, initialContent) {
+function drainQueuedBlocksForNotePath(
+  paperId,
+  targetNotePath,
+  initialContent,
+  initialDiskVersion = ''
+) {
   const queued = state.pendingReconcileBlocks.get(paperId);
-  if (!queued || queued.length === 0) return initialContent;
+  if (!queued || queued.length === 0) {
+    return {
+      content: initialContent,
+      diskVersion: initialDiskVersion || '',
+      drainedCount: 0,
+      lastFullDiskContent: '',
+    };
+  }
 
   const targetNorm = normalizePathForCompare(targetNotePath);
   const remaining = [];
   let mergedContent = initialContent;
+  let curDiskVersion = initialDiskVersion || '';
+  let drainedCount = 0;
+  let lastFullDiskContent = '';
 
   for (const item of queued) {
     const itemNorm = normalizePathForCompare(item.notePath || '');
     if (!itemNorm || itemNorm === targetNorm) {
+      drainedCount += 1;
+      if (item.fullContent) {
+        lastFullDiskContent = item.fullContent;
+      }
+      if (
+        item.diskVersion &&
+        (!curDiskVersion ||
+          !item.previousDiskVersion ||
+          curDiskVersion === item.previousDiskVersion)
+      ) {
+        curDiskVersion = item.diskVersion;
+      }
       if (item.appendedBlock && !mergedContent.includes(item.appendedBlock)) {
         mergedContent = appendMarkdownBlockCleanly(mergedContent, item.appendedBlock);
       }
@@ -641,7 +714,12 @@ function drainQueuedBlocksForNotePath(paperId, targetNotePath, initialContent) {
   } else {
     state.pendingReconcileBlocks.delete(paperId);
   }
-  return mergedContent;
+  return {
+    content: mergedContent,
+    diskVersion: curDiskVersion,
+    drainedCount,
+    lastFullDiskContent,
+  };
 }
 
 /**
@@ -678,15 +756,20 @@ async function reconcileAppendedNoteResponse({
     originNotesDir ||
     (writtenNotePath ? writtenNotePath.replace(/[/\\][^/\\]+$/, '') : '');
 
-  // If a directory switch is currently mid-flight, queue by physical `writtenNotePath` so if the reload lands on this file, it merges cleanly!
+  const makeQueuedRecord = () => ({
+    notePath: writtenNotePath,
+    notesDir: writtenNotesDir,
+    appendedBlock: block,
+    fullContent: noteRes.content || '',
+    previousDiskVersion: noteRes.previousDiskVersion || '',
+    diskVersion: noteRes.diskVersion || '',
+  });
+
+  // If a directory switch is currently mid-flight, queue by physical `writtenNotePath` so whichever exit wins (reload, cancel, or failed migration) merges cleanly!
   if (state.isSwitchingNotesDir) {
     if (block && writtenNotePath) {
       const list = state.pendingReconcileBlocks.get(originPaperId) || [];
-      list.push({
-        notePath: writtenNotePath,
-        notesDir: writtenNotesDir,
-        appendedBlock: block,
-      });
+      list.push(makeQueuedRecord());
       state.pendingReconcileBlocks.set(originPaperId, list);
     }
     return;
@@ -717,6 +800,7 @@ async function reconcileAppendedNoteResponse({
       notePath: writtenNotePath,
       notesDir: writtenNotesDir || currentActiveDir,
       notesDirEpoch: state.notesDirEpoch,
+      baseDiskVersion: noteRes.diskVersion || '',
     });
     if (
       bgDraft &&
@@ -727,10 +811,22 @@ async function reconcileAppendedNoteResponse({
       if (
         originNotesDirEpoch === state.notesDirEpoch &&
         bgDraft.editRev === originEditRev &&
-        !bgDraft.dirty
+        !bgDraft.dirty &&
+        !bgDraft.conflictCopyPath
       ) {
         bgDraft.content = noteRes.content;
+        if (noteRes.diskVersion) {
+          bgDraft.baseDiskVersion = noteRes.diskVersion;
+        }
       } else if (block && !bgDraft.content.includes(block)) {
+        if (
+          noteRes.diskVersion &&
+          (!bgDraft.baseDiskVersion ||
+            !noteRes.previousDiskVersion ||
+            bgDraft.baseDiskVersion === noteRes.previousDiskVersion)
+        ) {
+          bgDraft.baseDiskVersion = noteRes.diskVersion;
+        }
         bgDraft.content = appendMarkdownBlockCleanly(bgDraft.content, block);
         bgDraft.editRev += 1;
         bgDraft.dirty = true;
@@ -744,11 +840,7 @@ async function reconcileAppendedNoteResponse({
   if (el.noteEditor.disabled || !state.notePath) {
     if (block && writtenNotePath) {
       const list = state.pendingReconcileBlocks.get(originPaperId) || [];
-      list.push({
-        notePath: writtenNotePath,
-        notesDir: writtenNotesDir,
-        appendedBlock: block,
-      });
+      list.push(makeQueuedRecord());
       state.pendingReconcileBlocks.set(originPaperId, list);
     }
     return;
@@ -766,6 +858,7 @@ async function reconcileAppendedNoteResponse({
     notePath: state.notePath,
     notesDir: currentActiveDir,
     notesDirEpoch: state.notesDirEpoch,
+    baseDiskVersion: noteRes.diskVersion || '',
   });
   if (!draft) return;
 
@@ -774,10 +867,14 @@ async function reconcileAppendedNoteResponse({
     state.paperOpenSeq === originOpenSeq &&
     draft.editRev === originEditRev &&
     !draft.dirty &&
+    !draft.conflictCopyPath &&
     el.noteEditor.value === draft.content;
 
   if (isExactUnchangedSession) {
     draft.content = noteRes.content;
+    if (noteRes.diskVersion) {
+      draft.baseDiskVersion = noteRes.diskVersion;
+    }
     el.noteEditor.value = noteRes.content;
     if (state.notePreviewMode) renderNotePreview();
     updateNoteSaveStatusUi(draft);
@@ -786,6 +883,15 @@ async function reconcileAppendedNoteResponse({
 
   // Either same paper was reopened (`A -> B -> A` before callback finished) OR user typed concurrently!
   if (!block) return;
+  if (
+    noteRes.diskVersion &&
+    (!draft.baseDiskVersion ||
+      !noteRes.previousDiskVersion ||
+      draft.baseDiskVersion === noteRes.previousDiskVersion)
+  ) {
+    draft.baseDiskVersion = noteRes.diskVersion;
+  }
+
   const currentEditorText = el.noteEditor.value;
   if (currentEditorText.includes(block)) {
     // Already present in editor (e.g. openPaper read disk after appendToNote finished) -> prevent duplicate!
@@ -807,6 +913,9 @@ async function reconcileAppendedNoteResponse({
   draft.content = merged;
   if (merged === noteRes.content && !draft.dirty) {
     // Disk already matches `merged` byte-for-byte (e.g. A -> B -> A reopen with no intermediate edits yet)
+    if (noteRes.diskVersion) {
+      draft.baseDiskVersion = noteRes.diskVersion;
+    }
     updateNoteSaveStatusUi(draft);
   } else {
     draft.editRev += 1;
@@ -1241,19 +1350,35 @@ async function selectAndOpenPaper(paper) {
     state.notePath = openRes.note.notePath;
 
     let resolvedContent = hasUnsavedErrorDraft ? existingDraft.content : openRes.note.content;
-    resolvedContent = drainQueuedBlocksForNotePath(
+    const initialBaseVer = hasUnsavedErrorDraft
+      ? existingDraft.baseDiskVersion || openRes.note.diskVersion || ''
+      : openRes.note.diskVersion || '';
+    const drained = drainQueuedBlocksForNotePath(
       paper.id,
       openRes.note.notePath,
-      resolvedContent
+      resolvedContent,
+      initialBaseVer
     );
+    resolvedContent = drained.content;
 
     const activeDraft = ensureNoteDraft(paper, {
       notePath: openRes.note.notePath,
       notesDir: openRes.note.notesDir || state.config.notesDir || '',
       notesDirEpoch: openDirEpoch,
       content: resolvedContent,
+      baseDiskVersion: drained.diskVersion || openRes.note.diskVersion || '',
       resetClean: !hasUnsavedErrorDraft,
     });
+    if (
+      !hasUnsavedErrorDraft &&
+      activeDraft &&
+      resolvedContent !== openRes.note.content &&
+      (!drained.lastFullDiskContent || resolvedContent !== drained.lastFullDiskContent)
+    ) {
+      activeDraft.editRev += 1;
+      activeDraft.dirty = true;
+      flushPaperNoteDraft(paper.id).catch(() => {});
+    }
 
     el.noteFileLabel.textContent = openRes.note.notePath.split(/[/\\]/).pop();
     el.noteFileLabel.title = openRes.note.notePath;
@@ -2578,15 +2703,155 @@ function closeSettingsModal() {
   syncAiBounds();
 }
 
+/**
+ * Unified Note Session Recovery invariant across all three settings-save exits
+ * (1: successful reload, 2: user cancel, 3: failed migration/save):
+ * Before `#note-editor` unlocks for typing, every confirmed on-disk append targeting
+ * the active directory & file MUST already be merged into `draft.content` + `el.noteEditor.value`
+ * with an up-to-date `baseDiskVersion`.
+ */
+function restoreActiveDirNoteSessionsSync(snap) {
+  const activeDirNorm = normalizePathForCompare(state.config.notesDir || '');
+  const activePaperId = state.activePaper && state.activePaper.id;
+
+  // 1. Reconcile any queued blocks for background drafts belonging to the active directory
+  for (const queuedPaperId of [...state.pendingReconcileBlocks.keys()]) {
+    if (queuedPaperId === activePaperId) continue;
+    const bgDraft = state.noteDrafts.get(queuedPaperId);
+    if (!bgDraft || !bgDraft.notePath) continue;
+    if (
+      activeDirNorm &&
+      bgDraft.notesDir &&
+      normalizePathForCompare(bgDraft.notesDir) !== activeDirNorm
+    ) {
+      continue;
+    }
+    const d = drainQueuedBlocksForNotePath(
+      queuedPaperId,
+      bgDraft.notePath,
+      bgDraft.content,
+      bgDraft.baseDiskVersion
+    );
+    if (d.drainedCount > 0) {
+      bgDraft.content = d.content;
+      if (d.diskVersion) bgDraft.baseDiskVersion = d.diskVersion;
+      if (bgDraft.dirty || (d.lastFullDiskContent && d.content !== d.lastFullDiskContent)) {
+        bgDraft.editRev += 1;
+        bgDraft.dirty = true;
+        flushPaperNoteDraft(queuedPaperId).catch(() => {});
+      }
+    }
+  }
+
+  // 2. Reconcile active paper editor & draft
+  const restorePath = (snap && snap.prevNotePath) || state.notePath;
+  if (restorePath) {
+    state.notePath = restorePath;
+  }
+  if (!state.activePaper || !restorePath) return;
+
+  const activeDraft = ensureNoteDraft(state.activePaper, {
+    notePath: restorePath,
+    notesDir: state.config.notesDir || '',
+    notesDirEpoch: state.notesDirEpoch,
+    content: el.noteEditor.value,
+  });
+  if (!activeDraft) return;
+
+  const baseText = activeDraft.dirty ? activeDraft.content : el.noteEditor.value;
+  const drained = drainQueuedBlocksForNotePath(
+    state.activePaper.id,
+    restorePath,
+    baseText,
+    activeDraft.baseDiskVersion
+  );
+  if (drained.drainedCount > 0) {
+    activeDraft.content = drained.content;
+    if (drained.diskVersion) {
+      activeDraft.baseDiskVersion = drained.diskVersion;
+    }
+    el.noteEditor.value = drained.content;
+    if (state.notePreviewMode) {
+      renderNotePreview();
+    }
+    if (
+      activeDraft.dirty ||
+      (drained.lastFullDiskContent && drained.content !== drained.lastFullDiskContent)
+    ) {
+      activeDraft.editRev += 1;
+      activeDraft.dirty = true;
+      flushPaperNoteDraft(state.activePaper.id).catch(() => {});
+    }
+  }
+  updateNoteSaveStatusUi(activeDraft);
+}
+
+async function syncActiveCleanNoteFromDiskBeforeUnlock(snap) {
+  restoreActiveDirNoteSessionsSync(snap);
+  if (!state.activePaper) return;
+  const restorePath = (snap && snap.prevNotePath) || state.notePath;
+  if (!restorePath) return;
+  const draft = state.noteDrafts.get(state.activePaper.id);
+  if (draft && draft.dirty) return;
+
+  const targetPaper = state.activePaper;
+  const openSeqSnapshot = state.paperOpenSeq;
+  const dirEpochSnapshot = state.notesDirEpoch;
+  try {
+    const fresh = await api.reloadPaperNote(targetPaper);
+    if (
+      state.activePaper &&
+      state.activePaper.id === targetPaper.id &&
+      state.paperOpenSeq === openSeqSnapshot &&
+      state.notesDirEpoch === dirEpochSnapshot
+    ) {
+      const drained = drainQueuedBlocksForNotePath(
+        targetPaper.id,
+        fresh.notePath,
+        fresh.content,
+        fresh.diskVersion || ''
+      );
+      state.notePath = fresh.notePath;
+      const syncedDraft = ensureNoteDraft(targetPaper, {
+        notePath: fresh.notePath,
+        notesDir: fresh.notesDir || state.config.notesDir || '',
+        notesDirEpoch: dirEpochSnapshot,
+        content: drained.content,
+        baseDiskVersion: drained.diskVersion || fresh.diskVersion || '',
+        resetClean: true,
+      });
+      el.noteFileLabel.textContent = fresh.notePath.split(/[/\\]/).pop();
+      el.noteFileLabel.title = fresh.notePath;
+      el.noteEditor.value = drained.content;
+      if (state.notePreviewMode) renderNotePreview();
+      if (
+        syncedDraft &&
+        drained.content !== fresh.content &&
+        (!drained.lastFullDiskContent || drained.content !== drained.lastFullDiskContent)
+      ) {
+        syncedDraft.editRev += 1;
+        syncedDraft.dirty = true;
+        await flushPaperNoteDraft(targetPaper.id);
+      } else {
+        updateNoteSaveStatusUi(syncedDraft);
+      }
+    }
+  } catch (_) {}
+}
+
 function abortPreCommitSettingsSave({ closeModal = false } = {}) {
   const snap = state.preSaveSnapshot;
   state.preSaveSnapshot = null;
+
+  // Synchronously drain & merge all completed appends into active-dir drafts & editor BEFORE unlocking!
+  restoreActiveDirNoteSessionsSync(snap);
+
   state.isSavingSettings = false;
   state.settingsSavePhase = 'idle';
   state.isSwitchingNotesDir = false;
 
   if (snap) {
-    state.notePath = snap.prevNotePath;
+    state.notePath = snap.prevNotePath || state.notePath;
     el.noteEditor.disabled = !snap.wasEditorEnabled;
     el.btnCaptureAiReply.disabled = !snap.wasEditorEnabled;
   }
@@ -2695,6 +2960,8 @@ el.btnSaveSettings.addEventListener('click', async () => {
     return;
   }
   if (!flushRes.ok) {
+    await syncActiveCleanNoteFromDiskBeforeUnlock(state.preSaveSnapshot);
+    if (saveToken !== state.settingsSaveToken) return;
     abortPreCommitSettingsSave({ closeModal: false });
     return;
   }
@@ -2709,6 +2976,8 @@ el.btnSaveSettings.addEventListener('click', async () => {
       return;
     }
     if (!postMutationFlush.ok) {
+      await syncActiveCleanNoteFromDiskBeforeUnlock(state.preSaveSnapshot);
+      if (saveToken !== state.settingsSaveToken) return;
       abortPreCommitSettingsSave({ closeModal: false });
       return;
     }
@@ -2750,6 +3019,7 @@ el.btnSaveSettings.addEventListener('click', async () => {
       autoBindNewSession: el.cfgAutoBindSession.checked,
     });
   } catch (err) {
+    await syncActiveCleanNoteFromDiskBeforeUnlock(state.preSaveSnapshot);
     abortPreCommitSettingsSave({ closeModal: false });
     showToast(`保存设置失败: ${err.message || err}`, 4000);
     return;
@@ -2771,17 +3041,22 @@ el.btnSaveSettings.addEventListener('click', async () => {
         ) {
           state.noteReloadError = '';
           state.notePath = reloaded.notePath;
-          const mergedContent = drainQueuedBlocksForNotePath(
+          const drained = drainQueuedBlocksForNotePath(
             targetPaper.id,
             reloaded.notePath,
-            reloaded.content
+            reloaded.content,
+            reloaded.diskVersion || ''
           );
-          const needsDiskSync = mergedContent !== reloaded.content;
+          const mergedContent = drained.content;
+          const needsDiskSync =
+            mergedContent !== reloaded.content &&
+            (!drained.lastFullDiskContent || mergedContent !== drained.lastFullDiskContent);
           const freshDraft = ensureNoteDraft(targetPaper, {
             notePath: reloaded.notePath,
             notesDir: reloaded.notesDir || nextNotesDir,
             notesDirEpoch: newDirEpoch,
             content: mergedContent,
+            baseDiskVersion: drained.diskVersion || reloaded.diskVersion || '',
             resetClean: true,
           });
           el.noteFileLabel.textContent = reloaded.notePath.split(/[/\\]/).pop();
@@ -2812,6 +3087,7 @@ el.btnSaveSettings.addEventListener('click', async () => {
         showToast(`⚠️ 重新加载新目录笔记失败（已锁定只读防止误写）: ${errMsg}`, 4800);
       }
     } else if (!dirChanged && state.preSaveSnapshot) {
+      restoreActiveDirNoteSessionsSync(state.preSaveSnapshot);
       el.noteEditor.disabled = !state.preSaveSnapshot.wasEditorEnabled;
       el.btnCaptureAiReply.disabled = !state.preSaveSnapshot.wasEditorEnabled;
     }

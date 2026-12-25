@@ -55,6 +55,10 @@ function compareFileNames(a, b) {
 
 const DEFAULT_FRONT_MATTER_MAX_BYTES = 65536;
 
+function computeNoteContentVersion(text) {
+  return crypto.createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex');
+}
+
 function parseYamlIdentityBlock(yamlBlock) {
   if (!yamlBlock) {
     return { paperId: '', title: '', doi: '' };
@@ -211,6 +215,69 @@ function classifyFrontMatterOwnership(fm, targetPaperId, legacyId = '') {
     return 'headerless';
   }
   return 'indeterminate';
+}
+
+/**
+ * Validate proposed in-memory Markdown note text BEFORE writing to disk so an in-progress
+ * unclosed YAML fence (`---` edited to `--`) never corrupts the on-disk file or locks out
+ * subsequent valid edits once the user finishes typing `---`.
+ */
+function inspectMarkdownContentFrontMatter(
+  content,
+  { maxBytes = DEFAULT_FRONT_MATTER_MAX_BYTES } = {}
+) {
+  const normalized = String(content ?? '').replace(/^\uFEFF/, '');
+  if (!normalized) {
+    return { status: 'no-front-matter', hasFrontMatter: false, paperId: '', title: '', doi: '' };
+  }
+  if (/^---[ \t]*$/.test(normalized)) {
+    return { status: 'truncated-eof', hasFrontMatter: true, paperId: '', title: '', doi: '' };
+  }
+  const openMatch = normalized.match(/^---[ \t]*\r?\n/);
+  if (!openMatch) {
+    return { status: 'no-front-matter', hasFrontMatter: false, paperId: '', title: '', doi: '' };
+  }
+
+  const rawBuf = Buffer.from(normalized, 'utf8');
+  const reachedEof = rawBuf.length <= maxBytes;
+  const head = reachedEof ? normalized : rawBuf.subarray(0, maxBytes).toString('utf8');
+  const afterOpen = head.slice(openMatch[0].length);
+  const endMatch = reachedEof
+    ? afterOpen.match(/(?:^|\r?\n)---[ \t]*(?:\r?\n|$)/)
+    : afterOpen.match(/(?:^|\r?\n)---[ \t]*\r?\n/);
+
+  if (endMatch) {
+    const yamlBlock = afterOpen.slice(0, endMatch.index);
+    // Catch broken 2-dash fence line (`--` alone on a line) even if a Markdown `---` rule exists lower in body
+    if (/^--[ \t]*$/m.test(yamlBlock)) {
+      return {
+        status: 'truncated-eof',
+        hasFrontMatter: true,
+        ...parseYamlIdentityBlock(yamlBlock),
+      };
+    }
+    return {
+      status: 'parsed',
+      hasFrontMatter: true,
+      ...parseYamlIdentityBlock(yamlBlock),
+    };
+  }
+
+  if (reachedEof) {
+    return {
+      status: 'truncated-eof',
+      hasFrontMatter: true,
+      ...parseYamlIdentityBlock(afterOpen),
+    };
+  }
+
+  const lastNl = afterOpen.lastIndexOf('\n');
+  const completePrefix = lastNl >= 0 ? afterOpen.slice(0, lastNl) : '';
+  return {
+    status: 'exceeded-limit',
+    hasFrontMatter: true,
+    ...parseYamlIdentityBlock(completePrefix),
+  };
 }
 
 class StorageService {
@@ -1021,8 +1088,36 @@ class StorageService {
         notePath,
         notesDir: activeDir,
         content,
+        diskVersion: computeNoteContentVersion(content),
       };
     });
+  }
+
+  _allocateConflictCopyPath(notePath, contentVersion, requestedConflictPath = '') {
+    const dir = path.dirname(notePath);
+    if (requestedConflictPath) {
+      const resolvedReq = path.resolve(String(requestedConflictPath));
+      if (
+        normalizeDirKey(path.dirname(resolvedReq)) === normalizeDirKey(dir) &&
+        /\.conflict-\d{8}-\d{6}-[0-9a-f]{6}/i.test(path.basename(resolvedReq))
+      ) {
+        return resolvedReq;
+      }
+    }
+    const ext = path.extname(notePath) || '.md';
+    const stem = path.basename(notePath, ext);
+    const now = new Date();
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const ts = `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}-${pad2(
+      now.getHours()
+    )}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`;
+    const shortHash = String(contentVersion || '000000').slice(0, 6);
+    let candidate = path.join(dir, `${stem}.conflict-${ts}-${shortHash}${ext}`);
+    let seq = 2;
+    while (fs.existsSync(candidate)) {
+      candidate = path.join(dir, `${stem}.conflict-${ts}-${shortHash}-${seq++}${ext}`);
+    }
+    return candidate;
   }
 
   saveNote(paper, content, options = {}) {
@@ -1032,15 +1127,76 @@ class StorageService {
       options && options.expectedNotesDir && String(options.expectedNotesDir).trim()
         ? path.resolve(String(options.expectedNotesDir).trim())
         : '';
+    const baseVersion = options && options.baseVersion ? String(options.baseVersion) : '';
+    const requestedConflictPath =
+      options && options.conflictCopyPath ? String(options.conflictCopyPath) : '';
+
     return this._enqueueNoteOp(paper.id, async () => {
+      const contentStr = String(content ?? '');
+      const proposedFm = inspectMarkdownContentFrontMatter(contentStr);
+      const legacyId = paper && paper.key ? `zotero:${paper.key}` : '';
+      if (proposedFm.status === 'truncated-eof') {
+        const err = new Error('YAML 文件头尚未闭合（缺少结束 ---），已暂存草稿并保留磁盘上次有效版本');
+        err.code = 'INCOMPLETE_FRONT_MATTER';
+        throw err;
+      }
+      if (proposedFm.status === 'exceeded-limit') {
+        const err = new Error('YAML 文件头超过安全上限（64 KB）或未闭合，已暂存草稿并保留磁盘上次有效版本');
+        err.code = 'INCOMPLETE_FRONT_MATTER';
+        throw err;
+      }
+      if (classifyFrontMatterOwnership(proposedFm, paper.id, legacyId) === 'conflict') {
+        const err = new Error(
+          `拟保存内容的 YAML paper_id (${proposedFm.paperId}) 与当前文献 (${paper.id}) 不一致，已拒绝写入`
+        );
+        err.code = 'FRONT_MATTER_CONFLICT';
+        throw err;
+      }
+
       const targetDir = this._validateExplicitNoteTarget(paper, explicitPath, explicitDir);
       const notePath = explicitPath || this.resolveNotePath(paper, targetDir);
       ensureDir(path.dirname(notePath));
-      await fsp.writeFile(notePath, String(content ?? ''), 'utf8');
+
+      const newVersion = computeNoteContentVersion(contentStr);
+
+      if (baseVersion && fs.existsSync(notePath)) {
+        const liveDiskContent = await fsp.readFile(notePath, 'utf8');
+        const liveDiskVersion = computeNoteContentVersion(liveDiskContent);
+        if (liveDiskVersion === newVersion) {
+          return {
+            notePath,
+            notesDir: path.dirname(notePath),
+            savedAt: new Date().toISOString(),
+            diskVersion: liveDiskVersion,
+            conflict: false,
+          };
+        }
+        if (liveDiskVersion !== baseVersion) {
+          const conflictCopyPath = this._allocateConflictCopyPath(
+            notePath,
+            newVersion,
+            requestedConflictPath
+          );
+          await fsp.writeFile(conflictCopyPath, contentStr, 'utf8');
+          return {
+            notePath,
+            notesDir: path.dirname(notePath),
+            savedAt: new Date().toISOString(),
+            diskVersion: liveDiskVersion,
+            conflict: true,
+            conflictCopyPath,
+            conflictCopyVersion: newVersion,
+          };
+        }
+      }
+
+      await fsp.writeFile(notePath, contentStr, 'utf8');
       return {
         notePath,
         notesDir: path.dirname(notePath),
         savedAt: new Date().toISOString(),
+        diskVersion: newVersion,
+        conflict: false,
       };
     });
   }
@@ -1059,8 +1215,10 @@ class StorageService {
       ensureDir(path.dirname(notePath));
 
       let current = '';
+      let previousDiskVersion = '';
       if (fs.existsSync(notePath)) {
         current = await fsp.readFile(notePath, 'utf8');
+        previousDiskVersion = computeNoteContentVersion(current);
       } else {
         current = this._buildInitialNoteContent(paper);
       }
@@ -1075,6 +1233,8 @@ class StorageService {
         notesDir: path.dirname(notePath),
         content: updated,
         appendedBlock: trimmedBlock,
+        previousDiskVersion,
+        diskVersion: computeNoteContentVersion(updated),
       };
     });
   }
@@ -1115,6 +1275,8 @@ module.exports = {
   StorageService,
   sanitizeFilename,
   buildPaperStorageSlug,
+  computeNoteContentVersion,
   readMarkdownFrontMatterIdentity,
+  inspectMarkdownContentFrontMatter,
   classifyFrontMatterOwnership,
 };

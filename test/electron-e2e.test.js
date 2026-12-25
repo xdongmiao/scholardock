@@ -46,6 +46,28 @@ test('Standalone 1.1.2 Fourth-Audit Regression Script (check-scholar-112.cjs) pa
   }
 });
 
+test('Standalone 1.1.3 Fifth-Audit Regression Script (check-scholar-113.cjs) passes all 5 checks', () => {
+  const rootDir = path.resolve(__dirname, '..');
+  const scriptPath = path.join(rootDir, 'check-scholar-113.cjs');
+  const res = spawnSync(process.execPath, [scriptPath, rootDir], {
+    cwd: rootDir,
+    encoding: 'utf8',
+    timeout: 45000,
+    windowsHide: true,
+  });
+  assert.equal(
+    res.status,
+    0,
+    `check-scholar-113.cjs exited with ${res.status}:\n${res.stdout}\n${res.stderr}`
+  );
+  const rows = JSON.parse(res.stdout.trim());
+  assert.equal(Array.isArray(rows), true);
+  assert.equal(rows.length, 5);
+  for (const row of rows) {
+    assert.equal(row.pass, true, `Expected ${row.test} to pass, got: ${JSON.stringify(row)}`);
+  }
+});
+
 test('Full Hidden-Window Electron 33 Regression Suite (P1-1..5 & P2-1..6 & 1.1.1 Re-Audit)', async () => {
   const electronBin = require('electron');
   const rootDir = path.resolve(__dirname, '..');
@@ -95,5 +117,5 @@ test('Full Hidden-Window Electron 33 Regression Suite (P1-1..5 & P2-1..6 & 1.1.1
     );
   }
 
-  assert.equal(parsed.report.passed.length, 11);
+  assert.equal(parsed.report.passed.length, 12);
 });

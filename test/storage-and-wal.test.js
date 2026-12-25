@@ -9,7 +9,9 @@ const { DatabaseSync } = require('node:sqlite');
 
 const {
   StorageService,
+  computeNoteContentVersion,
   readMarkdownFrontMatterIdentity,
+  inspectMarkdownContentFrontMatter,
   classifyFrontMatterOwnership,
 } = require('../src/main/storage-service');
 const { loadZoteroSqliteLibrary } = require('../src/main/zotero-service');
@@ -634,6 +636,121 @@ test('Audit-4 P1-2: YAML front-matter reader distinguishes no-front-matter, pars
     assert.match(path.basename(openedHuge.notePath), /^Paper_L1_HUGEKEY1_[0-9a-f]{6,8}\.md$/);
     await storage.appendToNote(paperHuge, 'SAFE_HUGE_EXCERPT');
     assert.equal(fs.readFileSync(overLimitUnknown, 'utf8'), overLimitUnknownRaw);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Audit-5 P1-2 & P2-3: StorageService baseVersion preserves external Obsidian edits + conflict copy without file spam, and blocks unclosed YAML fences (even with body --- rules) before writing', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-rev-114-'));
+  const userDataDir = path.join(tmpRoot, 'userData');
+  const notesDir = path.join(tmpRoot, 'obsidian-vault');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  fs.mkdirSync(notesDir, { recursive: true });
+
+  try {
+    const storage = new StorageService({
+      userDataDir,
+      defaultZoteroInfo: { dataDir: path.join(tmpRoot, 'Zotero'), attachmentBaseDir: '' },
+      defaultDocumentsDir: tmpRoot,
+    });
+    storage.updateConfig({ notesDir });
+
+    const paper = {
+      id: 'zotero:1:OBS00001',
+      source: 'zotero',
+      libraryID: 1,
+      key: 'OBS00001',
+      title: 'Shared Vault Note',
+      authors: ['Ada Lovelace'],
+      year: '2026',
+    };
+
+    const init = await storage.loadOrInitNote(paper);
+    assert.equal(init.diskVersion, computeNoteContentVersion(init.content));
+
+    // 1) Proposed unclosed YAML fence (`---` edited to `--`) must reject BEFORE touching disk,
+    //    EVEN when a Markdown `---` horizontal rule exists lower in the note body!
+    const withBodyRule = `${init.content}\nSection 1\n\n---\n\nSection 2\n`;
+    const savedValid = await storage.saveNote(paper, withBodyRule, {
+      expectedNotePath: init.notePath,
+      expectedNotesDir: notesDir,
+      baseVersion: init.diskVersion,
+    });
+    assert.equal(savedValid.conflict, false);
+
+    const brokenFenceWithBodyRule = withBodyRule.replace('\n---\n\n#', '\n--\n\n#');
+    assert.equal(inspectMarkdownContentFrontMatter(brokenFenceWithBodyRule).status, 'truncated-eof');
+    await assert.rejects(
+      storage.saveNote(paper, brokenFenceWithBodyRule, {
+        expectedNotePath: init.notePath,
+        expectedNotesDir: notesDir,
+        baseVersion: savedValid.diskVersion,
+      }),
+      /YAML 文件头尚未闭合/
+    );
+    assert.equal(
+      fs.readFileSync(init.notePath, 'utf8'),
+      withBodyRule,
+      'Incomplete YAML edit must NEVER overwrite last valid file on disk'
+    );
+
+    // Proposed foreign paper_id in YAML must also reject before writing
+    const hijackedIdContent = withBodyRule.replace(
+      'paper_id: "zotero:1:OBS00001"',
+      'paper_id: "zotero:1:OTHER_PAPER"'
+    );
+    await assert.rejects(
+      storage.saveNote(paper, hijackedIdContent, {
+        expectedNotePath: init.notePath,
+        expectedNotesDir: notesDir,
+        baseVersion: savedValid.diskVersion,
+      }),
+      /paper_id.*不一致/
+    );
+
+    // Restoring valid closing `---` saves cleanly onto the same file
+    const repairedText = `${withBodyRule}\nREPAIRED_CLEANLY\n`;
+    const savedRepaired = await storage.saveNote(paper, repairedText, {
+      expectedNotePath: init.notePath,
+      expectedNotesDir: notesDir,
+      baseVersion: savedValid.diskVersion,
+    });
+    assert.equal(savedRepaired.conflict, false);
+    assert.equal(fs.readFileSync(init.notePath, 'utf8'), repairedText);
+
+    // 2) External edit (Obsidian) changes file on disk while ScholarDock holds `savedRepaired.diskVersion`
+    fs.appendFileSync(init.notePath, '\nOBSIDIAN_EXTERNAL_PARAGRAPH\n', 'utf8');
+    const externalDiskText = fs.readFileSync(init.notePath, 'utf8');
+
+    const localDraft1 = `${repairedText}\nSCHOLARDOCK_LOCAL_DRAFT_V1\n`;
+    const conflictRes1 = await storage.saveNote(paper, localDraft1, {
+      expectedNotePath: init.notePath,
+      expectedNotesDir: notesDir,
+      baseVersion: savedRepaired.diskVersion,
+    });
+    assert.equal(conflictRes1.conflict, true);
+    assert.ok(conflictRes1.conflictCopyPath);
+    assert.equal(
+      fs.readFileSync(init.notePath, 'utf8'),
+      externalDiskText,
+      'Main file in Obsidian vault must keep external edits 100% intact'
+    );
+    assert.equal(fs.readFileSync(conflictRes1.conflictCopyPath, 'utf8'), localDraft1);
+
+    // Subsequent edit in the same conflict session updates the SAME conflictCopyPath without spawning extra files
+    const localDraft2 = `${localDraft1}SCHOLARDOCK_LOCAL_DRAFT_V2\n`;
+    const conflictRes2 = await storage.saveNote(paper, localDraft2, {
+      expectedNotePath: init.notePath,
+      expectedNotesDir: notesDir,
+      baseVersion: savedRepaired.diskVersion,
+      conflictCopyPath: conflictRes1.conflictCopyPath,
+    });
+    assert.equal(conflictRes2.conflict, true);
+    assert.equal(conflictRes2.conflictCopyPath, conflictRes1.conflictCopyPath);
+    assert.equal(fs.readFileSync(conflictRes2.conflictCopyPath, 'utf8'), localDraft2);
+    const mdFilesInVault = fs.readdirSync(notesDir).filter((f) => f.endsWith('.md'));
+    assert.equal(mdFilesInVault.length, 2, 'Exactly 1 canonical note + 1 conflict copy expected');
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
