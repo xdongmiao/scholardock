@@ -490,8 +490,7 @@ function classifyAndSortPdfAttachments(attachments) {
   });
   if (classified.length >= 2 && classified.some((att) => att.variant === 'zh')) {
     if (!classified.some((att) => att.variant === 'orig')) {
-      const original = classified.find((att) => att.variant === 'default' && att.exists) ||
-        classified.find((att) => att.variant === 'default');
+      const original = classified.find((att) => att.variant === 'default');
       if (original) {
         original.variant = 'orig';
         original.label = '原版';
@@ -507,7 +506,7 @@ function classifyAndSortPdfAttachments(attachments) {
   }
   const rank = { orig: 0, default: 1, extra: 1, zh: 2 };
   return classified
-    .sort((a, b) => Number(b.exists) - Number(a.exists) || (rank[a.variant] ?? 1) - (rank[b.variant] ?? 1) || a._order - b._order)
+    .sort((a, b) => (rank[a.variant] ?? 1) - (rank[b.variant] ?? 1) || a._order - b._order)
     .map(({ _order, ...att }) => att);
 }
 
@@ -688,8 +687,9 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
                ${hasItemLibraryId ? 'COALESCE(i.libraryID, 1)' : '1'} AS libraryID
         FROM itemAttachments ia
         JOIN items i ON ia.itemID = i.itemID
-        WHERE (ia.contentType = 'application/pdf' OR LOWER(COALESCE(ia.path, '')) LIKE '%.pdf')
+         WHERE (ia.contentType = 'application/pdf' OR LOWER(COALESCE(ia.path, '')) LIKE '%.pdf')
         ${delClause}
+         ORDER BY ia.itemID ASC
         `
       );
       for (const att of attRows) {
@@ -764,8 +764,10 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
         abstractNote: f.abstractNote || '',
         tags: tagsByItem.get(itemID) || [],
         collections: collectionItemMap.get(itemID) || [],
-        pdfPath: primaryPdf ? primaryPdf.pdfPath : null,
-        pdfExists: primaryPdf ? primaryPdf.exists : false,
+         pdfPath: primaryPdf && primaryPdf.exists
+           ? primaryPdf.pdfPath
+           : (atts.find((att) => att.exists)?.pdfPath || primaryPdf?.pdfPath || null),
+         pdfExists: atts.some((att) => att.exists),
         attachments: atts,
         dateAdded: row.dateAdded || '',
         dateModified: row.dateModified || '',
@@ -833,7 +835,11 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
         const paper = found.paper;
         const att = found.att;
         annotations.push({
-          id: `zotero-ann:${Number(row.libraryID || 1)}:${Number(row.itemID)}`,
+          id: row.key
+            ? `zotero-ann:${Number(row.libraryID || 1)}:${String(row.key)}`
+            : `zotero-ann:${Number(row.libraryID || 1)}:${Number(row.itemID)}`,
+          zoteroKey: String(row.key || ''),
+          legacyId: `zotero-ann:${Number(row.libraryID || 1)}:${Number(row.itemID)}`,
           source: 'zotero',
           canonicalPaperId: paper.id,
           paperId: (paper.attachments || []).indexOf(att) <= 0
@@ -846,6 +852,7 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
           page: Number.isInteger(position.pageIndex) ? position.pageIndex + 1 : (parseInt(row.pageLabel, 10) || 1),
           rects: Array.isArray(position.rects) ? position.rects : [],
           nextPageRects: Array.isArray(position.nextPageRects) ? position.nextPageRects : [],
+          pageSegments: Array.isArray(position.pageSegments) ? position.pageSegments : [],
           type: row.type,
           text: String(row.text || ''),
           comment: cleanZoteroAnnotationHtml(row.comment),
@@ -960,7 +967,7 @@ async function overlayRecentItemsFromLocalApi(
       '/api/users/0/items/top?limit=25&sort=dateModified&direction=desc',
       1000
     );
-    if (!Array.isArray(recentTop) || recentTop.length === 0) return sqliteLib;
+    if (!Array.isArray(recentTop)) return sqliteLib;
 
     const colKeyToId = new Map();
     for (const c of sqliteLib.collections || []) {
@@ -971,6 +978,7 @@ async function overlayRecentItemsFromLocalApi(
     }
 
     const itemsById = new Map((sqliteLib.items || []).map((x) => [x.id, x]));
+    const annotationsById = new Map((sqliteLib.annotations || []).map((x) => [x.id, x]));
     function mergeItem(itemId, item) {
       const previous = itemsById.get(itemId);
       if (previous) {
@@ -986,6 +994,63 @@ async function overlayRecentItemsFromLocalApi(
       itemsById.set(itemId, { ...previous, ...item });
     }
     let mutated = false;
+
+    function findAttachmentByKey(parentKey) {
+      const key = String(parentKey || '');
+      let fallback = null;
+      for (const paper of itemsById.values()) {
+        for (const att of paper.attachments || []) {
+          if (String(att.attachmentKey || '') !== key) continue;
+          if (Number(paper.libraryID || 1) === 1) return { paper, att };
+          fallback ||= { paper, att };
+        }
+      }
+      return fallback;
+    }
+
+    function parseApiAnnotation(entry) {
+      const d = (entry && entry.data) || {};
+      if (d.itemType !== 'annotation' || !d.key || !d.parentItem) return null;
+      const found = findAttachmentByKey(d.parentItem);
+      if (!found) return null;
+      let position = {};
+      try {
+        position = d.annotationPosition && typeof d.annotationPosition === 'string'
+          ? JSON.parse(d.annotationPosition)
+          : (d.annotationPosition || {});
+      } catch (_) {}
+      const paper = found.paper;
+      const att = found.att;
+      const index = (paper.attachments || []).indexOf(att);
+      const libraryID = Number(paper.libraryID || 1);
+      const legacyId = d.itemID ? `zotero-ann:${libraryID}:${Number(d.itemID)}` : '';
+      return {
+        id: `zotero-ann:${libraryID}:${String(d.key)}`,
+        zoteroKey: String(d.key),
+        legacyId,
+        source: 'zotero',
+        canonicalPaperId: paper.id,
+        paperId: index <= 0 ? paper.id : `${paper.id}::att:${att.attachmentKey || index}`,
+        paperTitle: paper.title,
+        attachmentKey: att.attachmentKey,
+        attachmentLabel: att.label,
+        attachmentVariant: att.variant,
+        page: Number.isInteger(position.pageIndex)
+          ? position.pageIndex + 1
+          : (parseInt(d.annotationPageLabel, 10) || 1),
+        rects: Array.isArray(position.rects) ? position.rects : [],
+        nextPageRects: Array.isArray(position.nextPageRects) ? position.nextPageRects : [],
+        pageSegments: Array.isArray(position.pageSegments) ? position.pageSegments : [],
+        type: d.annotationType || d.type || 'highlight',
+        text: String(d.annotationText || d.text || ''),
+        comment: cleanZoteroAnnotationHtml(d.annotationComment || d.comment),
+        color: d.annotationColor || d.color || '#ffd400',
+        tags: Array.isArray(d.tags) ? d.tags.map((tag) => String(tag.tag || tag)).filter(Boolean) : [],
+        promoted: false,
+        createdAt: d.dateAdded || null,
+        updatedAt: d.dateModified || null,
+      };
+    }
 
     for (const entry of recentTop) {
       const d = (entry && entry.data) || {};
@@ -1090,8 +1155,10 @@ async function overlayRecentItemsFromLocalApi(
         collections: (d.collections || [])
           .map((ck) => colKeyToId.get(`${libraryID}:${ck}`) || colKeyToId.get(ck))
           .filter(Boolean),
-        pdfPath: primaryPdf?.pdfPath || null,
-        pdfExists: Boolean(primaryPdf?.exists),
+         pdfPath: primaryPdf && primaryPdf.exists
+           ? primaryPdf.pdfPath
+           : (attachments.find((att) => att.exists)?.pdfPath || primaryPdf?.pdfPath || null),
+         pdfExists: attachments.some((att) => att.exists),
         attachments,
         dateAdded: d.dateAdded || '',
         dateModified: d.dateModified || '',
@@ -1099,10 +1166,32 @@ async function overlayRecentItemsFromLocalApi(
       mutated = true;
     }
 
+    try {
+      const recentAnnotations = await fetchJson(
+        '/api/users/0/items?itemType=annotation&limit=50&sort=dateModified&direction=desc',
+        1000
+      );
+      if (Array.isArray(recentAnnotations)) {
+        for (const entry of recentAnnotations) {
+          const annotation = parseApiAnnotation(entry);
+          if (!annotation) continue;
+          const previousEntry = [...annotationsById.entries()].find(([id, item]) =>
+            id === annotation.id || id === annotation.legacyId || item.legacyId === annotation.legacyId ||
+            item.zoteroKey === annotation.zoteroKey
+          );
+          const previous = previousEntry ? previousEntry[1] : null;
+          annotationsById.set(annotation.id, { ...previous, ...annotation });
+          if (previousEntry && previousEntry[0] !== annotation.id) annotationsById.delete(previousEntry[0]);
+          mutated = true;
+        }
+      }
+    } catch (_) {}
+
     if (mutated) {
       return {
         ...sqliteLib,
         items: [...itemsById.values()],
+        annotations: [...annotationsById.values()],
       };
     }
   } catch (_) {}
@@ -1113,6 +1202,7 @@ module.exports = {
   detectZoteroPathsFromProfile,
   resolveZoteroAttachmentPath,
   classifyPdfAttachment,
+  classifyAndSortPdfAttachments,
   mergeSqliteWalSnapshot,
   readConsistentSqliteSnapshot,
   loadZoteroSqliteLibrary,

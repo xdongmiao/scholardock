@@ -74,6 +74,9 @@ const state = {
     paperId: null,
   },
   annotations: [],
+  annotationMutationSeq: 0,
+  annotationMutationLog: [],
+  libraryRefreshSeq: 0,
 };
 
 // ==================== DOM ELEMENTS ====================
@@ -327,6 +330,7 @@ const { updateSessionBindUi, updateProviderTabsUi } = setupAiPanel({
 });
 const reader = setupReader({ ...ui, notes, dispatchScreenshotForPaper, renderPaperList, updateSessionBindUi });
 annotations = createAnnotationsController({ ...ui, notes, scrollToPage: (...args) => reader.scrollToPage(...args), selectAndOpenPaper: openPaperFromUi });
+state.annotationsController = annotations;
 window.__scholarDockAnnotations = annotations;
 const { selectAndOpenPaper, scrollToPage, flushPendingProgress, setCropMode, syncAiSendControlsEnabled, isNoteOperationReadyForActivePaper } = reader;
 const { setupSplitters, syncAiBounds, applySavedLayout, clampLayoutToWindow } = setupLayout({
@@ -403,6 +407,7 @@ window.__scholarDockDebug = {
   flushAllDirtyNoteDrafts,
   scrollToPage,
   closePaperTab,
+  refreshLibrary,
   setViewMode,
   getOpenPaperTabs: () => state.openPaperTabs,
   getPdfRenderStats: () => {

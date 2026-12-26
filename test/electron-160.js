@@ -34,14 +34,50 @@ function pdf(text = 'Annotation fixture') {
   return Buffer.from(out);
 }
 
+function multiPagePdf(pageCount = 8) {
+  const pageIds = Array.from({ length: pageCount }, (_, i) => 3 + i);
+  const contentIds = Array.from({ length: pageCount }, (_, i) => 3 + pageCount + i);
+  const fontId = 3 + pageCount * 2;
+  const objs = [
+    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+    '2 0 obj\n<< /Type /Pages /Kids [' + pageIds.map((id) => id + ' 0 R').join(' ') +
+      '] /Count ' + pageCount + ' >>\nendobj\n',
+  ];
+  for (let i = 0; i < pageCount; i++) {
+    objs.push(
+      pageIds[i] + ' 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents ' +
+      contentIds[i] + ' 0 R /Resources << /Font << /F1 ' + fontId + ' 0 R >> >> >>\nendobj\n'
+    );
+  }
+  for (let i = 0; i < pageCount; i++) {
+    const stream = 'BT /F1 8 Tf 10 100 Td (Page ' + (i + 1) + ') Tj ET';
+    objs.push(contentIds[i] + ' 0 obj\n<< /Length ' + Buffer.byteLength(stream) +
+      ' >>\nstream\n' + stream + '\nendstream\nendobj\n');
+  }
+  objs.push(fontId + ' 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n');
+  let out = '%PDF-1.4\n';
+  const offsets = [0];
+  for (const obj of objs) {
+    offsets.push(Buffer.byteLength(out));
+    out += obj;
+  }
+  const xref = Buffer.byteLength(out);
+  out += 'xref\n0 ' + (fontId + 1) + '\n0000000000 65535 f \n';
+  for (let i = 1; i <= fontId; i++) out += String(offsets[i]).padStart(10, '0') + ' 00000 n \n';
+  out += 'trailer\n<< /Size ' + (fontId + 1) + ' /Root 1 0 R >>\nstartxref\n' + xref + '\n%%EOF\n';
+  return Buffer.from(out);
+}
+
 async function main() {
   await app.whenReady();
   app.setPath('userData', path.join(root, 'user-data'));
   const storage = new StorageService({ userDataDir: path.join(root, 'user-data'), defaultDocumentsDir: root });
   const pdfOrig = path.join(root, 'paper-orig.pdf');
   const pdfZh = path.join(root, 'paper_zh.pdf');
+  const pdfWide = path.join(root, 'paper-eight-pages.pdf');
   fs.writeFileSync(pdfOrig, pdf('Original English Text'));
   fs.writeFileSync(pdfZh, pdf('Chinese Translated Text'));
+  fs.writeFileSync(pdfWide, multiPagePdf());
 
   const paper = {
     id: 'zotero:1:ANN160',
@@ -80,7 +116,7 @@ async function main() {
     await new Promise((r) => setTimeout(r, 25));
   }
 
-  // Verify zero corrupted '???' placeholders in index.html controls
+  // Verify there are no corrupted question-mark placeholders in index.html controls
   const btnTexts = await run(`({
     navTitle: document.getElementById('btn-nav-annotations').title,
     annBtn: document.querySelector('#selection-toolbar button[data-action="annotate"]').textContent.trim(),
@@ -186,7 +222,60 @@ async function main() {
   assert.equal(wsCounts.aCount, 2);
   assert.equal(wsCounts.anims, 0);
 
-  fs.writeFileSync(report, JSON.stringify({ ok: true, passed: ['highlights', 'popover-note', 'annotation-sidebar'] }));
+  // 1.6.1 race guards
+  await run("(async () => { const ctl = window.__scholarDockAnnotations; const st = window.__scholarDockDebug.getState(); const orig = st.annotations.find((a) => a.id === 'ann:orig1'); const zh = st.annotations.find((a) => a.id === 'ann:zh1'); await ctl.openPopover(orig, null); const input = document.getElementById('ann-comment-input'); input.value = 'captured-on-original'; input.dispatchEvent(new Event('input', { bubbles: true })); await ctl.openPopover(zh, null); await new Promise((resolve) => setTimeout(resolve, 180)); input.value = 'must-not-resurrect'; input.dispatchEvent(new Event('input', { bubbles: true })); document.getElementById('btn-ann-delete').click(); await new Promise((resolve) => setTimeout(resolve, 180)); })()");
+  const raceCheck = await run("({ comment: window.__scholarDockDebug.getState().annotations.find((a) => a.id === 'ann:orig1')?.comment, zhPresent: window.__scholarDockDebug.getState().annotations.some((a) => a.id === 'ann:zh1') })");
+  assert.equal(raceCheck.comment, 'captured-on-original');
+  assert.equal(raceCheck.zhPresent, false);
+
+  // Markdown promotion escapes structural input.
+  await run("(async () => { const ctl = window.__scholarDockAnnotations; const st = window.__scholarDockDebug.getState(); const ann = st.annotations.find((a) => a.id === 'ann:orig1'); await ctl.openPopover(ann, null); const input = document.getElementById('ann-comment-input'); input.value = '<img src=\"x\">\\n# injected heading'; input.dispatchEvent(new Event('input', { bubbles: true })); await ctl.flushPendingSaves(); document.getElementById('btn-ann-to-note').click(); await new Promise((resolve) => setTimeout(resolve, 180)); })()");
+  const markdownCheck = await run("document.querySelector('#note-editor').value");
+  assert.equal(markdownCheck.includes('\n# injected heading'), false);
+  assert.equal(markdownCheck.includes('![x]'), false);
+
+  // 1.6.1 three-page segmentation and badge placement
+  const widePaper = {
+    id: 'local:WIDE160',
+    source: 'local',
+    key: 'WIDE160',
+    title: 'Eight Page Fixture',
+    pdfPath: pdfWide,
+    pdfExists: true,
+    attachments: [],
+  };
+  const widePaperJson = JSON.stringify(widePaper);
+  await run("(async () => { const p = " + widePaperJson + "; const st = window.__scholarDockDebug.getState(); st.localLibrary.items.push(p); window.__scholarDockRenderPaperList?.(); await window.__scholarDockOpenPaperVariant(p); })()");
+  await run("(async () => { const st = window.__scholarDockDebug.getState(); st.annotations = [{ id: 'ann:wide', paperId: 'local:WIDE160', canonicalPaperId: 'local:WIDE160', paperTitle: 'Eight Page Fixture', page: 1, rects: [[10, 10, 100, 30]], pageSegments: [{ page: 1, rects: [[10, 10, 100, 30]] }, { page: 2, rects: [[10, 10, 100, 30]] }, { page: 3, rects: [[10, 10, 50, 30], [60, 10, 100, 30]] }], nextPageRects: [], text: 'three pages', comment: 'segmented', tags: [], color: '#ffd400', promoted: false }]; window.__scholarDockAnnotations.renderAll(); await new Promise((resolve) => setTimeout(resolve, 250)); })()");
+  const segmentCheck = await run("({ pages: [1,2,3].map((p) => document.querySelectorAll('.pdf-page-slot[data-page=\"' + p + '\"] .sd-highlight-rect').length), badges: document.querySelectorAll('.sd-highlight-badge').length })");
+  assert.deepEqual(segmentCheck.pages, [1, 1, 2]);
+  assert.equal(segmentCheck.badges, 1);
+
+  // 1.6.1 orphan attachment cards cannot navigate to another PDF and can be cleaned.
+  await run("(async () => { const p = " + JSON.stringify(paper) + "; const st = window.__scholarDockDebug.getState(); await window.__scholarDockDebug.selectAndOpenPaper(p); st.annotations = [{ id: 'ann:orphan', paperId: p.id + '::att:MISSING_ATT', canonicalPaperId: p.id, attachmentKey: 'MISSING_ATT', paperTitle: p.title, page: 1, rects: [[1,1,2,2]], pageSegments: [], nextPageRects: [], text: 'orphan', comment: '', tags: [], color: '#ffd400', promoted: false }]; st.readerNavView = 'annotations'; window.__scholarDockAnnotations.renderPanel(); })()");
+  const orphanBefore = await run("({ text: document.querySelector('#reader-annotations-panel .annotation-card')?.textContent || '', active: window.__scholarDockDebug.getState().activePaper.id })");
+  assert.ok(orphanBefore.text.includes('源附件缺失'));
+  await run("document.querySelector('#reader-annotations-panel .annotation-card').click(); document.querySelector('#reader-annotations-panel .annotation-card .link-btn').click()");
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  const orphanAfter = await run("({ count: window.__scholarDockDebug.getState().annotations.filter((a) => a.id === 'ann:orphan').length, active: window.__scholarDockDebug.getState().activePaper.id })");
+  assert.equal(orphanAfter.count, 0);
+  assert.equal(orphanAfter.active, paper.id);
+
+  // 1.6.1 refresh merge keeps mutations recorded while a stale snapshot is pending.
+  const refreshCheck = await run("(async () => { const st = window.__scholarDockDebug.getState(); const oldRefresh = window.scholarDock.refreshLibrary; const stale = [{ id: 'ann:refresh', paperId: 'local:WIDE160', canonicalPaperId: 'local:WIDE160', page: 1, rects: [], pageSegments: [], nextPageRects: [], text: 'old', comment: 'old', tags: [], color: '#ffd400', promoted: false }]; st.annotations = stale.slice(); window.scholarDock.refreshLibrary = () => new Promise((resolve) => setTimeout(() => resolve({ zoteroLibrary: st.zoteroLibrary, localLibrary: st.localLibrary, zoteroPing: st.zoteroPing, bindings: st.bindings, annotations: stale }), 80)); const pending = window.__scholarDockDebug.refreshLibrary(); st.annotationMutationSeq += 1; st.annotationMutationLog.push({ seq: st.annotationMutationSeq, operation: 'upsert', annotationId: 'ann:refresh', record: { ...stale[0], comment: 'during-refresh' } }); st.annotationMutationSeq += 1; st.annotationMutationLog.push({ seq: st.annotationMutationSeq, operation: 'delete', annotationId: 'ann:deleted-during-refresh', record: null }); await pending; window.scholarDock.refreshLibrary = oldRefresh; const current = st.annotations.find((a) => a.id === 'ann:refresh'); return { comment: current?.comment, deleted: st.annotations.some((a) => a.id === 'ann:deleted-during-refresh') }; })()");
+  assert.equal(refreshCheck.comment, 'during-refresh');
+  assert.equal(refreshCheck.deleted, false);
+
+  // 1.6.1 hard canvas cap under a tiny scale and eight visible pages.
+  await run("(async () => { const st = window.__scholarDockDebug.getState(); st.scaleMode = '0.25'; st.pdfViewerEngine.setScale(st.currentRenderState, '0.25'); st.currentRenderState.pdfViewer.update(); await new Promise((resolve) => setTimeout(resolve, 900)); })()");
+  const capA = await run('window.__scholarDockDebug.getPdfRenderStats()');
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const capB = await run('window.__scholarDockDebug.getPdfRenderStats()');
+  assert.ok(capA.liveCanvases <= 6, JSON.stringify(capA));
+  assert.ok(capB.liveCanvases <= 6, JSON.stringify(capB));
+  assert.ok(capB.renderedPages - capA.renderedPages < 8, JSON.stringify({ capA, capB }));
+
+  fs.writeFileSync(report, JSON.stringify({ ok: true, passed: ['highlights', 'popover-note', 'annotation-sidebar', 'annotation-race-and-safety', 'segments-orphans-refresh-cap'] }));
   win.destroy();
   app.quit();
 }

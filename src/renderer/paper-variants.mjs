@@ -8,11 +8,19 @@ export function toCanonicalPaper(paper) {
   return { ...paper, id: canonicalId, title: paper?.baseTitle || paper?.title };
 }
 
+function orderAttachments(attachments) {
+  const rank = { orig: 0, default: 1, extra: 1, zh: 2 };
+  return attachments
+    .map((att, index) => ({ att, index }))
+    .sort((a, b) => (rank[a.att.variant] ?? 1) - (rank[b.att.variant] ?? 1) || a.index - b.index)
+    .map(({ att }) => att);
+}
+
 export function getPaperVariants(paper) {
   if (!paper) return [];
   const canonicalId = getCanonicalPaperId(paper);
   const baseTitle = paper.baseTitle || paper.title;
-  const attachments = Array.isArray(paper.attachments) ? paper.attachments : [];
+  const attachments = orderAttachments(Array.isArray(paper.attachments) ? paper.attachments : []);
   if (attachments.length < 2) return [{ ...paper, id: canonicalId, canonicalPaperId: canonicalId, baseTitle }];
   return attachments.map((att, index) => ({
     ...paper,

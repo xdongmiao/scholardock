@@ -15,7 +15,7 @@ const {
   imageFormat,
 } = require('./local-files');
 const { NoteRepository } = require('./notes/repository');
-const { toCanonicalPaper } = require('./paper-variants');
+const { getCanonicalPaperId, toCanonicalPaper } = require('./paper-variants');
 const {
   computeNoteContentVersion,
   readMarkdownFrontMatterIdentity,
@@ -27,6 +27,113 @@ function ensureDir(dirPath) {
   if (!fs.existsSync(dirPath)) {
     fs.mkdirSync(dirPath, { recursive: true });
   }
+}
+
+const MAX_ANNOTATION_TEXT = 200000;
+const MAX_ANNOTATION_TAGS = 64;
+const MAX_ANNOTATION_TAG_LENGTH = 128;
+const MAX_ANNOTATION_RECTS = 512;
+const MAX_ANNOTATION_SEGMENTS = 128;
+
+function annotationText(value, field, max = MAX_ANNOTATION_TEXT) {
+  const text = String(value ?? '');
+  if (text.length > max || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text)) {
+    throw new Error(`批注字段无效: ${field}`);
+  }
+  return text;
+}
+
+function normalizeAnnotationRects(value, field) {
+  if (value == null) return [];
+  if (!Array.isArray(value) || value.length > MAX_ANNOTATION_RECTS) {
+    throw new Error(`批注矩形无效: ${field}`);
+  }
+  return value.map((rect) => {
+    if (!Array.isArray(rect) || rect.length !== 4 || rect.some((n) => !Number.isFinite(Number(n)))) {
+      throw new Error(`批注矩形无效: ${field}`);
+    }
+    return rect.map((n) => Number(n));
+  });
+}
+
+function normalizeAnnotationSegments(value) {
+  if (value == null) return [];
+  if (!Array.isArray(value) || value.length > MAX_ANNOTATION_SEGMENTS) {
+    throw new Error('批注跨页分段无效');
+  }
+  const segments = value.map((segment) => {
+    if (!segment || !Number.isSafeInteger(Number(segment.page)) || Number(segment.page) < 1) {
+      throw new Error('批注跨页页码无效');
+    }
+    return { page: Number(segment.page), rects: normalizeAnnotationRects(segment.rects, 'pageSegments') };
+  }).filter((segment) => segment.rects.length);
+  segments.sort((a, b) => a.page - b.page);
+  for (let i = 1; i < segments.length; i++) {
+    if (segments[i - 1].page === segments[i].page) throw new Error('批注跨页分段重复');
+  }
+  return segments;
+}
+
+function normalizeAnnotationTags(value) {
+  if (value == null) return [];
+  if (!Array.isArray(value) || value.length > MAX_ANNOTATION_TAGS) throw new Error('批注标签无效');
+  return [...new Set(value.map((tag) => annotationText(tag, 'tag', MAX_ANNOTATION_TAG_LENGTH)
+    .trim().replace(/^#+/, '').replace(/\s+/g, '_').replace(/[^\p{L}\p{N}_-]/gu, '_')
+    .replace(/^_+|_+$/g, '')).filter(Boolean))];
+}
+
+function normalizeAnnotationRecord(record, previous = {}) {
+  const safeRecord = {};
+  for (const [key, value] of Object.entries(record || {})) {
+    if (!['__proto__', 'prototype', 'constructor', 'allowRestore'].includes(key)) safeRecord[key] = value;
+  }
+  const id = String(safeRecord.id || `ann:${crypto.randomUUID()}`);
+  if (!id || id.length > 256 || /[\u0000-\u001f\u007f]/.test(id)) throw new Error('批注 ID 无效');
+  const paperId = annotationText(safeRecord.paperId ?? previous.paperId, 'paperId', 512).trim();
+  if (!paperId) throw new Error('批注必须绑定文献');
+  const canonicalPaperId = annotationText(
+    safeRecord.canonicalPaperId || getCanonicalPaperId(paperId),
+    'canonicalPaperId',
+    512
+  ).trim();
+  const page = safeRecord.page == null ? Number(previous.page) || 1 : Number(safeRecord.page);
+  if (!Number.isSafeInteger(page) || page < 1) throw new Error('批注页码无效');
+  const rects = normalizeAnnotationRects(safeRecord.rects ?? previous.rects, 'rects');
+  const nextPageRects = normalizeAnnotationRects(
+    safeRecord.nextPageRects ?? previous.nextPageRects,
+    'nextPageRects'
+  );
+  const pageSegments = normalizeAnnotationSegments(safeRecord.pageSegments ?? previous.pageSegments);
+  const color = /^#[0-9a-f]{6}$/i.test(String(safeRecord.color ?? previous.color ?? ''))
+    ? String(safeRecord.color).toLowerCase()
+    : (previous.color && /^#[0-9a-f]{6}$/i.test(previous.color) ? previous.color : '#ffd400');
+  const tags = safeRecord.tags === undefined ? normalizeAnnotationTags(previous.tags) : normalizeAnnotationTags(safeRecord.tags);
+  return {
+    ...previous,
+    ...safeRecord,
+    id,
+    paperId,
+    canonicalPaperId,
+    page,
+    rects,
+    nextPageRects,
+    pageSegments,
+    tags,
+    color,
+    paperTitle: annotationText(safeRecord.paperTitle ?? previous.paperTitle, 'paperTitle', 2000),
+    text: annotationText(safeRecord.text ?? previous.text, 'text'),
+    comment: annotationText(safeRecord.comment ?? previous.comment, 'comment'),
+    contextSnippet: annotationText(safeRecord.contextSnippet ?? previous.contextSnippet, 'contextSnippet'),
+    attachmentKey: safeRecord.attachmentKey == null
+      ? (previous.attachmentKey || null)
+      : annotationText(safeRecord.attachmentKey, 'attachmentKey', 256),
+    attachmentLabel: safeRecord.attachmentLabel == null
+      ? (previous.attachmentLabel || '')
+      : annotationText(safeRecord.attachmentLabel, 'attachmentLabel', 256),
+    attachmentVariant: safeRecord.attachmentVariant == null
+      ? (previous.attachmentVariant || '')
+      : annotationText(safeRecord.attachmentVariant, 'attachmentVariant', 64),
+  };
 }
 
 class StorageService {
@@ -262,14 +369,11 @@ class StorageService {
     const now = new Date().toISOString();
     const id = String(record.id || `ann:${crypto.randomUUID()}`);
     const previous = this.annotations.items[id] || {};
-    const tags = Array.isArray(record.tags)
-      ? [...new Set(record.tags.map((tag) => String(tag || '').trim().replace(/^#+/, '')).filter(Boolean))]
-      : (previous.tags || []);
+    if (record.id && this.annotations.tombstones[id] && record.allowRestore !== true) {
+      throw new Error('已删除的 Zotero 批注拒绝迟到更新');
+    }
     const saved = {
-      ...previous,
-      ...record,
-      id,
-      tags,
+      ...normalizeAnnotationRecord({ ...record, id }, previous),
       createdAt: previous.createdAt || record.createdAt || now,
       updatedAt: now,
     };
@@ -280,7 +384,8 @@ class StorageService {
   }
 
   deleteAnnotation(id) {
-    const key = String(id || '');
+    const key = String(id || '').trim();
+    if (!key || key.length > 256 || /[\u0000-\u001f\u007f]/.test(key)) throw new Error('批注 ID 无效');
     delete this.annotations.items[key];
     if (key.startsWith('zotero-ann:')) this.annotations.tombstones[key] = true;
     this._writeJson(this.annotationsPath, this.annotations);
@@ -290,10 +395,43 @@ class StorageService {
   mergeAnnotations(zoteroAnnotations = []) {
     const merged = new Map();
     for (const annotation of Array.isArray(zoteroAnnotations) ? zoteroAnnotations : []) {
-      if (!this.annotations.tombstones[annotation.id]) merged.set(annotation.id, { ...annotation });
+      const ids = [annotation.id, annotation.legacyId].filter(Boolean).map(String);
+      const localEntry = Object.entries(this.annotations.items).find(([localId, local]) =>
+        ids.includes(String(localId)) || ids.includes(String(local.id || '')) || ids.includes(String(local.legacyId || ''))
+      );
+      const local = localEntry ? localEntry[1] : null;
+      const tombstoned = ids.some((id) => this.annotations.tombstones[id]) ||
+        (local && this.annotations.tombstones[local.id]);
+      if (tombstoned) continue;
+      const record = local ? { ...annotation, ...local } : { ...annotation };
+      if (annotation.source === 'zotero') {
+        for (const key of ['id', 'legacyId', 'canonicalPaperId', 'paperId', 'paperTitle', 'attachmentKey',
+          'attachmentLabel', 'attachmentVariant', 'page', 'rects', 'nextPageRects', 'pageSegments', 'type',
+          'text', 'createdAt']) {
+          if (annotation[key] !== undefined) record[key] = annotation[key];
+        }
+        if (local?.updatedAt || annotation.updatedAt) {
+          const localTime = Date.parse(local?.updatedAt || '');
+          const remoteTime = Date.parse(annotation.updatedAt || '');
+          if (Number.isFinite(localTime) && Number.isFinite(remoteTime)) {
+            record.updatedAt = localTime >= remoteTime ? local.updatedAt : annotation.updatedAt;
+          } else if (local?.updatedAt && annotation.updatedAt) {
+            record.updatedAt = String(local.updatedAt) >= String(annotation.updatedAt)
+              ? local.updatedAt
+              : annotation.updatedAt;
+          } else {
+            record.updatedAt = local?.updatedAt || annotation.updatedAt;
+          }
+        }
+      }
+      merged.set(String(annotation.id), record);
     }
     for (const [id, annotation] of Object.entries(this.annotations.items)) {
       if (this.annotations.tombstones[id]) continue;
+      const alreadyMerged = [...merged.values()].some((item) =>
+        item.id === id || item.legacyId === id || item.id === annotation.legacyId || item.legacyId === annotation.id
+      );
+      if (alreadyMerged) continue;
       const previous = merged.get(id) || {};
       merged.set(id, {
         ...previous,

@@ -308,3 +308,108 @@ test('1.6.0 annotation CRUD, tag normalization, and Zotero tombstones', (t) => {
   store.deleteAnnotation('zotero-ann:1:4');
   assert.equal(store.mergeAnnotations([{ id: 'zotero-ann:1:4', text: 'zotero' }].filter(Boolean)).some((x) => x.id === 'zotero-ann:1:4'), false);
 });
+
+test('1.6.1 annotation schema, tombstone race guard, and stable attachment identities', (t) => {
+  const { root } = fixture(t);
+  const store = new StorageService({ userDataDir: path.join(root, 'ann-schema-user'), defaultDocumentsDir: root });
+  const saved = store.upsertAnnotation({
+    id: 'ann:segments',
+    paperId: 'local:A::att:ZH',
+    page: 2,
+    rects: [[0, 0, 10, 10]],
+    pageSegments: [
+      { page: 4, rects: [[0, 0, 4, 4]] },
+      { page: 2, rects: [[0, 0, 10, 10]] },
+    ],
+    color: 'invalid',
+    tags: ['##method', 'safe tag'],
+  });
+  assert.deepEqual(saved.pageSegments.map((x) => x.page), [2, 4]);
+  assert.equal(saved.color, '#ffd400');
+  assert.deepEqual(saved.tags, ['method', 'safe_tag']);
+  assert.throws(() => store.upsertAnnotation({ id: 'ann:bad', paperId: 'local:A', page: 0 }), /页码/);
+  store.upsertAnnotation({ id: 'zotero-ann:1:ZKEY', paperId: 'local:A', comment: 'before delete' });
+  store.deleteAnnotation('zotero-ann:1:ZKEY');
+  assert.throws(
+    () => store.upsertAnnotation({ id: 'zotero-ann:1:ZKEY', paperId: 'local:A', comment: 'late write' }),
+    /迟到更新/
+  );
+  const localEdited = store.upsertAnnotation({
+    id: 'zotero-ann:1:EDITED',
+    paperId: 'local:A',
+    comment: 'local edit',
+  });
+  const mergedEdited = store.mergeAnnotations([{
+    id: 'zotero-ann:1:EDITED',
+    legacyId: 'zotero-ann:1:EDITED',
+    source: 'zotero',
+    paperId: 'local:A',
+    updatedAt: '2020-01-01T00:00:00.000Z',
+  }]).find((item) => item.id === 'zotero-ann:1:EDITED');
+  assert.equal(mergedEdited.updatedAt, localEdited.updatedAt);
+  const { classifyAndSortPdfAttachments } = require('../src/main/zotero-service');
+  const attachments = [
+    { attachmentKey: 'O', title: 'Original PDF', pdfPath: path.join(root, 'orig.pdf'), exists: false },
+    { attachmentKey: 'Z', title: 'Chinese Translation PDF', pdfPath: path.join(root, 'zh.pdf'), exists: true },
+  ];
+  const offline = classifyAndSortPdfAttachments(attachments);
+  const online = classifyAndSortPdfAttachments(offline.map((x) => ({ ...x, exists: true })));
+  assert.deepEqual(offline.map((x) => x.attachmentKey), ['O', 'Z']);
+  assert.deepEqual(online.map((x) => x.attachmentKey), ['O', 'Z']);
+});
+
+test('1.6.1 WAL Local API overlay imports key-based Zotero annotations', async (t) => {
+  const { root } = fixture(t);
+  const { overlayRecentItemsFromLocalApi } = require('../src/main/zotero-service');
+  const pdfPath = path.join(root, 'paper.pdf');
+  fs.writeFileSync(pdfPath, '%PDF-1.4 sample');
+  const sqlite = {
+    walWarning: 'stale',
+    collections: [],
+    items: [{
+      id: 'zotero:1:PAPER', libraryID: 1, key: 'PAPER', title: 'Paper',
+      attachments: [{ attachmentKey: 'ATT', label: '原版', variant: 'orig', pdfPath, exists: true }],
+    }],
+    annotations: [],
+  };
+  const fetchJson = async (url) => {
+    if (url.includes('/top?')) return [];
+    if (url.includes('itemType=annotation')) {
+      return [{ data: {
+        itemType: 'annotation', key: 'ANNKEY01', itemID: 42, parentItem: 'ATT',
+        annotationPosition: JSON.stringify({ pageIndex: 2, rects: [[1, 2, 3, 4]] }),
+        annotationText: 'quote', annotationComment: '<b>comment</b>', annotationColor: '#5fb236',
+        annotationPageLabel: '3', tags: [{ tag: 'method' }],
+      } }];
+    }
+    return [];
+  };
+  const result = await overlayRecentItemsFromLocalApi(sqlite, { dataDir: root, profileDataDir: root, fetchJson });
+  assert.equal(result.annotations.length, 1);
+  assert.equal(result.annotations[0].id, 'zotero-ann:1:ANNKEY01');
+  assert.equal(result.annotations[0].legacyId, 'zotero-ann:1:42');
+  assert.equal(result.annotations[0].page, 3);
+  assert.equal(result.annotations[0].comment, '**comment**');
+});
+
+test('1.6.1 page segment normalization preserves non-adjacent pages and legacy compatibility', async () => {
+  const { normalizePageSegments } = await import('../src/renderer/annotations.mjs');
+  assert.deepEqual(
+    normalizePageSegments({
+      page: 2,
+      rects: [[1, 1, 2, 2]],
+      nextPageRects: [[3, 3, 4, 4]],
+    }).map((segment) => segment.page),
+    [2, 3]
+  );
+  assert.deepEqual(
+    normalizePageSegments({
+      pageSegments: [
+        { page: 7, rects: [[7, 7, 8, 8]] },
+        { page: 2, rects: [[2, 2, 3, 3]] },
+        { page: 5, rects: [[5, 5, 6, 6]] },
+      ],
+    }).map((segment) => segment.page),
+    [2, 5, 7]
+  );
+});

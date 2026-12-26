@@ -100,9 +100,36 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
     }
   }
 
+  function cappedVisiblePages(tab, visible) {
+    const views = visible?.views || [];
+    if (views.length <= MAX_LIVE_CANVASES) return visible;
+    const current = Number(tab.pdfViewer?.currentPageNumber) || Number(views[0]?.id) || 1;
+    const sorted = views.slice().sort((a, b) => Number(a.id) - Number(b.id));
+    let core = sorted.slice(0, MAX_LIVE_CANVASES);
+    let bestScore = Infinity;
+    for (let start = 0; start <= sorted.length - MAX_LIVE_CANVASES; start++) {
+      const candidate = sorted.slice(start, start + MAX_LIVE_CANVASES);
+      const distance = candidate.reduce((sum, entry) => sum + Math.abs(Number(entry.id) - current), 0);
+      const coverage = candidate.reduce((sum, entry) => sum + Number(entry.percent || 0), 0);
+      const score = distance * 1000 - coverage;
+      if (score < bestScore) {
+        bestScore = score;
+        core = candidate;
+      }
+    }
+    return {
+      ...visible,
+      first: core[0],
+      last: core[core.length - 1],
+      views: core,
+      ids: new Set(core.map((entry) => entry.id)),
+    };
+  }
+
   function visibleIds(tab) {
     const keep = new Set();
-    const views = tab.pdfViewer?._getVisiblePages?.().views || [];
+    const visible = cappedVisiblePages(tab, tab.pdfViewer?._getVisiblePages?.());
+    const views = visible?.views || [];
     for (const entry of views) {
       const id = Number(entry.id);
       if (!id) continue;
@@ -381,6 +408,14 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
     const nativeRenderHighestPriority = tab.pdfViewer.renderingQueue.renderHighestPriority.bind(
       tab.pdfViewer.renderingQueue
     );
+    const nativeGetHighestPriority = tab.pdfViewer.renderingQueue.getHighestPriority.bind(
+      tab.pdfViewer.renderingQueue
+    );
+    tab.pdfViewer.renderingQueue.getHighestPriority = (visible, views, scrolledDown, preRenderExtra = false) => {
+      const capped = cappedVisiblePages(tab, visible);
+      const forceCap = (visible?.views?.length || 0) >= MAX_LIVE_CANVASES;
+      return nativeGetHighestPriority(capped, views, scrolledDown, forceCap ? false : preRenderExtra);
+    };
     tab.pdfViewer.renderingQueue.renderHighestPriority = (...args) => {
       if (
         tab.suspended ||

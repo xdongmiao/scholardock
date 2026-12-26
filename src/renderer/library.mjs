@@ -227,7 +227,10 @@ export function setupLibrary({ state, api, el, showToast, selectAndOpenPaper }) 
         card.appendChild(vRow);
       }
 
-      card.addEventListener('click', () => selectAndOpenPaper(paper));
+      card.addEventListener('click', () => {
+        const target = variants.length > 1 ? (variants.find((v) => v.pdfExists) || variants[0] || paper) : paper;
+        selectAndOpenPaper(target);
+      });
       card.addEventListener('contextmenu', (e) => {
         e.preventDefault();
         if (paper.source === 'local') {
@@ -275,6 +278,20 @@ export function setupLibrary({ state, api, el, showToast, selectAndOpenPaper }) 
     }
 
     const allVariants = getAllPapersCombined().flatMap((item) => getPaperVariants(item));
+    const resolveAnnotationPaper = (ann) => {
+      if (ann.attachmentKey) {
+        return allVariants.find((v) => getCanonicalPaperId(v) === ann.canonicalPaperId && v.attachmentKey === ann.attachmentKey) || null;
+      }
+      if (String(ann.paperId || '').includes('::att:')) {
+        return allVariants.find((v) => v.id === ann.paperId) || null;
+      }
+      return allVariants.find((v) => v.id === ann.paperId && !String(v.id).includes('::att:')) || null;
+    };
+    const recordAnnotationDelete = (id) => {
+      state.annotationMutationSeq = (state.annotationMutationSeq || 0) + 1;
+      state.annotationMutationLog = state.annotationMutationLog || [];
+      state.annotationMutationLog.push({ seq: state.annotationMutationSeq, operation: 'delete', annotationId: id, record: null });
+    };
     for (const ann of list) {
       const card = document.createElement('article');
       card.className = 'annotation-global-card';
@@ -283,7 +300,9 @@ export function setupLibrary({ state, api, el, showToast, selectAndOpenPaper }) 
       const head = document.createElement('div');
       head.className = 'annotation-global-head';
       const variantPart = ann.attachmentLabel ? ' \u00b7 ' + ann.attachmentLabel : '';
-      head.textContent = (ann.promoted ? '\u2b50 ' : '\ud83d\udd8d ') + (ann.paperTitle || '\u6587\u732e') + ' \u00b7 P.' + ann.page + variantPart;
+      const paper = resolveAnnotationPaper(ann);
+      const missing = !paper || !paper.pdfExists;
+      head.textContent = (ann.promoted ? '\u2b50 ' : '\ud83d\udd8d ') + (ann.paperTitle || '\u6587\u732e') + ' \u00b7 P.' + ann.page + variantPart + (missing ? ' \u00b7 \u6e90\u9644\u4ef6\u7f3a\u5931' : '');
 
       const comment = document.createElement('strong');
       comment.textContent = ann.comment || '\uff08\u4ec5\u9ad8\u4eae\u539f\u6587\uff0c\u672a\u6dfb\u52a0\u8bc4\u8bba\uff09';
@@ -309,11 +328,10 @@ export function setupLibrary({ state, api, el, showToast, selectAndOpenPaper }) 
       jump.textContent = '\u8df3\u8f6c\u539f\u6587 P.' + ann.page + ' \u2192';
       jump.addEventListener('click', async (event) => {
         event.stopPropagation();
-        const paper =
-          allVariants.find((v) => v.id === ann.paperId) ||
-          allVariants.find((v) => getCanonicalPaperId(v) === ann.canonicalPaperId) ||
-          state.activePaper;
-        if (!paper) return;
+        if (missing) {
+          showToast('源附件缺失，已阻止跳转到错误的 PDF');
+          return;
+        }
         await selectAndOpenPaper(paper);
         setTimeout(() => {
           window.__scholarDockDebug?.scrollToPage(ann.page, false, { persist: false });
@@ -321,21 +339,59 @@ export function setupLibrary({ state, api, el, showToast, selectAndOpenPaper }) 
       });
 
       foot.append(tagsWrap, jump);
+      if (missing) {
+        const cleanup = document.createElement('button');
+        cleanup.type = 'button';
+        cleanup.className = 'link-btn';
+        cleanup.textContent = '\u6e05\u7406';
+        cleanup.addEventListener('click', async (event) => {
+          event.stopPropagation();
+          await api.deleteAnnotation(ann.id);
+          recordAnnotationDelete(ann.id);
+          state.annotations = (state.annotations || []).filter((item) => item.id !== ann.id);
+          renderPaperList();
+        });
+        foot.appendChild(cleanup);
+      }
       card.append(head, comment, quote, foot);
       card.addEventListener('click', () => jump.click());
       el.paperList.appendChild(card);
     }
   }
   async function refreshLibrary() {
+    const refreshSeq = ++state.libraryRefreshSeq;
     const libs = await api.refreshLibrary();
+    if (refreshSeq !== state.libraryRefreshSeq) return;
     state.zoteroLibrary = libs.zoteroLibrary;
     state.localLibrary = libs.localLibrary;
     state.zoteroPing = libs.zoteroPing;
     state.bindings = libs.bindings;
-    state.annotations = libs.annotations || state.annotations || [];
+    let refreshedAnnotations = [...(libs.annotations || state.annotations || [])];
+    for (const mutation of state.annotationMutationLog || []) {
+      if (mutation.operation === 'delete') {
+        refreshedAnnotations = refreshedAnnotations.filter((ann) => ann.id !== mutation.annotationId);
+      } else if (mutation.operation === 'upsert' && mutation.record) {
+        const index = refreshedAnnotations.findIndex((ann) => ann.id === mutation.annotationId);
+        if (index >= 0) refreshedAnnotations[index] = { ...refreshedAnnotations[index], ...mutation.record };
+        else refreshedAnnotations.push({ ...mutation.record });
+      }
+    }
+    state.annotations = refreshedAnnotations;
+    const refreshedItems = getAllPapersCombined();
+    const refreshedVariants = refreshedItems.flatMap((item) => getPaperVariants(item));
+    state.openPaperTabs = (state.openPaperTabs || []).map((tab) => {
+      const next = refreshedVariants.find((variant) => variant.id === tab.paper.id);
+      return next ? { ...tab, paper: { ...tab.paper, ...next } } : tab;
+    });
+    if (state.activePaper) {
+      const nextActive = refreshedVariants.find((variant) => variant.id === state.activePaper.id);
+      if (nextActive) state.activePaper = { ...state.activePaper, ...nextActive };
+    }
     updateZoteroStatusBadge();
     renderCollections();
     renderPaperList();
+    window.__scholarDockAnnotations?.renderAll();
+    if (state.readerNavView === 'annotations') window.__scholarDockAnnotations?.renderPanel();
   }
 
   // ==================== IMPORT, SEARCH & DRAG-DROP PDF INTO LIBRARY ====================

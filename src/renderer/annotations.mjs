@@ -18,11 +18,62 @@ function rgba(hex, alpha = 0.36) {
   return `rgba(${rr}, ${gg}, ${bb}, ${alpha})`;
 }
 
+export function normalizePageSegments(annotation) {
+  const raw = Array.isArray(annotation?.pageSegments) && annotation.pageSegments.length
+    ? annotation.pageSegments
+    : [
+        { page: Number(annotation?.page) || 1, rects: annotation?.rects || [] },
+        ...(Array.isArray(annotation?.nextPageRects) && annotation.nextPageRects.length
+          ? [{ page: (Number(annotation?.page) || 1) + 1, rects: annotation.nextPageRects }]
+          : []),
+      ];
+  const byPage = new Map();
+  for (const segment of raw) {
+    const page = Number(segment?.page);
+    const rects = Array.isArray(segment?.rects) ? segment.rects : [];
+    if (!Number.isSafeInteger(page) || page < 1 || !rects.length) continue;
+    byPage.set(page, { page, rects });
+  }
+  return [...byPage.values()].sort((a, b) => a.page - b.page);
+}
+
+function escapeMarkdownPlainText(value) {
+  return String(value || '')
+    .replace(/[\\`*_[\]<>!~]/g, '\\$&')
+    .replace(/^(\s*)(#{1,6}\s|>\s?|[-+*]\s|\d+\.\s)/gm, '$1\\$2');
+}
+
+function normalizeMarkdownTag(value) {
+  return String(value || '')
+    .trim()
+    .replace(/^#+/, '')
+    .replace(/[^\p{L}\p{N}_-]+/gu, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 64);
+}
+
 export function createAnnotationsController({ state, el, api, notes, showToast, scrollToPage, selectAndOpenPaper }) {
   let activeAnnotation = null;
   let activeFilterKey = 'all';
   let activeSearchQuery = '';
   let lastTrackedPaperId = null;
+  let pendingCommentDraft = null;
+  let commentSaveTimer = null;
+  const editSeqById = new Map();
+  const deletedAnnotationIds = new Set();
+
+  function recordMutation(operation, annotationId, record = null) {
+    state.annotationMutationSeq = (state.annotationMutationSeq || 0) + 1;
+    state.annotationMutationLog = state.annotationMutationLog || [];
+    state.annotationMutationLog.push({
+      seq: state.annotationMutationSeq,
+      operation,
+      annotationId,
+      record: record ? { ...record } : null,
+    });
+    if (state.annotationMutationLog.length > 256) state.annotationMutationLog.splice(0, 64);
+    return state.annotationMutationSeq;
+  }
 
   function forPaper(paper = state.activePaper) {
     if (!paper) return [];
@@ -34,7 +85,14 @@ export function createAnnotationsController({ state, el, api, notes, showToast, 
 
   function forActiveVariant(paper = state.activePaper) {
     if (!paper) return [];
-    return (state.annotations || []).filter((ann) => ann.paperId === paper.id);
+    const canonicalPaperId = getCanonicalPaperId(paper);
+    return (state.annotations || []).filter((ann) => {
+      if (ann.attachmentKey && paper.attachmentKey) {
+        return getCanonicalPaperId(ann.canonicalPaperId || ann.paperId) === canonicalPaperId &&
+          ann.attachmentKey === paper.attachmentKey;
+      }
+      return ann.paperId === paper.id;
+    });
   }
 
   function updateCount() {
@@ -65,15 +123,12 @@ export function createAnnotationsController({ state, el, api, notes, showToast, 
         pageView.div.appendChild(layer);
       }
       layer.replaceChildren();
-      const pageAnnotations = annotations.flatMap((ann) => {
-        const own = ann.page === page ? [{ ann, rects: ann.rects || [] }] : [];
-        const previous =
-          ann.page + 1 === page && Array.isArray(ann.nextPageRects) && ann.nextPageRects.length
-            ? [{ ann, rects: ann.nextPageRects }]
-            : [];
-        return [...own, ...previous];
-      });
-      for (const { ann, rects } of pageAnnotations) {
+      const pageAnnotations = annotations.flatMap((ann) =>
+        normalizePageSegments(ann)
+          .filter((segment) => segment.page === page)
+          .map((segment) => ({ ann, rects: segment.rects, isLastSegment: segment.page === normalizePageSegments(ann).at(-1)?.page }))
+      );
+      for (const { ann, rects, isLastSegment } of pageAnnotations) {
         const usableRects = Array.isArray(rects) ? rects : [];
         usableRects.forEach((pdfRect, index) => {
           if (!Array.isArray(pdfRect) || pdfRect.length < 4) return;
@@ -95,7 +150,7 @@ export function createAnnotationsController({ state, el, api, notes, showToast, 
           rect.title = ann.comment
             ? `\ud83d\udcac ${ann.comment}`
             : '\u70b9\u51fb\u6dfb\u52a0\u8bc4\u8bba\u3001\u6807\u7b7e\u6216\u63d0\u70bc\u77e5\u8bc6\u5361';
-          if (index === usableRects.length - 1 && (ann.comment || ann.promoted)) {
+          if (isLastSegment && index === usableRects.length - 1 && (ann.comment || ann.promoted)) {
             const badge = document.createElement('span');
             badge.className = 'sd-highlight-badge';
             badge.textContent = ann.promoted ? '\u2b50' : '\ud83d\udcac';
@@ -125,7 +180,9 @@ export function createAnnotationsController({ state, el, api, notes, showToast, 
           dot.title = `${item.label}\uff1a${item.desc}`;
           dot.style.backgroundColor = item.color;
           dot.addEventListener('click', () => {
-            void saveAnnotation({ color: item.color }).then((saved) => {
+            if (!activeAnnotation) return;
+            const target = { ...activeAnnotation };
+            void flushPendingCommentSave().then(() => saveAnnotation({ color: item.color }, target)).then((saved) => {
               if (saved) syncPopoverSwatchesAndStar(saved);
               renderPanel();
             });
@@ -146,7 +203,8 @@ export function createAnnotationsController({ state, el, api, notes, showToast, 
     }
   }
 
-  function openPopover(annotation, anchor) {
+  async function openPopover(annotation, anchor) {
+    if (activeAnnotation && activeAnnotation.id !== annotation?.id) await flushPendingCommentSave();
     activeAnnotation = annotation;
     if (!el.annotationPopover || !annotation) return;
     el.annotationPopover.classList.remove('hidden');
@@ -174,7 +232,8 @@ export function createAnnotationsController({ state, el, api, notes, showToast, 
     el.annotationPopover.style.top = `${Math.round(top)}px`;
   }
 
-  function closePopover() {
+  async function closePopover() {
+    await flushPendingCommentSave();
     activeAnnotation = null;
     el.annotationPopover?.classList.add('hidden');
   }
@@ -196,7 +255,8 @@ export function createAnnotationsController({ state, el, api, notes, showToast, 
         ev.stopPropagation();
         if (!activeAnnotation) return;
         const nextTags = (activeAnnotation.tags || []).filter((t) => t !== tag);
-        void saveAnnotation({ tags: nextTags }).then((saved) => {
+          const target = { ...activeAnnotation };
+          void flushPendingCommentSave().then(() => saveAnnotation({ tags: nextTags }, target)).then((saved) => {
           if (saved) renderTags(saved.tags || []);
           renderPanel();
         });
@@ -206,18 +266,43 @@ export function createAnnotationsController({ state, el, api, notes, showToast, 
     }
   }
 
-  async function saveAnnotation(patch) {
-    if (!activeAnnotation) return null;
-    const saved = await api.upsertAnnotation({ ...activeAnnotation, ...patch });
+  async function saveAnnotation(patch, targetOverride = activeAnnotation) {
+    const targetId = targetOverride?.id;
+    if (!targetId || deletedAnnotationIds.has(targetId)) return null;
+    const current = (state.annotations || []).find((ann) => ann.id === targetId) || targetOverride;
+    const snapshot = { ...current, ...patch, id: targetId };
+    const seq = (editSeqById.get(targetId) || 0) + 1;
+    editSeqById.set(targetId, seq);
+    const mutationSeq = recordMutation('upsert', targetId, snapshot);
+    let saved;
+    try {
+      saved = await api.upsertAnnotation(snapshot);
+    } catch (error) {
+      if (state.annotationMutationLog) state.annotationMutationLog = state.annotationMutationLog.filter((item) => item.seq !== mutationSeq);
+      throw error;
+    }
+    if (!saved || deletedAnnotationIds.has(saved.id)) return null;
+    if (editSeqById.get(saved.id) !== seq) return saved;
     state.annotations = (state.annotations || []).map((ann) => (ann.id === saved.id ? saved : ann));
     if (!state.annotations.some((ann) => ann.id === saved.id)) state.annotations.push(saved);
-    activeAnnotation = saved;
-    syncPopoverSwatchesAndStar(saved);
-    renderAll();
-    if (state.viewMode === 'workspace') {
-      window.__scholarDockRenderPaperList?.();
+    if (activeAnnotation?.id === saved.id) {
+      activeAnnotation = saved;
+      syncPopoverSwatchesAndStar(saved);
     }
+    renderAll();
+    if (state.viewMode === 'workspace') window.__scholarDockRenderPaperList?.();
     return saved;
+  }
+
+  async function flushPendingCommentSave() {
+    if (commentSaveTimer) {
+      clearTimeout(commentSaveTimer);
+      commentSaveTimer = null;
+    }
+    const draft = pendingCommentDraft;
+    pendingCommentDraft = null;
+    if (!draft) return null;
+    return saveAnnotation({ comment: draft.comment }, draft.snapshot);
   }
 
   function buildRects(range, slot, pageView) {
@@ -250,14 +335,33 @@ export function createAnnotationsController({ state, el, api, notes, showToast, 
     const focusEl = selection.focusNode?.nodeType === 1 ? selection.focusNode : selection.focusNode?.parentElement;
     const slot = anchorEl?.closest?.('.pdf-page-slot') || focusEl?.closest?.('.pdf-page-slot');
     if (!slot) return null;
-    const page = Number(slot.dataset.page) || state.currentPage;
-    const pageView = state.currentRenderState?.pdfViewer?.getPageView(page - 1);
-    if (!pageView) return null;
     const text = selection.toString().replace(/\s+\n/g, '\n').trim();
     if (!text) return null;
-    const rects = buildRects(range, slot, pageView);
-    if (!rects.length) return null;
-    const pageText = (slot.querySelector('.textLayer')?.textContent || '').replace(/\s+/g, ' ').trim();
+    const viewerEl = state.currentRenderState?.viewerEl;
+    if (!viewerEl) return null;
+    const rangeRect = range.getBoundingClientRect();
+    const pageSegments = [];
+    let contextParts = [];
+    for (const candidate of viewerEl.querySelectorAll('.pdf-page-slot')) {
+      const candidateRect = candidate.getBoundingClientRect();
+      const intersects = candidateRect.bottom >= rangeRect.top && candidateRect.top <= rangeRect.bottom &&
+        candidateRect.right >= rangeRect.left && candidateRect.left <= rangeRect.right;
+      if (!intersects) continue;
+      const candidatePage = Number(candidate.dataset.page);
+      const candidateView = state.currentRenderState?.pdfViewer?.getPageView(candidatePage - 1);
+      if (!candidateView?.viewport) continue;
+      const candidateRects = buildRects(range, candidate, candidateView);
+      if (!candidateRects.length) continue;
+      pageSegments.push({ page: candidatePage, rects: candidateRects });
+      const candidateText = (candidate.querySelector('.textLayer')?.textContent || '').replace(/\s+/g, ' ').trim();
+      if (candidateText) contextParts.push(candidateText);
+    }
+    pageSegments.sort((a, b) => a.page - b.page);
+    if (!pageSegments.length) return null;
+    const page = pageSegments[0].page;
+    const rects = pageSegments[0].rects;
+    const nextPageRects = pageSegments.find((segment) => segment.page === page + 1)?.rects || [];
+    const pageText = contextParts.join(' ');
     const hitIdx = pageText.indexOf(text.slice(0, 32));
     const contextSnippet =
       hitIdx >= 0
@@ -270,13 +374,15 @@ export function createAnnotationsController({ state, el, api, notes, showToast, 
       paperTitle: state.activePaper.title,
       page,
       rects,
-      nextPageRects: [],
+      nextPageRects,
+      pageSegments,
       text,
       contextSnippet,
       comment: '',
       tags: [],
       color,
       promoted: false,
+      attachmentKey: state.activePaper.attachmentKey || null,
       attachmentLabel: state.activePaper.attachmentLabel,
       attachmentVariant: state.activePaper.attachmentVariant,
     });
@@ -297,13 +403,15 @@ export function createAnnotationsController({ state, el, api, notes, showToast, 
 
   async function promoteToNote() {
     if (!activeAnnotation || !state.activePaper) return;
-    const ann = await saveAnnotation({ promoted: true });
+    const target = { ...activeAnnotation };
+    await flushPendingCommentSave();
+    const ann = await saveAnnotation({ promoted: true }, target);
     if (!ann) return;
     const color = ANNOTATION_COLORS.find(
       (item) => item.color.toLowerCase() === String(ann.color || '').toLowerCase()
     );
-    const variantBadge = ann.attachmentLabel ? ` \u00b7 ${ann.attachmentLabel}` : '';
-    const quoted = String(ann.text || '')
+    const variantBadge = ann.attachmentLabel ? ` \u00b7 ${escapeMarkdownPlainText(ann.attachmentLabel)}` : '';
+    const quoted = escapeMarkdownPlainText(ann.text || '')
       .trim()
       .split(/\r?\n/)
       .map((line) => `> ${line}`)
@@ -312,9 +420,10 @@ export function createAnnotationsController({ state, el, api, notes, showToast, 
       `#### \u2b50 ${color?.label || '\u6279\u6ce8'}\u77e5\u8bc6\u70b9 ([P.${ann.page}](#page=${ann.page})${variantBadge})`,
     ];
     if (quoted) lines.push(quoted);
-    if (ann.comment && ann.comment.trim()) lines.push('', ann.comment.trim());
+    if (ann.comment && ann.comment.trim()) lines.push('', escapeMarkdownPlainText(ann.comment.trim()));
     if (Array.isArray(ann.tags) && ann.tags.length) {
-      lines.push('', ann.tags.map((t) => `#${t}`).join(' '));
+      const safeTags = ann.tags.map(normalizeMarkdownTag).filter(Boolean);
+      if (safeTags.length) lines.push('', safeTags.map((t) => `#${t}`).join(' '));
     }
     const block = lines.join('\n') + '\n';
     try {
@@ -333,9 +442,11 @@ export function createAnnotationsController({ state, el, api, notes, showToast, 
   async function sendToAi(mode) {
     if (!activeAnnotation) return;
     try {
+      const target = { ...activeAnnotation };
+      await flushPendingCommentSave();
       const saved = await saveAnnotation({
-        promoted: mode === 'knowledge-card' ? true : Boolean(activeAnnotation.promoted),
-      });
+        promoted: mode === 'knowledge-card' ? true : Boolean(target.promoted),
+      }, target);
       if (mode === 'knowledge-card') renderPanel();
       const res = await api.sendAnnotationToAi({
         ...(saved || activeAnnotation),
@@ -424,19 +535,33 @@ export function createAnnotationsController({ state, el, api, notes, showToast, 
     el.readerAnnotationsPanel.appendChild(filterBar);
 
     const list = forPaper();
+    const allVariants = [
+      ...((state.localLibrary && state.localLibrary.items) || []),
+      ...((state.zoteroLibrary && state.zoteroLibrary.items) || []),
+    ].flatMap((item) => getPaperVariants(item));
+    const resolveAnnotationPaper = (ann) => {
+      if (ann.attachmentKey) {
+        return allVariants.find((v) => getCanonicalPaperId(v) === ann.canonicalPaperId && v.attachmentKey === ann.attachmentKey) || null;
+      }
+      if (String(ann.paperId || '').includes('::att:')) return allVariants.find((v) => v.id === ann.paperId) || null;
+      return allVariants.find((v) => v.id === ann.paperId && !String(v.id).includes('::att:')) || null;
+    };
     for (const ann of list) {
-      const card = document.createElement('button');
-      card.type = 'button';
+      const card = document.createElement('div');
       card.className = 'annotation-card';
       card.dataset.annId = ann.id;
       card.style.borderLeft = `3px solid ${ann.color || '#ffd400'}`;
+      card.tabIndex = 0;
+      card.setAttribute('role', 'button');
+      const targetPaper = resolveAnnotationPaper(ann);
+      const missing = !targetPaper || !targetPaper.pdfExists;
 
       const head = document.createElement('span');
       head.className = 'annotation-card-head';
       const pageBold = document.createElement('b');
       pageBold.textContent = `${ann.promoted ? '\u2b50' : '\ud83d\udd8d'} P.${ann.page}`;
       const variantSpan = document.createElement('span');
-      variantSpan.textContent = ann.attachmentLabel || '';
+      variantSpan.textContent = (ann.attachmentLabel || '') + (missing ? ' · 源附件缺失' : '');
       head.append(pageBold, variantSpan);
 
       const mainText = document.createElement('strong');
@@ -455,21 +580,14 @@ export function createAnnotationsController({ state, el, api, notes, showToast, 
         card.appendChild(tagLine);
       }
 
-      card.addEventListener('click', async () => {
-        let targetPaper = null;
-        if (state.activePaper && ann.paperId !== state.activePaper.id) {
-          const allPapers = [
-            ...((state.localLibrary && state.localLibrary.items) || []),
-            ...((state.zoteroLibrary && state.zoteroLibrary.items) || []),
-          ];
-          const variants = allPapers.flatMap((item) => getPaperVariants(item));
-          targetPaper =
-            state.openPaperTabs?.find((tab) => tab.paper.id === ann.paperId)?.paper ||
-            variants.find((v) => v.id === ann.paperId) ||
-            null;
+      const activateCard = async () => {
+        if (missing) {
+          showToast('源附件缺失，已阻止跳转到错误的 PDF');
+          return;
         }
-        if (targetPaper && targetPaper.id !== state.activePaper?.id) {
-          await selectAndOpenPaper(targetPaper);
+        const paperToOpen = state.openPaperTabs?.find((tab) => tab.paper.id === targetPaper?.id)?.paper || targetPaper;
+        if (paperToOpen && paperToOpen.id !== state.activePaper?.id) {
+          await selectAndOpenPaper(paperToOpen);
         }
         setTimeout(() => {
           scrollToPage(ann.page, false, { persist: false });
@@ -478,7 +596,37 @@ export function createAnnotationsController({ state, el, api, notes, showToast, 
             if (node) openPopover(ann, node);
           }, 60);
         }, 60);
+      };
+      card.addEventListener('click', (event) => {
+        if (event.target?.closest?.('button')) return;
+        void activateCard();
       });
+      card.addEventListener('keydown', (event) => {
+        if ((event.key === 'Enter' || event.key === ' ') && !event.target?.closest?.('button')) {
+          event.preventDefault();
+          void activateCard();
+        }
+      });
+      if (missing) {
+        const cleanup = document.createElement('button');
+        cleanup.type = 'button';
+        cleanup.className = 'link-btn';
+        cleanup.textContent = '清理该批注';
+        cleanup.addEventListener('click', async (event) => {
+          event.stopPropagation();
+          deletedAnnotationIds.add(ann.id);
+          editSeqById.set(ann.id, (editSeqById.get(ann.id) || 0) + 1);
+          recordMutation('delete', ann.id);
+          if (activeAnnotation?.id === ann.id) void closePopover();
+          await api.deleteAnnotation(ann.id);
+          state.annotationMutationSeq = (state.annotationMutationSeq || 0) + 1;
+          state.annotationMutationLog = state.annotationMutationLog || [];
+          state.annotationMutationLog.push({ seq: state.annotationMutationSeq, operation: 'delete', annotationId: ann.id, record: null });
+          state.annotations = (state.annotations || []).filter((item) => item.id !== ann.id);
+          renderPanel();
+        });
+        card.appendChild(cleanup);
+      }
       el.readerAnnotationsPanel.appendChild(card);
     }
 
@@ -494,13 +642,21 @@ export function createAnnotationsController({ state, el, api, notes, showToast, 
     updateCount();
   }
 
-  let commentSaveTimer = null;
   el.annCommentInput?.addEventListener('input', () => {
     if (!activeAnnotation) return;
     const val = el.annCommentInput.value;
+    pendingCommentDraft = {
+      annotationId: activeAnnotation.id,
+      snapshot: { ...activeAnnotation },
+      comment: val,
+    };
     clearTimeout(commentSaveTimer);
     commentSaveTimer = setTimeout(() => {
-      void saveAnnotation({ comment: val }).then(() => {
+      commentSaveTimer = null;
+      const draft = pendingCommentDraft;
+      pendingCommentDraft = null;
+      if (!draft) return;
+      void saveAnnotation({ comment: draft.comment }, draft.snapshot).then(() => {
         if (state.readerNavView === 'annotations') renderPanel();
       });
     }, 120);
@@ -515,8 +671,9 @@ export function createAnnotationsController({ state, el, api, notes, showToast, 
       .filter(Boolean);
     if (!rawParts.length) return;
     el.annTagsInput.value = '';
-    const mergedTags = [...new Set([...(activeAnnotation.tags || []), ...rawParts])];
-    void saveAnnotation({ tags: mergedTags }).then((ann) => {
+    const target = { ...activeAnnotation };
+    const mergedTags = [...new Set([...(target.tags || []), ...rawParts])];
+    void flushPendingCommentSave().then(() => saveAnnotation({ tags: mergedTags }, target)).then((ann) => {
       if (ann) renderTags(ann.tags || []);
       if (state.readerNavView === 'annotations') renderPanel();
     });
@@ -525,11 +682,24 @@ export function createAnnotationsController({ state, el, api, notes, showToast, 
   el.btnAnnDelete?.addEventListener('click', async () => {
     if (!activeAnnotation) return;
     const id = activeAnnotation.id;
-    await api.deleteAnnotation(id);
+    if (pendingCommentDraft?.annotationId === id) {
+      clearTimeout(commentSaveTimer);
+      commentSaveTimer = null;
+      pendingCommentDraft = null;
+    }
+    deletedAnnotationIds.add(id);
+    editSeqById.set(id, (editSeqById.get(id) || 0) + 1);
+    recordMutation('delete', id);
     state.annotations = (state.annotations || []).filter((ann) => ann.id !== id);
     closePopover();
     renderAll();
     renderPanel();
+    try {
+      await api.deleteAnnotation(id);
+    } catch (error) {
+      showToast(`删除批注失败: ${error.message || error}`);
+      return;
+    }
     if (state.viewMode === 'workspace') {
       window.__scholarDockRenderPaperList?.();
     }
@@ -538,8 +708,9 @@ export function createAnnotationsController({ state, el, api, notes, showToast, 
 
   el.btnAnnStar?.addEventListener('click', () => {
     if (!activeAnnotation) return;
-    const nextPromoted = !activeAnnotation.promoted;
-    void saveAnnotation({ promoted: nextPromoted }).then(() => {
+    const target = { ...activeAnnotation };
+    const nextPromoted = !target.promoted;
+    void flushPendingCommentSave().then(() => saveAnnotation({ promoted: nextPromoted }, target)).then(() => {
       renderPanel();
       showToast(
         nextPromoted
@@ -596,5 +767,14 @@ export function createAnnotationsController({ state, el, api, notes, showToast, 
     observer.observe(el.pdfPagesList, { childList: true, subtree: true });
   }
 
-  return { renderAll, renderPanel, filterPanel, createFromSelection, openPopover, closePopover, forPaper };
+  return {
+    renderAll,
+    renderPanel,
+    filterPanel,
+    createFromSelection,
+    openPopover,
+    closePopover,
+    flushPendingSaves: flushPendingCommentSave,
+    forPaper,
+  };
 }

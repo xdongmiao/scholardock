@@ -590,6 +590,7 @@ export function createNoteSessions({ state, api, el, showToast, renderNotePrevie
       const [noteRes] = await Promise.all([
         flushAllDirtyNoteDrafts(),
         state.pendingProgressPromise.catch(() => {}),
+        state.annotationsController?.flushPendingSaves?.() || Promise.resolve(),
       ]);
       api.notifyCloseFlushDone(noteRes);
     } catch (err) {

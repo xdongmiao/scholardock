@@ -209,5 +209,5 @@ test('ScholarDock 1.6.0 PDF highlights, annotations, and knowledge funnel', (t) 
   const result = JSON.parse(fs.readFileSync(report, 'utf8'));
   assert.equal(res.status, 0, result.error || res.stderr || res.stdout);
   assert.equal(result.ok, true, result.error || '1.6.0 annotation runner failed');
-  assert.deepEqual(result.passed, ['highlights', 'popover-note', 'annotation-sidebar']);
+  assert.deepEqual(result.passed, ['highlights', 'popover-note', 'annotation-sidebar', 'annotation-race-and-safety', 'segments-orphans-refresh-cap']);
 });
