@@ -70,6 +70,8 @@ export function setupLibrary({ state, api, el, showToast, selectAndOpenPaper }) 
       { id: 'all', label: '🗂 全部文献', depth: 0 },
       { id: 'bound', label: '🔗 已绑定 AI 会话', depth: 0 },
       { id: 'local', label: '📥 本地独立导入', depth: 0 },
+      { id: 'knowledge', label: '\u2b50 \u6838\u5fc3\u77e5\u8bc6\u5361\u7247', depth: 0 },
+      { id: 'annotations', label: '\ud83d\udd8d \u5168\u90e8\u539f\u6587\u6279\u6ce8', depth: 0 },
     ];
 
     const zCols = buildCollectionHierarchy(
@@ -135,6 +137,10 @@ export function setupLibrary({ state, api, el, showToast, selectAndOpenPaper }) 
   }
 
   function renderPaperList() {
+    if (state.selectedCollectionId === 'knowledge' || state.selectedCollectionId === 'annotations') {
+      renderGlobalAnnotations(state.selectedCollectionId === 'knowledge');
+      return;
+    }
     const papers = getFilteredPapers();
     el.paperCountBadge.textContent = String(papers.length);
     el.paperList.innerHTML = '';
@@ -240,12 +246,93 @@ export function setupLibrary({ state, api, el, showToast, selectAndOpenPaper }) 
     }
   }
 
+
+  function renderGlobalAnnotations(knowledgeOnly) {
+    const all = (state.annotations || []).filter((ann) => !knowledgeOnly || ann.promoted);
+    const q = state.searchQuery.trim().toLowerCase();
+    const list = q
+      ? all.filter((ann) =>
+          [ann.comment, ann.text, ann.paperTitle, ...(ann.tags || [])]
+            .join(' ')
+            .toLowerCase()
+            .includes(q)
+        )
+      : all;
+    el.paperCountBadge.textContent = String(list.length);
+    el.paperList.replaceChildren();
+
+    if (list.length === 0) {
+      const empty = document.createElement('div');
+      empty.style.padding = '24px 16px';
+      empty.style.color = '#94a3b8';
+      empty.style.textAlign = 'center';
+      empty.style.lineHeight = '1.7';
+      empty.textContent = knowledgeOnly
+        ? '\u6682\u65e0\u6838\u5fc3\u77e5\u8bc6\u5361\u7247\u3002\u5728 PDF \u4e2d\u70b9\u51fb\u9ad8\u4eae\u6279\u6ce8\u7684\u300c\u2606 \u6838\u5fc3\u77e5\u8bc6 / \ud83d\udccc \u6536\u5165\u7b14\u8bb0 / \u2728 AI \u63d0\u70bc\u77e5\u8bc6\u5361\u300d\u5373\u53ef\u6c89\u6dc0\u81f3\u6b64\u3002'
+        : '\u6682\u65e0\u5339\u914d\u7684\u539f\u6587\u9ad8\u4eae\u6216\u6279\u6ce8\u3002\u5728 PDF \u9875\u9762\u4e0a\u5212\u9009\u6587\u5b57\u5373\u53ef\u4e00\u952e\u9ad8\u4eae\u6216\u6dfb\u52a0\u8bc4\u8bba\u3002';
+      el.paperList.appendChild(empty);
+      return;
+    }
+
+    const allVariants = getAllPapersCombined().flatMap((item) => getPaperVariants(item));
+    for (const ann of list) {
+      const card = document.createElement('article');
+      card.className = 'annotation-global-card';
+      card.style.borderLeft = '3px solid ' + (ann.color || '#ffd400');
+
+      const head = document.createElement('div');
+      head.className = 'annotation-global-head';
+      const variantPart = ann.attachmentLabel ? ' \u00b7 ' + ann.attachmentLabel : '';
+      head.textContent = (ann.promoted ? '\u2b50 ' : '\ud83d\udd8d ') + (ann.paperTitle || '\u6587\u732e') + ' \u00b7 P.' + ann.page + variantPart;
+
+      const comment = document.createElement('strong');
+      comment.textContent = ann.comment || '\uff08\u4ec5\u9ad8\u4eae\u539f\u6587\uff0c\u672a\u6dfb\u52a0\u8bc4\u8bba\uff09';
+
+      const quote = document.createElement('blockquote');
+      quote.style.borderLeftColor = ann.color || '#ffd400';
+      quote.textContent = ann.text || '';
+
+      const foot = document.createElement('div');
+      foot.className = 'annotation-global-foot';
+      const tagsWrap = document.createElement('div');
+      tagsWrap.className = 'ann-tags-list';
+      for (const t of ann.tags || []) {
+        const chip = document.createElement('span');
+        chip.className = 'ann-tag-chip';
+        chip.textContent = '#' + t;
+        tagsWrap.appendChild(chip);
+      }
+
+      const jump = document.createElement('button');
+      jump.type = 'button';
+      jump.className = 'link-btn';
+      jump.textContent = '\u8df3\u8f6c\u539f\u6587 P.' + ann.page + ' \u2192';
+      jump.addEventListener('click', async (event) => {
+        event.stopPropagation();
+        const paper =
+          allVariants.find((v) => v.id === ann.paperId) ||
+          allVariants.find((v) => getCanonicalPaperId(v) === ann.canonicalPaperId) ||
+          state.activePaper;
+        if (!paper) return;
+        await selectAndOpenPaper(paper);
+        setTimeout(() => {
+          window.__scholarDockDebug?.scrollToPage(ann.page, false, { persist: false });
+        }, 90);
+      });
+
+      foot.append(tagsWrap, jump);
+      card.append(head, comment, quote, foot);
+      card.addEventListener('click', () => jump.click());
+      el.paperList.appendChild(card);
+    }
+  }
   async function refreshLibrary() {
     const libs = await api.refreshLibrary();
     state.zoteroLibrary = libs.zoteroLibrary;
     state.localLibrary = libs.localLibrary;
     state.zoteroPing = libs.zoteroPing;
     state.bindings = libs.bindings;
+    state.annotations = libs.annotations || state.annotations || [];
     updateZoteroStatusBadge();
     renderCollections();
     renderPaperList();

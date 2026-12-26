@@ -66,11 +66,13 @@
         <div class="reader-nav-switcher">
           <button id="btn-nav-outline" class="nav-view-btn active" title="目录大纲">☷</button>
           <button id="btn-nav-thumbnails" class="nav-view-btn" title="页面缩略图">▦</button>
+          <button id="btn-nav-annotations" class="nav-view-btn" title="本篇高亮与批注">🖍 <span id="nav-ann-count" class="nav-ann-count">0</span></button>
           <button id="btn-collapse-nav" class="icon-btn has-kbd-tooltip" data-tooltip="隐藏目录侧边栏" data-shortcut="Ctrl+Shift+S" aria-label="隐藏目录侧边栏"><svg class="panel-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2" width="13" height="12" rx="2"></rect><path d="M5 2v12"></path></svg><span class="kbd-tooltip" role="tooltip"><span>隐藏目录侧边栏</span><kbd>Ctrl+Shift+S</kbd></span></button>
         </div>
         <input id="outline-search-input" class="outline-search-input" type="search" placeholder="搜索目录..." />
         <div id="reader-outline-panel" class="reader-nav-panel"></div>
         <div id="reader-thumbnails-panel" class="reader-nav-panel hidden"></div>
+        <div id="reader-annotations-panel" class="reader-nav-panel hidden"></div>
       </aside>
       <div id="splitter-nav" class="splitter-nav" title="拖拽调整阅读导航栏宽度"></div>
       <!-- PDF Reader Toolbar -->
@@ -175,6 +177,8 @@
           <button data-action="translate" title="精准学术中文翻译并保留术语对照">🌐 学术精翻</button>
           <button data-action="summary" title="提炼核心假设与方法要点">📌 提炼要点</button>
           <button data-action="note" title="作为原文摘录写入底部 Markdown 笔记（带页码跳转链接）">📝 摘录笔记</button>
+          <span class="sel-color-group"><button type="button" data-highlight-color="#ffd400" title="🟨 高亮（常规重点 / 伴读路标）">🟨</button><button type="button" data-highlight-color="#5fb236" title="🟩 高亮（核心方法 / 独立知识）">🟩</button><button type="button" data-highlight-color="#2ea8e5" title="🟦 高亮（关键数据 / 实验指标）">🟦</button><button type="button" data-highlight-color="#ff6666" title="🟥 高亮（存疑局限 / 改进灵感）">🟥</button></span>
+          <button type="button" data-action="annotate" title="高亮并添加页内批注评论">🖍 批注</button>
           </div>
         </div>
       </div>
@@ -219,6 +223,7 @@
         </div>
       </section>
       <div id="notes-collapsed-bar" class="notes-collapsed-bar hidden"><span>📝 文献双链笔记已隐藏</span><button id="btn-expand-notes" class="link-btn" type="button">展开笔记 (Ctrl+J)</button></div>
+      <div id="annotation-popover" class="annotation-popover hidden" role="dialog" aria-label="批注详情"><div class="ann-popover-head"><span id="ann-popover-page" class="ann-popover-page">页 1</span><span class="ann-color-swatches"></span><button id="btn-ann-star" type="button" title="标记为可跨论文复用的核心知识">☆ 核心知识</button><button id="btn-ann-delete" type="button" title="删除此条高亮与批注">🗑</button></div><textarea id="ann-comment-input" rows="3" placeholder="添加评论（默认仅钉在本页原文旁，不污染底部笔记）..."></textarea><div id="ann-tags-list" class="ann-tags-list"></div><input id="ann-tags-input" type="text" placeholder="添加标签（回车确认，如：全双工, 低延迟）..." /><div class="ann-popover-actions"><button id="btn-ann-ask-ai" type="button" title="将高亮原文与你的批注发给右侧 AI 讨论">💬 带批注问 AI</button><button id="btn-ann-to-note" type="button" title="将此条高亮与批注沉淀到底部 Markdown 笔记">📌 收入笔记</button><button id="btn-ann-ai-card" type="button" title="附带所在页上下文让 AI 提炼为脱离原文也能读懂的独立知识卡片">✨ AI 提炼知识卡</button></div></div>
     </main>
 
     <div id="splitter-right" class="splitter" title="拖拽调整右侧 AI 栏宽度"></div>

@@ -296,3 +296,15 @@ test('1.5.0 Gemini provider matches modern Lexical textbox selectors and /u/0/ap
   assert.equal(c.isHome, false);
   assert.equal(c.threadId, 'app:abc123def');
 });
+
+test('1.6.0 annotation CRUD, tag normalization, and Zotero tombstones', (t) => {
+  const { root } = fixture(t);
+  const store = new StorageService({ userDataDir: path.join(root, 'ann-user'), defaultDocumentsDir: root });
+  const saved = store.upsertAnnotation({ paperId: 'local:A', page: 2, tags: ['##method', ' method '], comment: 'check' });
+  assert.deepEqual(saved.tags, ['method']);
+  assert.equal(store.getAnnotationsStore().items[saved.id].comment, 'check');
+  store.upsertAnnotation({ id: 'zotero-ann:1:4', paperId: 'local:A', text: 'old' });
+  assert.equal(store.mergeAnnotations([{ id: 'zotero-ann:1:4', text: 'zotero' }]).length, 2);
+  store.deleteAnnotation('zotero-ann:1:4');
+  assert.equal(store.mergeAnnotations([{ id: 'zotero-ann:1:4', text: 'zotero' }].filter(Boolean)).some((x) => x.id === 'zotero-ann:1:4'), false);
+});

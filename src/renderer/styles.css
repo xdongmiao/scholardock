@@ -1381,3 +1381,42 @@ body.workspace-nav-collapsed #left-pane>.papers-section{grid-column:1 / -1}
 .notes-collapsed-bar.hidden,.paper-variants-bar.hidden,.paper-variants-row.hidden{display:none!important}
 .header-actions .has-kbd-tooltip>.kbd-tooltip,.notes-actions .has-kbd-tooltip>.kbd-tooltip,.reader-controls .has-kbd-tooltip>.kbd-tooltip{left:auto;right:0;transform:none}
 .nav-toggle-btn>.kbd-tooltip{left:0;transform:none}
+
+/* 1.6.0 PDF semantic highlights, Zotero-style comment popover & 3-tier knowledge funnel */
+.sel-color-group{display:inline-flex;align-items:center;gap:2px;padding:0 4px;border-left:1px solid rgba(148,163,184,.28);border-right:1px solid rgba(148,163,184,.28)}
+.sel-color-group button{padding:3px 5px!important;font-size:12px;line-height:1}
+.annotation-popover{position:fixed;z-index:1300;width:348px;padding:10px 11px;background:#18181b;color:#f8fafc;border:1px solid #3f3f46;border-radius:9px;box-shadow:0 12px 32px rgba(0,0,0,.48)}
+.annotation-popover.hidden{display:none!important}
+.ann-popover-head{display:flex;align-items:center;gap:6px;margin-bottom:8px}
+.ann-popover-page{font-size:12px;font-weight:600;color:#e2e8f0;margin-right:2px}
+.ann-color-swatches{display:inline-flex;align-items:center;gap:5px}
+.ann-color-dot{width:15px;height:15px;border-radius:50%;border:1px solid rgba(255,255,255,.35);cursor:pointer;padding:0}
+.ann-color-dot.active{outline:2px solid #fff;outline-offset:1px}
+.ann-popover-head>button{border:1px solid #52525b;background:#27272a;color:#f8fafc;border-radius:5px;padding:3px 7px;font-size:11px;cursor:pointer}
+.ann-popover-head>#btn-ann-star{margin-left:auto}
+.ann-popover-head>#btn-ann-star.active{background:rgba(250,204,21,.18);border-color:#eab308;color:#fde047}
+.annotation-popover textarea,.annotation-popover input{width:100%;box-sizing:border-box;background:#27272a;color:#f8fafc;border:1px solid #52525b;border-radius:6px;padding:6px 8px;font-size:12px;font-family:inherit}
+.annotation-popover textarea{resize:vertical;min-height:58px}
+.ann-tags-list{display:flex;flex-wrap:wrap;gap:4px;margin:6px 0}
+.ann-tag-chip{display:inline-flex;align-items:center;gap:3px;background:#3f3f46;color:#e2e8f0;border-radius:99px;padding:2px 7px;font-size:10.5px}
+.ann-tag-remove{border:0;background:transparent;color:#a1a1aa;cursor:pointer;padding:0 1px;font-size:11px;line-height:1}
+.ann-tag-remove:hover{color:#fff}
+.ann-popover-actions{display:flex;gap:5px;margin-top:8px}
+.ann-popover-actions button{flex:1;border:1px solid #52525b;background:#27272a;color:#f8fafc;border-radius:5px;padding:5px 4px;font-size:11px;cursor:pointer}
+.ann-popover-actions button:hover,.ann-popover-head>button:hover{background:#3f3f46}
+.sd-annotation-layer{position:absolute;inset:0;z-index:8;pointer-events:none}
+.sd-highlight-rect{position:absolute;pointer-events:auto;mix-blend-mode:multiply;border-bottom:2px solid transparent;border-radius:2px;cursor:pointer}
+.sd-highlight-badge{position:absolute;right:-6px;top:-8px;font-size:10px;line-height:1;pointer-events:none}
+.nav-ann-count{font-size:10px;opacity:.85}
+.annotation-filter-bar{display:flex;gap:4px;flex-wrap:wrap;padding:4px 0 8px}
+.annotation-filter-btn{border:1px solid var(--border);background:var(--bg-surface);color:var(--text-muted);border-radius:4px;padding:3px 6px;font-size:10.5px;cursor:pointer}
+.annotation-filter-btn.active{background:rgba(59,130,246,.22);border-color:var(--accent);color:#bfdbfe}
+.annotation-card{display:block;width:100%;text-align:left;border:1px solid var(--border);background:var(--bg-surface);color:var(--text-main);border-radius:6px;padding:7px 8px;margin-bottom:6px;cursor:pointer}
+.annotation-card.hidden,.annotation-panel-empty.hidden{display:none!important}
+.annotation-card-head{display:flex;justify-content:space-between;color:#93c5fd;font-size:11px}
+.annotation-card strong,.annotation-card small{display:block;margin-top:3px}
+.annotation-card small{color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.annotation-global-card{border:1px solid var(--border);background:var(--bg-surface);border-radius:7px;padding:10px 12px;margin:6px 8px;cursor:pointer}
+.annotation-global-head{color:#93c5fd;font-size:11.5px;margin-bottom:5px}
+.annotation-global-card blockquote{margin:6px 0;padding-left:8px;border-left:3px solid #ffd400;color:var(--text-muted);font-size:11.5px;line-height:1.5}
+.annotation-global-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px}

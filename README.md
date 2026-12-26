@@ -1,4 +1,4 @@
-# ScholarDock 1.4.0
+# ScholarDock 1.6.0
 
 Windows x64 便携版。左栏管理 Zotero 和本地文献，中间阅读 PDF、摘录和编辑 Markdown，右栏可登录 Gemini、ChatGPT 或 Claude 网页版。
 
@@ -51,3 +51,4 @@ npm run verify:win -- .\dist\ScholarDock-win32-x64-portable.zip
 - `src/main/notes/` 负责笔记归属检查、文件映射、按文献排队、冲突副本与文件替换。通过 `StorageService` 调用，避免在 IPC 内直接改写 Markdown。
 - `src/main/ai/providers/` 分别维护服务地址、会话标识和消息输入框选择器。页面交互与剪贴板投递位于 `src/main/ai/`，窗口和导航状态仍由 `ai-bridge.js` 管理。
 - `src/main/settings.js` 统一处理设置提交与代理失败恢复。
+ScholarDock 1.6.0 includes semantic PDF highlights, in-page comments, read-only Zotero annotation import, promoted knowledge cards, Reader/Workspace annotation views, and keyboard toggles Ctrl+Shift+S and Ctrl+J.

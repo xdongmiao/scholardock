@@ -10,6 +10,9 @@ contextBridge.exposeInMainWorld('scholarDock', {
   removeLocalItem: (paperId) => ipcRenderer.invoke('library:remove-local', paperId),
   updateLocalMeta: (paperId, patch) =>
     ipcRenderer.invoke('library:update-local-meta', { paperId, patch }),
+  upsertAnnotation: (payload) => ipcRenderer.invoke('annotations:upsert', payload),
+  deleteAnnotation: (id) => ipcRenderer.invoke('annotations:delete', id),
+  sendAnnotationToAi: (payload) => ipcRenderer.invoke('ai:send-annotation', payload),
 
   getPathForDroppedFile: (file) => {
     if (webUtils && typeof webUtils.getPathForFile === 'function') {

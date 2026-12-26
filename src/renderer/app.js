@@ -8,6 +8,7 @@ import { setupLibrary } from './library.mjs';
 import { setupLayout } from './layout.mjs';
 import { setupAiPanel } from './ai-panel.mjs';
 import { setupReader } from './reader.mjs';
+import { createAnnotationsController } from './annotations.mjs';
 
 const api = window.scholarDock;
 
@@ -72,6 +73,7 @@ const state = {
     confirmedPaperId: null,
     paperId: null,
   },
+  annotations: [],
 };
 
 // ==================== DOM ELEMENTS ====================
@@ -98,6 +100,9 @@ const el = {
   outlineSearchInput: document.getElementById('outline-search-input'),
   readerOutlinePanel: document.getElementById('reader-outline-panel'),
   readerThumbnailsPanel: document.getElementById('reader-thumbnails-panel'),
+  btnNavAnnotations: document.getElementById('btn-nav-annotations'),
+  readerAnnotationsPanel: document.getElementById('reader-annotations-panel'),
+  navAnnCount: document.getElementById('nav-ann-count'),
 
   zoteroBadge: document.getElementById('zotero-status-badge'),
   zoteroWalWarning: document.getElementById('zotero-wal-warning'),
@@ -146,6 +151,16 @@ const el = {
   btnRevealNote: document.getElementById('btn-reveal-note'),
   noteEditor: document.getElementById('note-editor'),
   notePreview: document.getElementById('note-preview'),
+  annotationPopover: document.getElementById('annotation-popover'),
+  annPopoverPage: document.getElementById('ann-popover-page'),
+  annCommentInput: document.getElementById('ann-comment-input'),
+  annTagsList: document.getElementById('ann-tags-list'),
+  annTagsInput: document.getElementById('ann-tags-input'),
+  btnAnnStar: document.getElementById('btn-ann-star'),
+  btnAnnDelete: document.getElementById('btn-ann-delete'),
+  btnAnnAskAi: document.getElementById('btn-ann-ask-ai'),
+  btnAnnToNote: document.getElementById('btn-ann-to-note'),
+  btnAnnAiCard: document.getElementById('btn-ann-ai-card'),
 
   providerTabs: document.querySelectorAll('.provider-tab'),
   btnAiBack: document.getElementById('btn-ai-back'),
@@ -194,6 +209,7 @@ const renderNotePreview = createNotePreview({ ...ui, scrollToPage: (...args) => 
 const notes = createNoteSessions({ ...ui, renderNotePreview });
 const { flushAllDirtyNoteDrafts } = notes;
 const dispatchScreenshotForPaper = setupScreenshots({ ...ui, notes });
+let annotations;
 function renderTopTabs() {
   if (!el.readerTabsList) return;
   el.tabWorkspace.textContent = `📁 ${el.paperListTitle?.textContent || '工作空间'}`;
@@ -305,10 +321,13 @@ window.__scholarDockOpenPaperVariant = openPaperFromUi;
 window.__scholarDockSetViewMode = setViewMode;
 const library = setupLibrary({ ...ui, selectAndOpenPaper: openPaperFromUi });
 const { renderCollections, renderPaperList, updateZoteroStatusBadge, refreshLibrary } = library;
+window.__scholarDockRenderPaperList = renderPaperList;
 const { updateSessionBindUi, updateProviderTabsUi } = setupAiPanel({
   ...ui, renderPaperList, syncAiSendControlsEnabled: () => reader.syncAiSendControlsEnabled(),
 });
 const reader = setupReader({ ...ui, notes, dispatchScreenshotForPaper, renderPaperList, updateSessionBindUi });
+annotations = createAnnotationsController({ ...ui, notes, scrollToPage: (...args) => reader.scrollToPage(...args), selectAndOpenPaper: openPaperFromUi });
+window.__scholarDockAnnotations = annotations;
 const { selectAndOpenPaper, scrollToPage, flushPendingProgress, setCropMode, syncAiSendControlsEnabled, isNoteOperationReadyForActivePaper } = reader;
 const { setupSplitters, syncAiBounds, applySavedLayout, clampLayoutToWindow } = setupLayout({
   ...ui,
@@ -360,6 +379,7 @@ async function initApp() {
   state.bindings = boot.bindings || {};
   state.zoteroPing = boot.zoteroPing || { running: false };
   state.aiState = { ...state.aiState, ...(boot.aiState || {}) };
+  state.annotations = boot.annotations || boot.zoteroLibrary?.annotations || [];
   state.readerNavOpen = state.config.readerNavOpen !== false;
   state.workspaceNavOpen = state.config.workspaceNavOpen !== false;
 

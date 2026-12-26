@@ -55,6 +55,7 @@ async function loadCombinedLibraries(activeStorage = storage, probeApi = probeZo
       error: err.message || String(err),
       collections: [],
       items: [],
+      annotations: [],
     })),
     probeApi(),
   ]);
@@ -74,6 +75,7 @@ async function loadCombinedLibraries(activeStorage = storage, probeApi = probeZo
   const localLibrary = activeStorage.getLocalLibrary();
   return {
     zoteroLibrary,
+    annotations: activeStorage.mergeAnnotations(zoteroLibrary.annotations || []),
     localLibrary,
     zoteroPing,
     bindings: activeStorage.getAllBindings(),
@@ -198,6 +200,13 @@ function registerIpcHandlers(deps = {}) {
     const curStore = getStore();
     const updated = curStore.updateLocalItemMeta(paperId, patch);
     return { updated, localLibrary: curStore.getLocalLibrary() };
+  });
+
+  ipcMain.handle('annotations:upsert', async (_event, payload = {}) => {
+    return getStore().upsertAnnotation(payload);
+  });
+  ipcMain.handle('annotations:delete', async (_event, id) => {
+    return getStore().deleteAnnotation(id);
   });
 
   ipcMain.handle('pdf:read-bytes', async (_event, pdfPath) => {
@@ -380,7 +389,7 @@ function registerIpcHandlers(deps = {}) {
     'ai:send-quote',
     async (_event, { paper, page, selectedText, mode, expectedProvider }) => {
       const curAi = getAi();
-      if (!curAi) throw new Error('AI 视图尚未就绪');
+      if (!curAi) throw new Error('AI \u89c6\u56fe\u5c1a\u672a\u5c31\u7eea');
       const formatted = buildQuotePrompt({ paper, page, selectedText, mode });
       return curAi.pasteTextToAi(formatted, {
         expectedPaperId: getCanonicalPaperId(paper),
@@ -392,7 +401,7 @@ function registerIpcHandlers(deps = {}) {
   ipcMain.handle('ai:send-screenshot', async (_event, payload) => {
     const { paper, page, dataUrl, alsoSaveToNote, caption, expectedProvider } = payload;
     const curAi = getAi();
-    if (!curAi) throw new Error('AI 视图尚未就绪');
+    if (!curAi) throw new Error('AI \u89c6\u56fe\u5c1a\u672a\u5c31\u7eea');
 
     const title = (paper && paper.title) || '当前文献';
     const textHint =
@@ -446,10 +455,28 @@ function registerIpcHandlers(deps = {}) {
 
   ipcMain.handle('ai:send-full-pdf', async (_event, { pdfPath, paperId, expectedProvider }) => {
     const curAi = getAi();
-    if (!curAi) throw new Error('AI 视图尚未就绪');
+    if (!curAi) throw new Error('AI \u89c6\u56fe\u5c1a\u672a\u5c31\u7eea');
     return curAi.pastePdfFileToAi(requirePdf(pdfPath), {
       expectedPaperId: getCanonicalPaperId(paperId),
       expectedProvider,
+    });
+  });
+
+  ipcMain.handle('ai:send-annotation', async (_event, payload = {}) => {
+    const curAi = getAi();
+    if (!curAi) throw new Error('AI \u89c6\u56fe\u5c1a\u672a\u5c31\u7eea');
+    const page = Number(payload.page) || 1;
+    const variant = payload.attachmentVariant === 'zh' ? ' · 中译版' : '';
+    const quote = String(payload.text || '').trim();
+    const comment = String(payload.comment || '').trim();
+    const contextSnippet = String(payload.contextSnippet || '').trim();
+    const tags = Array.isArray(payload.tags) && payload.tags.length ? `\n#${payload.tags.join(' #')}` : '';
+    const prompt = payload.mode === 'knowledge-card'
+      ? `请将下面的 PDF 批注整理为一张可独立复用的 Markdown 知识卡片。\n\n【核心命题/机制】\n【关键设计或指标】\n【我的批注延伸】\n【来源锚点 [P.${page}](#page=${page})】\n\n论文：${payload.paperTitle || '当前文献'}（第 ${page} 页${variant}）\n高亮原文：${quote}\n所在页上下文片段：${contextSnippet}\n我的批注：${comment}${tags}`
+      : `请结合第 ${page} 页${variant} 的高亮原文回答我的批注或疑问。\n论文：${payload.paperTitle || '当前文献'}\n高亮原文：${quote}\n我的批注：${comment}\n上下文：${contextSnippet}`;
+    return curAi.pasteTextToAi(prompt, {
+      expectedPaperId: getCanonicalPaperId(payload.paperId || payload.paper),
+      expectedProvider: payload.expectedProvider,
     });
   });
 

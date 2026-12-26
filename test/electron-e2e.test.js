@@ -197,3 +197,17 @@ test('ScholarDock 1.5.0 Gemini Lexical composer, multi-PDF variants, unified not
     'gemini-lexical-pdf-and-quote',
   ]);
 });
+
+test('ScholarDock 1.6.0 PDF highlights, annotations, and knowledge funnel', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-160-electron-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 180 }));
+  const report = path.join(root, 'electron-160-result.json');
+  const res = spawnSync(require('electron'), [path.join(__dirname, 'electron-160.js'), root, report], {
+    cwd: path.resolve(__dirname, '..'), env: { ...process.env, SCHOLARDOCK_SKIP_AUTO_BOOT: '1' }, windowsHide: true, encoding: 'utf8', timeout: 60000,
+  });
+  assert.ok(fs.existsSync(report), String(res.error || res.stderr || res.stdout));
+  const result = JSON.parse(fs.readFileSync(report, 'utf8'));
+  assert.equal(res.status, 0, result.error || res.stderr || res.stdout);
+  assert.equal(result.ok, true, result.error || '1.6.0 annotation runner failed');
+  assert.deepEqual(result.passed, ['highlights', 'popover-note', 'annotation-sidebar']);
+});

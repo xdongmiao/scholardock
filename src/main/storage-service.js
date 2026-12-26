@@ -36,6 +36,7 @@ class StorageService {
 
     this.configPath = path.join(this.userDataDir, 'config.json');
     this.bindingsPath = path.join(this.userDataDir, 'paper-bindings.json');
+    this.annotationsPath = path.join(this.userDataDir, 'annotations.json');
     this.localLibraryPath = path.join(this.userDataDir, 'standalone-library.json');
     this.importedPdfsDir = path.join(this.userDataDir, 'imported-pdfs');
     ensureDir(this.importedPdfsDir);
@@ -69,6 +70,10 @@ class StorageService {
     ensureDir(this.config.notesDir);
 
     this.bindings = this._readJson(this.bindingsPath, {});
+    this.annotations = this._readJson(this.annotationsPath, { items: {}, tombstones: {} });
+    if (!this.annotations || typeof this.annotations !== 'object') this.annotations = { items: {}, tombstones: {} };
+    this.annotations.items ||= {};
+    this.annotations.tombstones ||= {};
     this.localLibrary = this._readJson(this.localLibraryPath, { collections: [], items: [] });
 
     this.notePaths = new NotePaths(this);
@@ -247,6 +252,59 @@ class StorageService {
         lastOpenedAt: null,
       }
     );
+  }
+
+  getAnnotationsStore() {
+    return { items: { ...this.annotations.items }, tombstones: { ...this.annotations.tombstones } };
+  }
+
+  upsertAnnotation(record = {}) {
+    const now = new Date().toISOString();
+    const id = String(record.id || `ann:${crypto.randomUUID()}`);
+    const previous = this.annotations.items[id] || {};
+    const tags = Array.isArray(record.tags)
+      ? [...new Set(record.tags.map((tag) => String(tag || '').trim().replace(/^#+/, '')).filter(Boolean))]
+      : (previous.tags || []);
+    const saved = {
+      ...previous,
+      ...record,
+      id,
+      tags,
+      createdAt: previous.createdAt || record.createdAt || now,
+      updatedAt: now,
+    };
+    delete this.annotations.tombstones[id];
+    this.annotations.items[id] = saved;
+    this._writeJson(this.annotationsPath, this.annotations);
+    return saved;
+  }
+
+  deleteAnnotation(id) {
+    const key = String(id || '');
+    delete this.annotations.items[key];
+    if (key.startsWith('zotero-ann:')) this.annotations.tombstones[key] = true;
+    this._writeJson(this.annotationsPath, this.annotations);
+    return { ok: true, id: key };
+  }
+
+  mergeAnnotations(zoteroAnnotations = []) {
+    const merged = new Map();
+    for (const annotation of Array.isArray(zoteroAnnotations) ? zoteroAnnotations : []) {
+      if (!this.annotations.tombstones[annotation.id]) merged.set(annotation.id, { ...annotation });
+    }
+    for (const [id, annotation] of Object.entries(this.annotations.items)) {
+      if (this.annotations.tombstones[id]) continue;
+      const previous = merged.get(id) || {};
+      merged.set(id, {
+        ...previous,
+        ...annotation,
+        rects: annotation.rects || previous.rects || [],
+        nextPageRects: annotation.nextPageRects || previous.nextPageRects || [],
+        page: annotation.page || previous.page || 1,
+        paperId: annotation.paperId || previous.paperId,
+      });
+    }
+    return [...merged.values()];
   }
 
   getAllBindings() {

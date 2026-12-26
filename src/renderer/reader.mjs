@@ -387,6 +387,8 @@ export function setupReader({
       state.readyPdfPaperId = paper.id;
       setReaderControlsEnabled(true);
       renderOutline();
+      window.__scholarDockAnnotations?.renderAll();
+      window.__scholarDockAnnotations?.renderPanel();
       if (state.readerNavView === 'thumbnails') renderThumbnails(tab);
       if (state.currentPage !== tab.savedPage) {
         scrollToPage(state.currentPage, false, { persist: false });
@@ -454,6 +456,8 @@ export function setupReader({
     state.readyPdfPaperId = paper.id;
     setReaderControlsEnabled(true);
     void renderOutline();
+    window.__scholarDockAnnotations?.renderAll();
+    window.__scholarDockAnnotations?.renderPanel();
     if (state.readerNavView === 'thumbnails') renderThumbnails(tab);
 
     if (state.currentPage > 1) {
@@ -796,12 +800,16 @@ export function setupReader({
   }
 
   function setReaderNavView(view) {
-    state.readerNavView = view === 'thumbnails' ? 'thumbnails' : 'outline';
+    state.readerNavView = view === 'thumbnails' ? 'thumbnails' : view === 'annotations' ? 'annotations' : 'outline';
     el.btnNavOutline.classList.toggle('active', state.readerNavView === 'outline');
     el.btnNavThumbnails.classList.toggle('active', state.readerNavView === 'thumbnails');
+    el.btnNavAnnotations?.classList.toggle('active', state.readerNavView === 'annotations');
     el.readerOutlinePanel.classList.toggle('hidden', state.readerNavView !== 'outline');
     el.readerThumbnailsPanel.classList.toggle('hidden', state.readerNavView !== 'thumbnails');
+    el.readerAnnotationsPanel?.classList.toggle('hidden', state.readerNavView !== 'annotations');
+    el.outlineSearchInput.placeholder = state.readerNavView === 'annotations' ? '搜索本篇批注 / 原文 / #标签...' : '搜索目录...';
     if (state.readerNavView === 'thumbnails') renderThumbnails(state.currentRenderState);
+    if (state.readerNavView === 'annotations') window.__scholarDockAnnotations?.renderPanel();
   }
 
   function filterOutlineTree(query) {
@@ -951,6 +959,14 @@ export function setupReader({
 
     const action = btn.dataset.action;
     const { text, page, paper: originPaper, openSeq: originOpenSeq } = state.pendingSelection;
+
+    if (action === 'annotate') {
+      await window.__scholarDockAnnotations?.createFromSelection('#ffd400', { openEditor: true });
+      hideSelectionToolbar();
+      window.getSelection()?.removeAllRanges();
+      return;
+    }
+
     hideSelectionToolbar();
     window.getSelection().removeAllRanges();
 
@@ -1156,7 +1172,19 @@ export function setupReader({
   el.btnCropMode.addEventListener('click', () => setCropMode(!state.cropMode));
   el.btnNavOutline.addEventListener('click', () => setReaderNavView('outline'));
   el.btnNavThumbnails.addEventListener('click', () => setReaderNavView('thumbnails'));
-  el.outlineSearchInput.addEventListener('input', () => filterOutlineTree(el.outlineSearchInput.value));
+  el.btnNavAnnotations?.addEventListener('click', () => setReaderNavView('annotations'));
+  el.outlineSearchInput.addEventListener('input', () => {
+    if (state.readerNavView === 'annotations') window.__scholarDockAnnotations?.filterPanel(el.outlineSearchInput.value);
+    else filterOutlineTree(el.outlineSearchInput.value);
+  });
+  for (const button of el.selectionToolbar.querySelectorAll('button[data-highlight-color]')) {
+    button.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      await window.__scholarDockAnnotations?.createFromSelection(button.dataset.highlightColor, { openEditor: false });
+      hideSelectionToolbar();
+      window.getSelection()?.removeAllRanges();
+    });
+  }
   el.btnToggleNav.addEventListener('click', () => toggleReaderNav());
   el.btnCollapseNav?.addEventListener('click', () => toggleReaderNav(false));
   window.addEventListener('keydown', (event) => {
