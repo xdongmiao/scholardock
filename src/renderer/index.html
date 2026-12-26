@@ -31,6 +31,7 @@
           </div>
         </div>
         <div class="header-actions">
+          <button id="btn-toggle-workspace-nav" class="icon-btn has-kbd-tooltip" data-tooltip="显示/隐藏侧边栏" data-shortcut="Ctrl+Shift+S" aria-label="显示/隐藏侧边栏" aria-pressed="true"><svg class="panel-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2" width="13" height="12" rx="2"></rect><path d="M5 2v12"></path></svg><span class="kbd-tooltip" role="tooltip"><span>显示/隐藏侧边栏</span><kbd>Ctrl+Shift+S</kbd></span></button>
           <button id="btn-refresh-lib" class="icon-btn" title="刷新 Zotero 文献库">↻</button>
           <button id="btn-open-settings" class="icon-btn" title="设置 Zotero 与笔记目录">⚙</button>
         </div>
@@ -65,6 +66,7 @@
         <div class="reader-nav-switcher">
           <button id="btn-nav-outline" class="nav-view-btn active" title="目录大纲">☷</button>
           <button id="btn-nav-thumbnails" class="nav-view-btn" title="页面缩略图">▦</button>
+          <button id="btn-collapse-nav" class="icon-btn has-kbd-tooltip" data-tooltip="隐藏目录侧边栏" data-shortcut="Ctrl+Shift+S" aria-label="隐藏目录侧边栏"><svg class="panel-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2" width="13" height="12" rx="2"></rect><path d="M5 2v12"></path></svg><span class="kbd-tooltip" role="tooltip"><span>隐藏目录侧边栏</span><kbd>Ctrl+Shift+S</kbd></span></button>
         </div>
         <input id="outline-search-input" class="outline-search-input" type="search" placeholder="搜索目录..." />
         <div id="reader-outline-panel" class="reader-nav-panel"></div>
@@ -73,9 +75,10 @@
       <div id="splitter-nav" class="splitter-nav" title="拖拽调整阅读导航栏宽度"></div>
       <!-- PDF Reader Toolbar -->
       <header class="reader-toolbar">
-        <button id="btn-toggle-nav" class="tool-btn nav-toggle-btn" title="收起或展开阅读导航栏（Ctrl+B）">☰</button>
+        <button id="btn-toggle-nav" class="tool-btn nav-toggle-btn has-kbd-tooltip" data-tooltip="显示/隐藏侧边栏" data-shortcut="Ctrl+Shift+S" aria-label="显示/隐藏侧边栏" aria-pressed="true"><svg class="panel-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2" width="13" height="12" rx="2"></rect><path d="M5 2v12"></path></svg><span class="kbd-tooltip" role="tooltip"><span>显示/隐藏侧边栏</span><kbd>Ctrl+Shift+S</kbd></span></button>
         <div class="reader-meta">
           <span id="active-paper-title" class="paper-header-title">请在左侧选择或拖入一篇 PDF 文献</span>
+          <div id="paper-variants-bar" class="paper-variants-bar hidden" role="group" aria-label="文献版本切换"></div>
         </div>
 
         <div class="reader-controls">
@@ -122,9 +125,7 @@
             📎 投喂整篇 PDF
           </button>
 
-          <button id="btn-toggle-notes" class="tool-btn" title="展开/收起底部文献双链笔记">
-            📝 笔记
-          </button>
+          <button id="btn-toggle-notes" class="tool-btn has-kbd-tooltip" title="显示/隐藏笔记栏" data-tooltip="显示/隐藏笔记栏" data-shortcut="Ctrl+J" aria-label="显示/隐藏笔记栏" aria-pressed="true"><svg class="panel-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2" width="13" height="12" rx="2"></rect><path d="M2 10h12"></path></svg><span>笔记</span><span class="kbd-tooltip" role="tooltip"><span>显示/隐藏笔记栏</span><kbd>Ctrl+J</kbd></span></button>
         </div>
       </header>
 
@@ -205,6 +206,7 @@
             </button>
             <button id="btn-toggle-note-preview" class="tool-btn" disabled>预览 / 编辑</button>
             <button id="btn-reveal-note" class="tool-btn" title="在资源管理器中查看当前笔记或冲突副本" disabled>📂</button>
+            <button id="btn-collapse-notes" class="icon-btn has-kbd-tooltip" data-tooltip="隐藏笔记栏" data-shortcut="Ctrl+J" aria-label="隐藏笔记栏"><svg class="panel-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2" width="13" height="12" rx="2"></rect><path d="M2 10h12"></path></svg><span class="kbd-tooltip" role="tooltip"><span>隐藏笔记栏</span><kbd>Ctrl+J</kbd></span></button>
           </div>
         </div>
         <div class="notes-body">
@@ -216,6 +218,7 @@
           <div id="note-preview" class="note-preview hidden"></div>
         </div>
       </section>
+      <div id="notes-collapsed-bar" class="notes-collapsed-bar hidden"><span>📝 文献双链笔记已隐藏</span><button id="btn-expand-notes" class="link-btn" type="button">展开笔记 (Ctrl+J)</button></div>
     </main>
 
     <div id="splitter-right" class="splitter" title="拖拽调整右侧 AI 栏宽度"></div>

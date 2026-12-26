@@ -68,7 +68,8 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
       const top = el.pdfScrollContainer.scrollTop;
       const dt = Math.max(1, now - tab.lastScrollTime);
       const delta = Math.abs(top - tab.lastScrollTop);
-      tab.fastScrolling = Boolean(delta > 180 || delta / dt > 1.4);
+      if (now <= (tab.programmaticScrollUntil || 0)) tab.fastScrolling = false;
+      else tab.fastScrolling = Boolean(delta > 180 || delta / dt > 1.4);
       tab.lastScrollTop = top;
       tab.lastScrollTime = now;
       if (tab.fastScrollTimer) clearTimeout(tab.fastScrollTimer);

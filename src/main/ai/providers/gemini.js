@@ -7,10 +7,17 @@ module.exports = {
   name: 'Gemini',
   homeUrl: 'https://gemini.google.com/app',
   selectors: [
+    'form div[role="textbox"][contenteditable="true"]',
+    'form [role="textbox"][contenteditable]',
     'rich-textarea .ql-editor[contenteditable="true"]',
     'rich-textarea [contenteditable="true"]',
     '.ql-editor[contenteditable="true"]',
+    'div[role="textbox"][aria-label*="Gemini" i]',
     '#prompt-textarea',
+    'form [contenteditable="true"]',
+    'form [contenteditable="plaintext-only"]',
+    'form textarea',
+    '[role="textbox"][contenteditable="true"]',
   ],
   isHome: (path) => /^\/(?:u\/\d+\/)?app$/.test(path) || path === '/',
   thread(path) {

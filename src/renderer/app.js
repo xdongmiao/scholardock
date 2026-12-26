@@ -1,3 +1,4 @@
+import { getCanonicalPaperId } from './paper-variants.mjs';
 import { createNotePreview } from './notes/preview.mjs';
 import { createNoteState } from './notes/state.mjs';
 import { createNoteSessions } from './notes/sessions.mjs';
@@ -24,6 +25,7 @@ const state = {
   openPaperTabs: [],
   readerNavView: 'outline',
   readerNavOpen: true,
+  workspaceNavOpen: true,
 
   // Monotonic request / generation tokens to isolate overlapping async opens & renders
   paperOpenSeq: 0,
@@ -89,6 +91,8 @@ const el = {
   readerNavPane: document.getElementById('reader-nav-pane'),
   splitterNav: document.getElementById('splitter-nav'),
   btnToggleNav: document.getElementById('btn-toggle-nav'),
+  btnCollapseNav: document.getElementById('btn-collapse-nav'),
+  btnToggleWorkspaceNav: document.getElementById('btn-toggle-workspace-nav'),
   btnNavOutline: document.getElementById('btn-nav-outline'),
   btnNavThumbnails: document.getElementById('btn-nav-thumbnails'),
   outlineSearchInput: document.getElementById('outline-search-input'),
@@ -117,6 +121,10 @@ const el = {
   btnCropMode: document.getElementById('btn-crop-mode'),
   btnSendFullPdf: document.getElementById('btn-send-full-pdf'),
   btnToggleNotes: document.getElementById('btn-toggle-notes'),
+  btnCollapseNotes: document.getElementById('btn-collapse-notes'),
+  btnExpandNotes: document.getElementById('btn-expand-notes'),
+  notesCollapsedBar: document.getElementById('notes-collapsed-bar'),
+  paperVariantsBar: document.getElementById('paper-variants-bar'),
 
   contextStrip: document.getElementById('context-bridge-bar'),
   contextStripText: document.getElementById('context-strip-text'),
@@ -195,10 +203,11 @@ function renderTopTabs() {
     const button = document.createElement('button');
     button.className = `top-tab reader-tab${state.activePaper?.id === tab.paper.id ? ' active' : ''}`;
     button.dataset.paperId = tab.paper.id;
-    button.title = tab.paper.title;
+    const vSuffix = tab.paper.attachmentLabel && (tab.paper.attachments?.length || 0) > 1 ? ` \u00b7 ${tab.paper.attachmentLabel}` : '';
+    button.title = `${tab.paper.title}${vSuffix}`;
     const title = document.createElement('span');
     title.className = 'reader-tab-title';
-    title.textContent = `📄 ${tab.paper.title}`;
+    title.textContent = `\ud83d\udcc4 ${tab.paper.title}${vSuffix}`;
     const close = document.createElement('button');
     close.className = 'reader-tab-close';
     close.type = 'button';
@@ -231,6 +240,8 @@ function setViewMode(mode) {
   document.documentElement.style.setProperty('--reader-nav-width', navWidth + 'px');
   document.body.classList.toggle('reader-nav-collapsed', state.viewMode !== 'reader' || !state.readerNavOpen);
   el.btnToggleNav?.classList.toggle('active', state.viewMode === 'reader' && state.readerNavOpen);
+  el.btnToggleNav?.setAttribute('aria-pressed', String(state.viewMode === 'reader' && state.readerNavOpen));
+  el.btnToggleWorkspaceNav?.classList.toggle('active', state.workspaceNavOpen !== false);
   clampLayoutToWindow?.();
   api.setAiVisible(state.viewMode === 'reader');
   renderTopTabs();
@@ -290,6 +301,7 @@ el.readerTabsList.addEventListener('wheel', (event) => {
 }, { passive: false });
 
 window.__scholarDockRenderTopTabs = renderTopTabs;
+window.__scholarDockOpenPaperVariant = openPaperFromUi;
 window.__scholarDockSetViewMode = setViewMode;
 const library = setupLibrary({ ...ui, selectAndOpenPaper: openPaperFromUi });
 const { renderCollections, renderPaperList, updateZoteroStatusBadge, refreshLibrary } = library;
@@ -334,7 +346,7 @@ el.btnCaptureAiReply.addEventListener('click', async () => {
 });
 
 el.btnRevealNote.addEventListener('click', () => {
-  const draft = state.noteDrafts.get(state.activePaper?.id);
+  const draft = state.noteDrafts.get(getCanonicalPaperId(state.activePaper));
   if (state.notePath) api.revealFile(draft?.conflictCopyPath || state.notePath);
 });
 
@@ -349,6 +361,7 @@ async function initApp() {
   state.zoteroPing = boot.zoteroPing || { running: false };
   state.aiState = { ...state.aiState, ...(boot.aiState || {}) };
   state.readerNavOpen = state.config.readerNavOpen !== false;
+  state.workspaceNavOpen = state.config.workspaceNavOpen !== false;
 
   applySavedLayout();
   updateProviderTabsUi(state.aiState.provider);

@@ -1,5 +1,6 @@
 import { PDF_CMAP_URL, PDF_STANDARD_FONT_URL, pdfjsLib } from './pdfjs-init.mjs';
 import { createPdfViewerEngine } from './pdf-viewer-engine.mjs';
+import { getCanonicalPaperId, getPaperVariants } from './paper-variants.mjs';
 
 const { getDocument } = pdfjsLib;
 
@@ -135,7 +136,7 @@ export function setupReader({
     if (!state.aiState || !state.aiState.contextReady || state.aiState.boundSessionInvalid) {
       return false;
     }
-    if (state.aiState.paperId && state.aiState.paperId !== state.activePaper.id) {
+    if (state.aiState.paperId && state.aiState.paperId !== getCanonicalPaperId(state.activePaper)) {
       return false;
     }
     return true;
@@ -170,7 +171,35 @@ export function setupReader({
     syncAiSendControlsEnabled();
   }
 
+
+  function renderPaperVariantsBar(paper) {
+    if (!el.paperVariantsBar) return;
+    el.paperVariantsBar.replaceChildren();
+    const variants = paper ? getPaperVariants(paper) : [];
+    if (variants.length <= 1) {
+      el.paperVariantsBar.classList.add('hidden');
+      return;
+    }
+    el.paperVariantsBar.classList.remove('hidden');
+    for (const v of variants) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'paper-variant-btn' + (paper && paper.id === v.id ? ' active' : '');
+      const icon = v.attachmentVariant === 'zh' ? '🀄 ' : '📄 ';
+      btn.textContent = icon + (v.attachmentLabel || '原版');
+      btn.title = v.pdfPath || v.attachmentLabel || '';
+      btn.disabled = !v.pdfExists;
+      btn.addEventListener('click', () => {
+        if (paper && paper.id === v.id) return;
+        const opener = window.__scholarDockOpenPaperVariant || selectAndOpenPaper;
+        opener(v);
+      });
+      el.paperVariantsBar.appendChild(btn);
+    }
+  }
+
   function clearPdfViewer({ destroyAll = false } = {}) {
+    renderPaperVariantsBar(null);
     state.pdfRenderGen += 1;
     state.readyPdfPaperId = null;
 
@@ -225,6 +254,7 @@ export function setupReader({
     }
     const prevPaper = state.activePaper;
     const isSamePaper = Boolean(prevPaper && prevPaper.id === paper.id);
+    const isSameCanonicalPaper = Boolean(prevPaper && getCanonicalPaperId(prevPaper) === getCanonicalPaperId(paper));
     const openReqId = ++state.paperOpenSeq;
 
     // Immediately reflect target paper selection and lock reader/send controls until ready
@@ -240,15 +270,16 @@ export function setupReader({
     state.readyPdfPaperId = null;
     state.aiState = {
       ...state.aiState,
-      contextReady: isSamePaper ? state.aiState.contextReady : false,
-      boundSessionInvalid: isSamePaper ? state.aiState.boundSessionInvalid : false,
-      paperId: paper.id,
+      contextReady: isSameCanonicalPaper ? state.aiState.contextReady : false,
+      boundSessionInvalid: isSameCanonicalPaper ? state.aiState.boundSessionInvalid : false,
+      paperId: getCanonicalPaperId(paper),
     };
     renderPaperList();
     hideSelectionToolbar();
     clearPdfViewer();
 
-    el.activePaperTitle.textContent = paper.title;
+    el.activePaperTitle.textContent = paper.attachmentLabel && (paper.attachments?.length || 0) > 1 ? `${paper.title} [${paper.attachmentLabel}]` : paper.title;
+    renderPaperVariantsBar(paper);
     el.activePaperTitle.title = paper.title;
     el.noteEditor.disabled = true;
     el.btnCaptureAiReply.disabled = true;
@@ -261,7 +292,7 @@ export function setupReader({
 
     try {
       const openingEpoch = state.notesDirEpoch;
-      const existingDraft = state.noteDrafts.get(paper.id);
+      const existingDraft = state.noteDrafts.get(getCanonicalPaperId(paper));
       const noteSession =
         existingDraft &&
         existingDraft.notesDirEpoch === state.notesDirEpoch &&
@@ -287,7 +318,7 @@ export function setupReader({
         state.aiState = {
           ...state.aiState,
           contextReady: true,
-          paperId: paper.id,
+          paperId: getCanonicalPaperId(paper),
         };
       }
       updateSessionBindUi();
@@ -469,9 +500,11 @@ export function setupReader({
     const slot = pageView?.div;
     if (slot) {
       tab.savedPage = clamped;
+      tab.programmaticScrollUntil = performance.now() + 100;
+      tab.fastScrolling = false;
       tab.pdfViewer._setCurrentPageNumber?.(clamped, false);
-      tab.pdfViewer.update();
       el.pdfScrollContainer.scrollTop = Math.max(0, slot.offsetTop - 16);
+      tab.pdfViewer.update();
       state.currentPage = clamped;
       if (state.activePaper) explicitProgressByPaper.set(state.activePaper.id, { page: clamped });
       updateNavActivePage(clamped);
@@ -826,6 +859,7 @@ export function setupReader({
     state.readerNavOpen = typeof force === 'boolean' ? force : !state.readerNavOpen;
     document.body.classList.toggle('reader-nav-collapsed', !state.readerNavOpen);
     el.btnToggleNav.classList.toggle('active', state.readerNavOpen);
+    el.btnToggleNav.setAttribute('aria-pressed', String(state.readerNavOpen));
     window.__scholarDockClampLayout?.();
     requestAnimationFrame(() => window.__scholarDockSyncAiBounds?.());
     document.documentElement.style.setProperty('--reader-nav-width', (state.readerNavOpen ? (Number(state.desiredReaderNavWidth) || Number(state.config.readerNavWidth) || 240) : 0) + 'px');
@@ -853,7 +887,8 @@ export function setupReader({
     return null;
   }
 
-  el.pdfScrollContainer.addEventListener('mouseup', (e) => {
+  document.addEventListener('mouseup', (e) => {
+    if (el.selectionToolbar.contains(e.target)) return;
     if (state.cropMode || e.altKey) return;
     setTimeout(() => {
       if (!state.activePaper || state.readyPdfPaperId !== state.activePaper.id) {
@@ -1123,8 +1158,13 @@ export function setupReader({
   el.btnNavThumbnails.addEventListener('click', () => setReaderNavView('thumbnails'));
   el.outlineSearchInput.addEventListener('input', () => filterOutlineTree(el.outlineSearchInput.value));
   el.btnToggleNav.addEventListener('click', () => toggleReaderNav());
+  el.btnCollapseNav?.addEventListener('click', () => toggleReaderNav(false));
   window.addEventListener('keydown', (event) => {
     if (event.ctrlKey && event.key.toLowerCase() === 'b' && !event.altKey) { event.preventDefault(); toggleReaderNav(); }
+    if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 's' && !event.altKey && state.viewMode === 'reader') {
+      event.preventDefault();
+      toggleReaderNav();
+    }
   });
 
   el.btnSendFullPdf.addEventListener('click', async () => {
@@ -1174,6 +1214,8 @@ export function setupReader({
       api.revealFile(state.activePaper.pdfPath);
     }
   });
+
+
 
   return {
     selectAndOpenPaper,

@@ -1,4 +1,5 @@
 import { normalizePathForCompare } from './state.mjs';
+import { getCanonicalPaperId } from '../paper-variants.mjs';
 
 export function setupScreenshots({ state, el, api, showToast, notes }) {
   const {
@@ -33,7 +34,7 @@ export function setupScreenshots({ state, el, api, showToast, notes }) {
 
     const opPromise = (async () => {
       if (alsoSaveToNote) {
-        const preFlush = await flushPaperNoteDraft(originPaper.id);
+        const preFlush = await flushPaperNoteDraft(getCanonicalPaperId(originPaper));
         if (!preFlush.ok)
           return { pasteError: '草稿尚未保存', noteError: preFlush.error || '请先修复笔记' };
         originEditRev = draft ? draft.editRev : 0;
@@ -85,7 +86,7 @@ export function setupScreenshots({ state, el, api, showToast, notes }) {
           dataUrl,
           error: res.noteError,
         });
-        updateNoteSaveStatusUi(state.noteDrafts.get(originPaper.id));
+        updateNoteSaveStatusUi(state.noteDrafts.get(getCanonicalPaperId(originPaper)));
         const pasteSummary = res.pasteError
           ? `右侧粘贴已取消 (${res.pasteError})`
           : res.captionSkipped
@@ -168,7 +169,7 @@ export function setupScreenshots({ state, el, api, showToast, notes }) {
               normalizePathForCompare(pending.originNotesDir)
           )
             break;
-          const draft = state.noteDrafts.get(pending.originPaper.id);
+          const draft = state.noteDrafts.get(getCanonicalPaperId(pending.originPaper));
           const currentDraft =
             draft &&
             draft.notesDirEpoch === state.notesDirEpoch &&
@@ -199,7 +200,7 @@ export function setupScreenshots({ state, el, api, showToast, notes }) {
               const returned = retryRes.noteRes;
               if (
                 currentDraft &&
-                currentDraft === state.noteDrafts.get(pending.originPaper.id) &&
+                currentDraft === state.noteDrafts.get(getCanonicalPaperId(pending.originPaper)) &&
                 currentEpoch === state.notesDirEpoch &&
                 currentSeq === state.paperOpenSeq &&
                 state.activePaper?.id === pending.originPaper.id &&
@@ -232,7 +233,7 @@ export function setupScreenshots({ state, el, api, showToast, notes }) {
         }
       } finally {
         state.isRetryingScreenshotNotes = false;
-        updateNoteSaveStatusUi(state.activePaper ? state.noteDrafts.get(state.activePaper.id) : null);
+        updateNoteSaveStatusUi(state.activePaper ? state.noteDrafts.get(getCanonicalPaperId(state.activePaper)) : null);
       }
 
       const remaining = getRelevantFailedScreenshotsForActiveDir().length;

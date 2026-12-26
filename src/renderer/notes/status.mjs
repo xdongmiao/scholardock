@@ -1,4 +1,5 @@
 import { normalizePathForCompare } from './state.mjs';
+import { getCanonicalPaperId } from '../paper-variants.mjs';
 
 export function createNoteStatus(state, el) {
   function getRelevantFailedScreenshotsForActiveDir() {
@@ -26,8 +27,8 @@ export function createNoteStatus(state, el) {
   function updateNoteSaveStatusUi(draft) {
     syncRetryScreenshotNoteUi();
     if (!el.noteSaveStatus) return;
-    if (draft && state.activePaper && draft.paperId !== state.activePaper.id) return;
-    if (draft && draft.paperId === state.activePaper?.id && state.notePath) {
+    if (draft && state.activePaper && draft.paperId !== getCanonicalPaperId(state.activePaper)) return;
+    if (draft && draft.paperId === getCanonicalPaperId(state.activePaper) && state.notePath) {
       const displayPath = draft.conflictCopyPath || state.notePath;
       el.noteFileLabel.textContent = displayPath.split(/[/\\]/).pop();
       el.noteFileLabel.title = displayPath;
@@ -40,7 +41,7 @@ export function createNoteStatus(state, el) {
     }
     const relevantFailed = state.activePaper
       ? getRelevantFailedScreenshotsForActiveDir().filter(
-          (x) => x.originPaper.id === state.activePaper.id
+          (x) => getCanonicalPaperId(x.originPaper) === getCanonicalPaperId(state.activePaper)
         )
       : [];
     if (relevantFailed.length > 0) {
@@ -50,7 +51,7 @@ export function createNoteStatus(state, el) {
       el.noteSaveStatus.className = 'note-save-status error';
       return;
     }
-    if (!draft || !state.activePaper || draft.paperId !== state.activePaper.id) {
+    if (!draft || !state.activePaper || draft.paperId !== getCanonicalPaperId(state.activePaper)) {
       el.noteSaveStatus.textContent = '';
       el.noteSaveStatus.className = 'note-save-status';
       return;

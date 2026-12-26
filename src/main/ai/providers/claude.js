@@ -6,9 +6,16 @@ module.exports = {
   homeUrl: 'https://claude.ai/new',
   selectors: [
     '[data-testid="chat-input"][contenteditable="true"]',
+    '[data-testid="chat-input"][contenteditable]',
     'fieldset [contenteditable="true"]',
+    'fieldset [role="textbox"][contenteditable]',
     'div.ProseMirror[contenteditable="true"]',
     '#prompt-textarea',
+    'form [role="textbox"][contenteditable]',
+    'form [contenteditable="true"]',
+    'form [contenteditable="plaintext-only"]',
+    'form textarea',
+    '[role="textbox"][contenteditable="true"]',
   ],
   isHome: (path) => path === '/new' || path === '/',
   thread(path) {

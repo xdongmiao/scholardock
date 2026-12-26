@@ -7,6 +7,45 @@ const { probe } = require('./composer');
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+async function attachFileViaDebuggerInput(wc, filePath, checkFocus, selectors, token) {
+  if (typeof wc.debugger?.attach !== 'function' || !filePath) return null;
+  let attachedHere = false;
+  try {
+    try {
+      wc.debugger.attach('1.3');
+      attachedHere = true;
+    } catch (err) {
+      if (!/already attached/i.test(String(err.message || err))) throw err;
+    }
+    const doc = await wc.debugger.sendCommand('DOM.getDocument', { depth: -1, pierce: true });
+    const nodes = await wc.debugger.sendCommand('DOM.querySelectorAll', {
+      nodeId: doc.root.nodeId,
+      selector: 'input[type="file"]',
+    });
+    let candidate = null;
+    for (const nodeId of nodes.nodeIds || []) {
+      const attrs = await wc.debugger.sendCommand('DOM.getAttributes', { nodeId });
+      const pairs = attrs.attributes || [];
+      const map = new Map();
+      for (let i = 0; i < pairs.length; i += 2) map.set(String(pairs[i]).toLowerCase(), String(pairs[i + 1] || ''));
+      if (map.has('webkitdirectory') || map.has('disabled')) continue;
+      const accept = map.get('accept') || '';
+      if (accept && !(/application\/pdf|\.pdf|\*\/\*/i.test(accept))) continue;
+      candidate = nodeId;
+      break;
+    }
+    if (candidate == null) return null;
+    await checkFocus();
+    await wc.debugger.sendCommand('DOM.setFileInputFiles', { nodeId: candidate, files: [filePath] });
+    await wait(240);
+    return await probe(wc, 'inspect', token, selectors).catch(() => null);
+  } finally {
+    if (attachedHere) {
+      try { wc.debugger.detach(); } catch (_) {}
+    }
+  }
+}
+
 // Serialize the two phases of a screenshot with other clipboard operations.
 // A queued operation inherits the paper/provider epoch from the user's click.
 class PasteService {
@@ -53,6 +92,10 @@ class PasteService {
 
     manager._assertLivePageMatchesPaperBinding(provider, view);
     checkPage();
+    const savedText = clipboard.isSystemClipboard && typeof clipboard.readText === 'function'
+      ? clipboard.readText()
+      : '';
+    let partialImageOnly = false;
     try {
       wc.focus();
       const before = await probe(wc, 'focus', token, selectors);
@@ -74,14 +117,31 @@ class PasteService {
       // an arbitrary active field here, even if URL and paper still match.
       await checkFocus();
       await clipboard.pasteToWebContents(wc);
-      await wait(95);
+      await wait(140);
       const after = await probe(wc, 'inspect', token, selectors).catch(() => null);
-      const confirmed = Boolean(
+      let confirmed = Boolean(
         after &&
           (kind === 'text'
             ? after.textLength > before.textLength
             : after.attachmentCount > before.attachmentCount)
       );
+      if (!confirmed && kind === 'file' && clipboard.isSystemClipboard && typeof wc.debugger?.attach === 'function') {
+        const cdpAfter = await attachFileViaDebuggerInput(wc, payload.file, checkFocus, selectors, token);
+        if (cdpAfter) {
+          confirmed = cdpAfter.attachmentCount > before.attachmentCount;
+          if (confirmed) method = 'cdp-file-input';
+        }
+      }
+      if (!confirmed && kind === 'text' && clipboard.isSystemClipboard && typeof wc.insertText === 'function') {
+        await checkFocus();
+        await wc.insertText(String(payload.text || ''));
+        await wait(60);
+        const inserted = await probe(wc, 'inspect', token, selectors).catch(() => null);
+        if (inserted && inserted.textLength > before.textLength) {
+          confirmed = true;
+          method = 'insert-text';
+        }
+      }
       const result = {
         ok: true,
         provider,
@@ -98,6 +158,7 @@ class PasteService {
           await checkFocus();
           await clipboard.pasteToWebContents(wc);
         } catch (err) {
+          partialImageOnly = true;
           return {
             ...result,
             status: 'partial_image_only',
@@ -109,6 +170,9 @@ class PasteService {
       }
       return result;
     } finally {
+      if (savedText && !partialImageOnly && clipboard.isSystemClipboard && typeof clipboard.writeText === 'function') {
+        try { clipboard.writeText(savedText); } catch (_) {}
+      }
       if (!wc.isDestroyed()) await probe(wc, 'release', token, selectors).catch(() => {});
     }
   }

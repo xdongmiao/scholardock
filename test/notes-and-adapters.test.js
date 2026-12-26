@@ -252,3 +252,47 @@ test('typing while another editor changes a just-appended note preserves both dr
   assert.match(read(draft.conflictCopyPath), /TYPING[\s\S]*CLIPPING/);
   assert.equal(draft.dirty, false);
 });
+
+test('1.5.0 multi-PDF classification and canonical paper variants', () => {
+  const { classifyPdfAttachment } = require('../src/main/zotero-service');
+  const { getCanonicalPaperId, getPaperVariants, toCanonicalPaper } = require('../src/main/paper-variants');
+  const orig = classifyPdfAttachment({ title: 'Original PDF', pdfPath: 'C:/Zotero/storage/AAA/paper.pdf', index: 0, totalCount: 2 });
+  const zh = classifyPdfAttachment({ title: 'Chinese Translation PDF', pdfPath: 'C:/Zotero/storage/BBB/paper_zh_CN.pdf', index: 1, totalCount: 2 });
+  assert.equal(orig.variant, 'orig');
+  assert.equal(orig.label, '原版');
+  assert.equal(zh.variant, 'zh');
+  assert.equal(zh.label, '中译版');
+
+  const paper = {
+    id: 'zotero:1:ABC123',
+    title: 'Deep Residual Learning',
+    pdfPath: 'C:/Zotero/storage/AAA/paper.pdf',
+    pdfExists: true,
+    attachments: [
+      { attachmentKey: 'AAA', pdfPath: 'C:/Zotero/storage/AAA/paper.pdf', exists: true, variant: 'orig', label: '原版' },
+      { attachmentKey: 'BBB', pdfPath: 'C:/Zotero/storage/BBB/paper_zh_CN.pdf', exists: true, variant: 'zh', label: '中译版' },
+    ],
+  };
+  const variants = getPaperVariants(paper);
+  assert.equal(variants.length, 2);
+  assert.equal(variants[0].id, 'zotero:1:ABC123');
+  assert.equal(variants[1].id, 'zotero:1:ABC123::att:BBB');
+  assert.equal(getCanonicalPaperId(variants[1]), 'zotero:1:ABC123');
+  assert.equal(toCanonicalPaper(variants[1]).id, 'zotero:1:ABC123');
+});
+
+test('1.5.0 Gemini provider matches modern Lexical textbox selectors and /u/0/app home redirect', () => {
+  const gemini = require('../src/main/ai/providers/gemini');
+  const { extractConversationIdentity } = require('../src/main/ai/providers');
+  assert.ok(gemini.selectors.some((sel) => sel.includes('role="textbox"') && sel.includes('Gemini')));
+  assert.ok(gemini.selectors.includes('form div[role="textbox"][contenteditable="true"]'));
+  const a = extractConversationIdentity('gemini', 'https://gemini.google.com/app');
+  const b = extractConversationIdentity('gemini', 'https://gemini.google.com/u/0/app');
+  const c = extractConversationIdentity('gemini', 'https://gemini.google.com/u/0/app/abc123def');
+  assert.equal(a.isHome, true);
+  assert.equal(a.threadId, null);
+  assert.equal(b.isHome, true);
+  assert.equal(b.threadId, null);
+  assert.equal(c.isHome, false);
+  assert.equal(c.threadId, 'app:abc123def');
+});

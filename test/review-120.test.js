@@ -605,7 +605,14 @@ test('Zotero /users/0 merges against SQLite personal library with fallbacks and 
     assert.equal(personal.pdfExists, true);
     assert.deepEqual(personal.tags, mode === 'success' ? ['fresh'] : original.tags);
     assert.deepEqual(personal.collections, mode === 'success' ? [18] : original.collections);
-    assert.deepEqual(personal.attachments, original.attachments);
+    if (mode === 'success') {
+      assert.equal(personal.attachments.length, 1);
+      assert.equal(personal.attachments[0].attachmentKey, 'ATT');
+      assert.equal(personal.attachments[0].pdfPath, updated);
+      assert.equal(personal.attachments[0].exists, true);
+    } else {
+      assert.deepEqual(personal.attachments, original.attachments);
+    }
   }
 });
 

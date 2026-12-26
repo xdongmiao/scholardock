@@ -9,6 +9,11 @@ module.exports = {
     '#prompt-textarea',
     'form [data-testid*="composer"] [contenteditable="true"]',
     'form div.ProseMirror[contenteditable="true"]',
+    'form [role="textbox"][contenteditable]',
+    'form [contenteditable="true"]',
+    'form [contenteditable="plaintext-only"]',
+    'form textarea',
+    '[role="textbox"][contenteditable="true"]',
   ],
   isHome: (path) => path === '/' || /^\/g\/[^/]+$/.test(path),
   thread(path) {

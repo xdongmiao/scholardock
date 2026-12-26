@@ -15,6 +15,7 @@ const { readNoteImage, requirePdf } = require('./local-files');
 const { StorageService } = require('./storage-service');
 const { commitSettings } = require('./settings');
 const { AiWebViewManager, getPdfDragIcon } = require('./ai-bridge');
+const { getCanonicalPaperId, toCanonicalPaper } = require('./paper-variants');
 
 // Keep conditional WebAuthn UI from opening a system passkey prompt while a
 // login page is merely probing available credentials. Manual WebAuthn remains enabled.
@@ -89,7 +90,7 @@ function formatQuotedBlock(text) {
 
 function buildQuotePrompt({ paper, page, selectedText, mode }) {
   const title = (paper && paper.title) || '当前文献';
-  const pageTag = page ? `第 ${page} 页` : '原文片段';
+    const pageTag = page ? `第 ${page} 页${paper?.attachmentVariant === 'zh' ? ' · 中译版' : ''}` : '原文片段';
   const quoted = formatQuotedBlock(selectedText);
 
   if (mode === 'explain') {
@@ -161,6 +162,7 @@ function registerIpcHandlers(deps = {}) {
     const curWin = getWin();
     let filePaths = payload.filePaths;
     if (!Array.isArray(filePaths) || filePaths.length === 0) {
+      const wasAiVisible = Boolean(curAi && curAi.visible);
       if (curAi) curAi.setVisible(false);
       try {
         const res = await dlg.showOpenDialog(curWin, {
@@ -173,7 +175,7 @@ function registerIpcHandlers(deps = {}) {
         }
         filePaths = res.filePaths;
       } finally {
-        if (curAi && !payload.keepAiHidden) curAi.setVisible(true);
+        if (curAi && wasAiVisible && !payload.keepAiHidden) curAi.setVisible(true);
       }
     }
     const imported = curStore.importLocalPdfs(filePaths, {
@@ -224,15 +226,21 @@ function registerIpcHandlers(deps = {}) {
     }
     if (!paper || !paper.id) throw new Error('无效的文献对象');
 
-    curStore.updateBinding(paper.id, { lastOpenedAt: new Date().toISOString() });
-    const note = await curStore.loadOrInitNote(paper, {
+    const canonicalId = getCanonicalPaperId(paper);
+    const canonicalPaper = toCanonicalPaper(paper);
+    curStore.updateBinding(canonicalId, { lastOpenedAt: new Date().toISOString() });
+    const note = await curStore.loadOrInitNote(canonicalPaper, {
       conflictCopyPath: payload && payload.conflictCopyPath,
       conflictCopyVersion: payload && payload.conflictCopyVersion,
     });
-    const binding = curStore.getBinding(paper.id);
+    const canonicalBinding = curStore.getBinding(canonicalId);
+    const progressBinding = curStore.getBinding(paper.id);
+    const binding = paper.id === canonicalId
+      ? canonicalBinding
+      : { ...canonicalBinding, lastPage: progressBinding.lastPage, scale: progressBinding.scale };
     const aiSwitch =
       curAi && openSeq === latestOpenSeq
-        ? curAi.setActivePaper(paper.id)
+        ? curAi.setActivePaper(canonicalId)
         : { switched: false, stale: true };
 
     return {
@@ -245,7 +253,7 @@ function registerIpcHandlers(deps = {}) {
 
   ipcMain.handle('paper:reload-note', async (_event, paper) => {
     if (!paper || !paper.id) throw new Error('无效的文献对象');
-    return getStore().loadOrInitNote(paper);
+    return getStore().loadOrInitNote(toCanonicalPaper(paper));
   });
 
   ipcMain.handle('paper:update-progress', async (_event, { paperId, lastPage, scale }) => {
@@ -272,11 +280,11 @@ function registerIpcHandlers(deps = {}) {
 
   // --- Notes IPC (all serialized per paper via StorageService FIFO queue) ---
   ipcMain.handle('note:save', async (_event, { paper, content, options }) => {
-    return getStore().saveNote(paper, content, options || {});
+    return getStore().saveNote(toCanonicalPaper(paper), content, options || {});
   });
 
   ipcMain.handle('note:append', async (_event, { paper, markdownBlock, options }) => {
-    return getStore().appendToNote(paper, markdownBlock, options || {});
+    return getStore().appendToNote(toCanonicalPaper(paper), markdownBlock, options || {});
   });
 
   ipcMain.handle('note:capture-clipboard', async (_event, { paper, page, options }) => {
@@ -295,7 +303,7 @@ function registerIpcHandlers(deps = {}) {
     const ts = new Date().toLocaleString('zh-CN', { hour12: false });
     const pageAnchor = page ? ` · [P.${page}](#page=${page})` : '';
     const block = `### 🤖 ${providerName} 解析${pageAnchor} (${ts})\n\n${clipText}\n`;
-    return getStore().appendToNote(paper, block, options || {});
+    return getStore().appendToNote(toCanonicalPaper(paper), block, options || {});
   });
 
   // --- AI Right Pane & Native Context Bridge IPC ---
@@ -336,7 +344,7 @@ function registerIpcHandlers(deps = {}) {
 
   ipcMain.handle('ai:bind-current-url', async (_event, payload = {}) => {
     const curAi = getAi();
-    const paperId = typeof payload === 'string' ? payload : payload.paperId;
+    const paperId = getCanonicalPaperId(typeof payload === 'string' ? payload : payload.paperId);
     if (!curAi || !paperId) throw new Error('请先在左侧选择一篇文献');
     return curAi.bindCurrentUrlToPaper(paperId, {
       expectedProvider: payload && payload.expectedProvider,
@@ -346,7 +354,7 @@ function registerIpcHandlers(deps = {}) {
 
   ipcMain.handle('ai:unbind-url', async (_event, payload = {}) => {
     const curAi = getAi();
-    const paperId = typeof payload === 'string' ? payload : payload.paperId;
+    const paperId = getCanonicalPaperId(typeof payload === 'string' ? payload : payload.paperId);
     if (!curAi || !paperId) return null;
     return curAi.unbindPaperSession(paperId, {
       startNewChat: Boolean(payload && payload.startNewChat),
@@ -355,7 +363,7 @@ function registerIpcHandlers(deps = {}) {
 
   ipcMain.handle('ai:retry-bound-url', async (_event, payload = {}) => {
     const curAi = getAi();
-    const paperId = typeof payload === 'string' ? payload : payload.paperId;
+    const paperId = getCanonicalPaperId(typeof payload === 'string' ? payload : payload.paperId);
     if (!curAi) return null;
     return curAi.retryBoundSession(paperId);
   });
@@ -363,7 +371,7 @@ function registerIpcHandlers(deps = {}) {
   async function storeScreenshot(payload) {
     if (!payload?.paper?.id) throw new Error('无效的文献对象');
     if (onBeforeScreenshotNoteSave) await onBeforeScreenshotNoteSave(payload.paper);
-    return getStore().storeScreenshot(payload);
+    return getStore().storeScreenshot({ ...payload, paper: toCanonicalPaper(payload.paper) });
   }
 
   ipcMain.handle('note:save-screenshot-only', (_event, payload) => storeScreenshot(payload));
@@ -375,7 +383,7 @@ function registerIpcHandlers(deps = {}) {
       if (!curAi) throw new Error('AI 视图尚未就绪');
       const formatted = buildQuotePrompt({ paper, page, selectedText, mode });
       return curAi.pasteTextToAi(formatted, {
-        expectedPaperId: paper && paper.id,
+        expectedPaperId: getCanonicalPaperId(paper),
         expectedProvider,
       });
     }
@@ -396,7 +404,7 @@ function registerIpcHandlers(deps = {}) {
     let pasteError = null;
     try {
       pasteRes = await curAi.pasteImageToAi(dataUrl, textHint, {
-        expectedPaperId: paper && paper.id,
+        expectedPaperId: getCanonicalPaperId(paper),
         expectedProvider,
       });
     } catch (err) {
@@ -440,7 +448,7 @@ function registerIpcHandlers(deps = {}) {
     const curAi = getAi();
     if (!curAi) throw new Error('AI 视图尚未就绪');
     return curAi.pastePdfFileToAi(requirePdf(pdfPath), {
-      expectedPaperId: paperId,
+      expectedPaperId: getCanonicalPaperId(paperId),
       expectedProvider,
     });
   });
@@ -472,6 +480,7 @@ function registerIpcHandlers(deps = {}) {
   ipcMain.handle('config:pick-dir', async (_event, { title, defaultPath }) => {
     const curAi = getAi();
     const curWin = getWin();
+    const wasAiVisible = Boolean(curAi && curAi.visible);
     if (curAi) curAi.setVisible(false);
     try {
       const res = await dlg.showOpenDialog(curWin, {
@@ -482,7 +491,7 @@ function registerIpcHandlers(deps = {}) {
       if (res.canceled || !res.filePaths.length) return { canceled: true };
       return { canceled: false, dirPath: res.filePaths[0] };
     } finally {
-      if (curAi) curAi.setVisible(true);
+      if (curAi && wasAiVisible) curAi.setVisible(true);
     }
   });
 }

@@ -8,6 +8,30 @@ const MIN_CENTER_PANE_WIDTH = 360;
 const SPLITTERS_TOTAL_WIDTH = 10;
 
 export function setupLayout({ state, api, el, hideSelectionToolbar, rerenderAllPdfPages }) {
+  function syncNotesDrawerUi(open) {
+    const isOpen = Boolean(open);
+    el.notesDrawer.classList.toggle('hidden', !isOpen);
+    el.splitterNotes.classList.toggle('hidden', !isOpen);
+    el.notesCollapsedBar?.classList.toggle('hidden', isOpen);
+    el.btnToggleNotes?.classList.toggle('active', isOpen);
+    el.btnToggleNotes?.setAttribute('aria-pressed', String(isOpen));
+  }
+
+  function toggleNotesDrawer(force) {
+    const open = typeof force === 'boolean' ? force : el.notesDrawer.classList.contains('hidden');
+    state.notesDrawerOpen = open;
+    syncNotesDrawerUi(open);
+    api.updateConfig({ notesDrawerOpen: open });
+  }
+
+  function toggleWorkspaceNav(force) {
+    const open = typeof force === 'boolean' ? force : state.workspaceNavOpen === false;
+    state.workspaceNavOpen = open;
+    document.body.classList.toggle('workspace-nav-collapsed', !open);
+    el.btnToggleWorkspaceNav?.classList.toggle('active', open);
+    el.btnToggleWorkspaceNav?.setAttribute('aria-pressed', String(open));
+    api.updateConfig({ workspaceNavOpen: open });
+  }
   function clampSideWidthsForWindow(desiredLeft, desiredRight, winWidth = window.innerWidth) {
     const leftW = Math.min(MAX_LEFT_PANE_WIDTH, Math.max(MIN_LEFT_PANE_WIDTH, Number(desiredLeft) || 280));
     let rightW = Math.min(
@@ -70,14 +94,14 @@ export function setupLayout({ state, api, el, hideSelectionToolbar, rerenderAllP
     state.desiredRightWidth = Number(state.config.rightPaneWidth) || 480;
     state.desiredReaderNavWidth = Number(state.config.readerNavWidth) || 240;
     state.readerNavOpen = state.config.readerNavOpen !== false;
+    state.workspaceNavOpen = state.config.workspaceNavOpen !== false;
     clampLayoutToWindow();
 
     if (state.config.notesDrawerHeight) {
       el.notesDrawer.style.height = `${state.config.notesDrawerHeight}px`;
     }
-    const open = state.config.notesDrawerOpen !== false;
-    el.notesDrawer.classList.toggle('hidden', !open);
-    el.splitterNotes.classList.toggle('hidden', !open);
+    syncNotesDrawerUi(state.config.notesDrawerOpen !== false);
+    toggleWorkspaceNav(state.workspaceNavOpen);
   }
 
   function syncAiBounds() {
@@ -224,12 +248,20 @@ export function setupLayout({ state, api, el, hideSelectionToolbar, rerenderAllP
     });
   }
 
-  el.btnToggleNotes.addEventListener('click', () => {
-    const willOpen = el.notesDrawer.classList.contains('hidden');
-    el.notesDrawer.classList.toggle('hidden', !willOpen);
-    el.splitterNotes.classList.toggle('hidden', !willOpen);
-    api.updateConfig({ notesDrawerOpen: willOpen });
+  el.btnToggleNotes.addEventListener('click', () => toggleNotesDrawer());
+  el.btnCollapseNotes?.addEventListener('click', () => toggleNotesDrawer(false));
+  el.btnExpandNotes?.addEventListener('click', () => toggleNotesDrawer(true));
+  el.btnToggleWorkspaceNav?.addEventListener('click', () => toggleWorkspaceNav());
+  window.addEventListener('keydown', (event) => {
+    if (!event.ctrlKey || event.altKey || event.shiftKey && event.key.toLowerCase() !== 's') return;
+    if (event.key.toLowerCase() === 'j' && state.viewMode === 'reader') {
+      event.preventDefault();
+      toggleNotesDrawer();
+    } else if (event.shiftKey && event.key.toLowerCase() === 's') {
+      event.preventDefault();
+      if (state.viewMode === 'workspace') toggleWorkspaceNav();
+    }
   });
 
-  return { setupSplitters, syncAiBounds, applySavedLayout, clampLayoutToWindow };
+  return { setupSplitters, syncAiBounds, applySavedLayout, clampLayoutToWindow, toggleNotesDrawer, toggleWorkspaceNav };
 }

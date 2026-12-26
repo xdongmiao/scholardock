@@ -43,6 +43,7 @@ async function writeFileToSystemClipboard(filePath) {
 
 function createSystemClipboardAdapter() {
   return {
+    isSystemClipboard: true,
     readText: () => clipboard.readText(),
     writeText: (text) => clipboard.writeText(String(text || '')),
     writeImage: (img) => clipboard.writeImage(img),

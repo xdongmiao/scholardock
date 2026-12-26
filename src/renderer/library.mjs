@@ -1,3 +1,4 @@
+import { getCanonicalPaperId, getPaperVariants } from './paper-variants.mjs';
 export function setupLibrary({ state, api, el, showToast, selectAndOpenPaper }) {
   function getAllPapersCombined() {
     const zItems = (state.zoteroLibrary && state.zoteroLibrary.items) || [];
@@ -123,6 +124,7 @@ export function setupLibrary({ state, api, el, showToast, selectAndOpenPaper }) 
           p.venue,
           (p.tags || []).join(' '),
           p.doi,
+          ...(p.attachments || []).map((a) => `${a.label || ''} ${a.title || ''}`),
         ]
           .join(' ')
           .toLowerCase();
@@ -151,7 +153,7 @@ export function setupLibrary({ state, api, el, showToast, selectAndOpenPaper }) 
 
     for (const paper of papers) {
       const card = document.createElement('div');
-      card.className = `paper-card${state.activePaper && state.activePaper.id === paper.id ? ' active' : ''}`;
+      card.className = `paper-card${state.activePaper && getCanonicalPaperId(state.activePaper) === paper.id ? ' active' : ''}`;
       card.dataset.paperId = paper.id;
 
       const titleDiv = document.createElement('div');
@@ -196,6 +198,28 @@ export function setupLibrary({ state, api, el, showToast, selectAndOpenPaper }) 
 
       card.appendChild(titleDiv);
       card.appendChild(metaDiv);
+
+      const variants = getPaperVariants(paper);
+      if (variants.length > 1) {
+        const vRow = document.createElement('div');
+        vRow.className = 'paper-variants-row';
+        for (const v of variants) {
+          const vBtn = document.createElement('button');
+          vBtn.type = 'button';
+          const isCur = Boolean(state.activePaper && state.activePaper.id === v.id);
+          vBtn.className = 'paper-variant-btn' + (isCur ? ' active' : '');
+          const icon = v.attachmentVariant === 'zh' ? '🀄 ' : '📄 ';
+          vBtn.textContent = icon + (v.attachmentLabel || '原版');
+          vBtn.title = v.pdfPath || v.attachmentLabel || '';
+          vBtn.disabled = !v.pdfExists;
+          vBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            selectAndOpenPaper(v);
+          });
+          vRow.appendChild(vBtn);
+        }
+        card.appendChild(vRow);
+      }
 
       card.addEventListener('click', () => selectAndOpenPaper(paper));
       card.addEventListener('contextmenu', (e) => {

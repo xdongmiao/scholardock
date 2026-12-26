@@ -1,3 +1,4 @@
+import { getCanonicalPaperId } from './paper-variants.mjs';
 export function setupAiPanel({ state, api, el, showToast, syncAiSendControlsEnabled, renderPaperList }) {
   function updateProviderTabsUi(provider) {
     for (const tab of el.providerTabs) {
@@ -13,8 +14,8 @@ export function setupAiPanel({ state, api, el, showToast, syncAiSendControlsEnab
         state.aiState.contextReady &&
         !state.aiState.isLoading &&
         !state.aiState.boundSessionInvalid &&
-        state.aiState.paperId === paper.id &&
-        state.aiState.confirmedPaperId === paper.id &&
+        state.aiState.paperId === getCanonicalPaperId(paper) &&
+        state.aiState.confirmedPaperId === getCanonicalPaperId(paper) &&
         state.aiState.isSpecificThread
     );
   }
@@ -34,7 +35,7 @@ export function setupAiPanel({ state, api, el, showToast, syncAiSendControlsEnab
       return;
     }
 
-    const binding = state.bindings[paper.id];
+    const binding = state.bindings[getCanonicalPaperId(paper)];
     const boundUrl = binding && binding.sessions && binding.sessions[provider];
 
     if (boundUrl && state.aiState.boundSessionInvalid && !state.aiState.isLoading) {
@@ -106,7 +107,7 @@ export function setupAiPanel({ state, api, el, showToast, syncAiSendControlsEnab
     }
     try {
       const res = await api.bindCurrentAiUrl({
-        paperId: state.activePaper.id,
+        paperId: getCanonicalPaperId(state.activePaper),
         expectedProvider: state.aiState.provider,
         expectedEpoch: state.aiState.paperContextEpoch,
       });
@@ -123,14 +124,14 @@ export function setupAiPanel({ state, api, el, showToast, syncAiSendControlsEnab
 
   el.btnRetryBoundSession.addEventListener('click', async () => {
     if (!state.activePaper) return;
-    await api.retryBoundAiUrl({ paperId: state.activePaper.id });
+    await api.retryBoundAiUrl({ paperId: getCanonicalPaperId(state.activePaper) });
     showToast('↻ 正在重新尝试打开已绑定的历史对话...');
   });
 
   el.btnSwitchNewSession.addEventListener('click', async () => {
     if (!state.activePaper) return;
     const res = await api.unbindAiUrl({
-      paperId: state.activePaper.id,
+      paperId: getCanonicalPaperId(state.activePaper),
       startNewChat: true,
     });
     if (res) {
@@ -143,7 +144,7 @@ export function setupAiPanel({ state, api, el, showToast, syncAiSendControlsEnab
 
   el.btnUnbindSession.addEventListener('click', async () => {
     if (!state.activePaper) return;
-    const res = await api.unbindAiUrl(state.activePaper.id);
+    const res = await api.unbindAiUrl(getCanonicalPaperId(state.activePaper));
     if (res) {
       state.bindings = res.allBindings;
       updateSessionBindUi();

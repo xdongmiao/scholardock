@@ -15,6 +15,7 @@ const {
   imageFormat,
 } = require('./local-files');
 const { NoteRepository } = require('./notes/repository');
+const { toCanonicalPaper } = require('./paper-variants');
 const {
   computeNoteContentVersion,
   readMarkdownFrontMatterIdentity,
@@ -53,6 +54,7 @@ class StorageService {
       rightPaneWidth: 480,
       notesDrawerHeight: 230,
       notesDrawerOpen: true,
+      workspaceNavOpen: true,
       readerNavOpen: true,
       readerNavWidth: 240,
       authSessionResetV121: false,
@@ -112,13 +114,13 @@ class StorageService {
   }
 
   loadOrInitNote(paper, options = {}) {
-    return this.notes.open(paper, options);
+    return this.notes.open(toCanonicalPaper(paper), options);
   }
   saveNote(paper, content, options) {
-    return this.notes.save(paper, content, options);
+    return this.notes.save(toCanonicalPaper(paper), content, options);
   }
   appendToNote(paper, block, options) {
-    return this.notes.append(paper, block, options);
+    return this.notes.append(toCanonicalPaper(paper), block, options);
   }
 
   getConfig() {
@@ -379,6 +381,7 @@ class StorageService {
     conflictCopyPath,
     conflictCopyVersion,
   }) {
+    paper = toCanonicalPaper(paper);
     const options = { expectedNotePath, expectedNotesDir, conflictCopyPath, conflictCopyVersion };
     return this.notes.enqueue(paper, async () => {
       const target = await this.notes.prepareAppend(paper, options);

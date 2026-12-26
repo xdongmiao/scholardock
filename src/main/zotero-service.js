@@ -457,6 +457,60 @@ function extractYear(dateStr) {
   return m ? m[0] : String(dateStr).slice(0, 4);
 }
 
+function classifyPdfAttachment({ title = '', rawPath = '', pdfPath = '' }) {
+  const base = path.basename(pdfPath || rawPath || '', path.extname(pdfPath || rawPath || ''));
+  const source = `${title} ${path.basename(pdfPath || rawPath || '')}`.trim();
+  if (/chinese\s*translation|中译|中文|译版|译文|翻译|精译|(?:^|[\s_.-])zh(?:[-_]?cn|[-_]?hans)?(?:[\s_.-]|$)/i.test(source)) {
+    return { variant: 'zh', label: '中译版' };
+  }
+  if (
+    /^original(?:\s+pdf)?$|原版|英文原版|^full\s*text(?:\s+pdf)?$|^submitted\s+version$|^accepted\s+version$/i.test(String(title).trim()) ||
+    /^original(?:\s+pdf)?$|原版|英文原版|^full\s*text(?:\s+pdf)?$|^submitted\s+version$|^accepted\s+version$/i.test(base)
+  ) {
+    return { variant: 'orig', label: '原版' };
+  }
+  const cleanTitle = String(title || '').replace(/\.pdf$|\s*PDF$/i, '').trim();
+  return { variant: 'default', label: cleanTitle ? cleanTitle.slice(0, 16) : 'PDF' };
+}
+
+function classifyAndSortPdfAttachments(attachments) {
+  const classified = attachments.map((att, index) => {
+    const classifiedAtt = classifyPdfAttachment({
+      title: att.title || '',
+      rawPath: att.rawPath || '',
+      pdfPath: att.pdfPath || '',
+    });
+    return {
+      ...att,
+      id: att.id || `att:${att.attachmentKey || index}`,
+      title: att.title || path.basename(att.pdfPath || att.rawPath || '') || '',
+      ...classifiedAtt,
+      _order: index,
+    };
+  });
+  if (classified.length >= 2 && classified.some((att) => att.variant === 'zh')) {
+    if (!classified.some((att) => att.variant === 'orig')) {
+      const original = classified.find((att) => att.variant === 'default' && att.exists) ||
+        classified.find((att) => att.variant === 'default');
+      if (original) {
+        original.variant = 'orig';
+        original.label = '原版';
+      }
+    }
+    for (const att of classified) {
+      if (att.variant === 'default') {
+        att.variant = 'extra';
+        const cleanTitle = String(att.title || '').replace(/\.pdf$|\s*PDF$/i, '').trim();
+        att.label = cleanTitle ? cleanTitle.slice(0, 16) : `附件 ${att._order + 1}`;
+      }
+    }
+  }
+  const rank = { orig: 0, default: 1, extra: 1, zh: 2 };
+  return classified
+    .sort((a, b) => Number(b.exists) - Number(a.exists) || (rank[a.variant] ?? 1) - (rank[b.variant] ?? 1) || a._order - b._order)
+    .map(({ _order, ...att }) => att);
+}
+
 /**
  * Load collections & papers with resolved PDF attachments from local zotero.sqlite (+ zotero.sqlite-wal) via sql.js WASM.
  */
@@ -643,6 +697,7 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
           exists,
           dateAdded: att.dateAdded,
           dateModified: att.dateModified,
+          title: '',
         };
         if (att.parentItemID != null) {
           const pid = Number(att.parentItemID);
@@ -660,8 +715,12 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
       const libraryID = Number(row.libraryID || 1);
       const f = fieldsByItem.get(itemID) || {};
       const authors = creatorsByItem.get(itemID) || [];
-      const atts = attachmentsByParent.get(itemID) || [];
-      atts.sort((a, b) => Number(b.exists) - Number(a.exists));
+      const atts = classifyAndSortPdfAttachments(
+        (attachmentsByParent.get(itemID) || []).map((att) => ({
+          ...att,
+          title: (fieldsByItem.get(att.attachmentID) || {}).title || '',
+        }))
+      );
       const primaryPdf = atts[0] || null;
       const venue =
         f.publicationTitle ||
@@ -725,7 +784,7 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
         collections: collectionItemMap.get(att.attachmentID) || [],
         pdfPath: att.pdfPath,
         pdfExists: att.exists,
-        attachments: [att],
+        attachments: classifyAndSortPdfAttachments([{ ...att, title: f.title || '' }]),
         dateAdded: att.dateAdded || '',
         dateModified: att.dateModified || '',
       });
@@ -849,6 +908,7 @@ async function overlayRecentItemsFromLocalApi(
         if (!item.pdfExists && previous.pdfPath && previous.pdfExists) {
           item.pdfPath = previous.pdfPath;
           item.pdfExists = previous.pdfExists;
+          if (previous.attachments?.length) item.attachments = previous.attachments;
         }
         if (!item.tags.length) item.tags = previous.tags || [];
         if (!item.collections.length) item.collections = previous.collections || [];
@@ -893,7 +953,14 @@ async function overlayRecentItemsFromLocalApi(
               .filter(Boolean),
             pdfPath,
             pdfExists: exists,
-            attachments: [],
+            attachments: classifyAndSortPdfAttachments([{
+              attachmentID: Number(d.itemID || 0),
+              attachmentKey: String(d.key),
+              rawPath: d.path || (d.filename ? `storage:${d.filename}` : ''),
+              pdfPath,
+              exists,
+              title: d.title || '',
+            }]),
             dateAdded: d.dateAdded || '',
             dateModified: d.dateModified || '',
           });
@@ -902,8 +969,7 @@ async function overlayRecentItemsFromLocalApi(
         continue;
       }
 
-      let primaryPdfPath = null;
-      let pdfExists = false;
+      let attachments = [];
       try {
         const children = await fetchJson(`/api/users/0/items/${d.key}/children`, 1000);
         if (Array.isArray(children)) {
@@ -919,13 +985,14 @@ async function overlayRecentItemsFromLocalApi(
                 dataDir,
                 attachmentBaseDir,
               });
-              if (isLocalPdf(resolved)) {
-                primaryPdfPath = resolved;
-                pdfExists = true;
-                break;
-              } else if (!primaryPdfPath && resolved) {
-                primaryPdfPath = resolved;
-              }
+              attachments.push({
+                attachmentID: Number(cd.itemID || 0),
+                attachmentKey: String(cd.key),
+                rawPath: cd.path || (cd.filename ? `storage:${cd.filename}` : ''),
+                pdfPath: resolved,
+                exists: isLocalPdf(resolved),
+                title: cd.title || '',
+              });
             }
           }
         }
@@ -935,6 +1002,8 @@ async function overlayRecentItemsFromLocalApi(
         .map((cr) => [cr.firstName, cr.lastName].filter(Boolean).join(' ').trim() || cr.name || '')
         .filter(Boolean);
 
+      attachments = classifyAndSortPdfAttachments(attachments);
+      const primaryPdf = attachments[0] || null;
       mergeItem(itemId, {
         id: itemId,
         source: 'zotero',
@@ -952,8 +1021,9 @@ async function overlayRecentItemsFromLocalApi(
         collections: (d.collections || [])
           .map((ck) => colKeyToId.get(`${libraryID}:${ck}`) || colKeyToId.get(ck))
           .filter(Boolean),
-        pdfPath: primaryPdfPath,
-        pdfExists,
+        pdfPath: primaryPdf?.pdfPath || null,
+        pdfExists: Boolean(primaryPdf?.exists),
+        attachments,
         dateAdded: d.dateAdded || '',
         dateModified: d.dateModified || '',
       });
@@ -973,6 +1043,7 @@ async function overlayRecentItemsFromLocalApi(
 module.exports = {
   detectZoteroPathsFromProfile,
   resolveZoteroAttachmentPath,
+  classifyPdfAttachment,
   mergeSqliteWalSnapshot,
   readConsistentSqliteSnapshot,
   loadZoteroSqliteLibrary,

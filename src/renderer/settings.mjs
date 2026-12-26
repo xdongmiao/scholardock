@@ -53,6 +53,12 @@ export function setupSettings({
   el.btnOpenSettings.addEventListener('click', openSettingsModal);
   el.btnCloseSettings.addEventListener('click', handleCancelOrCloseSettings);
   el.btnCancelSettings.addEventListener('click', handleCancelOrCloseSettings);
+  window.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !el.settingsModal.classList.contains('hidden')) {
+      event.preventDefault();
+      handleCancelOrCloseSettings();
+    }
+  });
 
   el.btnPickZoteroDir.addEventListener('click', async () => {
     const res = await api.pickDirectory({

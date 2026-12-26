@@ -1143,9 +1143,17 @@ class AiWebViewManager {
         throw new Error('右侧对话线程在图片粘贴后发生切换，已停止向新对话粘贴说明文字');
       }
     } else if (
-      liveId.threadId !== null ||
-      new URL(initialUrl).pathname !== new URL(liveUrl).pathname ||
-      String(liveId.origin || '').toLowerCase() !== String(initId.origin || '').toLowerCase()
+      !(
+        initId.isHome &&
+        liveId.isHome &&
+        initId.threadId === null &&
+        liveId.threadId === null &&
+        String(liveId.origin || '').toLowerCase() === String(initId.origin || '').toLowerCase()
+      ) && (
+        liveId.threadId !== null ||
+        new URL(initialUrl).pathname !== new URL(liveUrl).pathname ||
+        String(liveId.origin || '').toLowerCase() !== String(initId.origin || '').toLowerCase()
+      )
     ) {
       throw new Error('右侧空白对话页面在图片粘贴后跳转至其他会话，已停止粘贴说明文字');
     }

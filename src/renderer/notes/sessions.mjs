@@ -1,4 +1,5 @@
 import { normalizePathForCompare } from './state.mjs';
+import { getCanonicalPaperId } from '../paper-variants.mjs';
 import { createNoteStatus } from './status.mjs';
 
 // Rebase an edited draft only when the entire change is the local excerpt.
@@ -72,12 +73,13 @@ export function createNoteSessions({ state, api, el, showToast, renderNotePrevie
     } = {}
   ) {
     if (!paper || !paper.id) return null;
+    paper = { ...paper, id: getCanonicalPaperId(paper) };
     if (notesDirEpoch !== state.notesDirEpoch) return null;
 
-    let draft = state.noteDrafts.get(paper.id);
+    let draft = state.noteDrafts.get(getCanonicalPaperId(paper));
     if (!draft || draft.notesDirEpoch !== state.notesDirEpoch) {
       draft = {
-        paperId: paper.id,
+        paperId: getCanonicalPaperId(paper),
         paperSnapshot: { ...paper },
         notePath: notePath || '',
         notesDir: notesDir || (notePath ? notePath.replace(/[/\\][^/\\]+$/, '') : ''),
@@ -94,7 +96,7 @@ export function createNoteSessions({ state, api, el, showToast, renderNotePrevie
         inFlightFlush: null,
         lastSaveError: null,
       };
-      state.noteDrafts.set(paper.id, draft);
+      state.noteDrafts.set(getCanonicalPaperId(paper), draft);
       return draft;
     }
 
@@ -155,6 +157,7 @@ export function createNoteSessions({ state, api, el, showToast, renderNotePrevie
   }
 
   async function flushPaperNoteDraft(paperId) {
+    paperId = getCanonicalPaperId(paperId);
     if (!paperId) return { ok: true, skipped: true };
     const draft = state.noteDrafts.get(paperId);
     if (!draft) return { ok: true, skipped: true };
@@ -352,7 +355,7 @@ export function createNoteSessions({ state, api, el, showToast, renderNotePrevie
 
     // A conflict copy belongs to a particular draft, not to a later reopen of the original.
     if (noteRes.conflictCopyPath) {
-      const draft = state.noteDrafts.get(originPaperId);
+      const draft = state.noteDrafts.get(getCanonicalPaperId(originPaperId));
       if (
         !draft ||
         draft.notesDirEpoch !== originNotesDirEpoch ||
@@ -402,9 +405,9 @@ export function createNoteSessions({ state, api, el, showToast, renderNotePrevie
     // If a directory switch is currently mid-flight, queue by physical `writtenNotePath` so whichever exit wins (reload, cancel, or failed migration) merges cleanly!
     if (state.isSwitchingNotesDir) {
       if (block && writtenNotePath) {
-        const list = state.pendingReconcileBlocks.get(originPaperId) || [];
+        const list = state.pendingReconcileBlocks.get(getCanonicalPaperId(originPaperId)) || [];
         list.push(makeQueuedRecord());
-        state.pendingReconcileBlocks.set(originPaperId, list);
+        state.pendingReconcileBlocks.set(getCanonicalPaperId(originPaperId), list);
       }
       return;
     }
@@ -466,9 +469,9 @@ export function createNoteSessions({ state, api, el, showToast, renderNotePrevie
     // User IS currently on `originPaper` in the matching `notesDir`!
     if (el.noteEditor.disabled || !state.notePath) {
       if (block && writtenNotePath) {
-        const list = state.pendingReconcileBlocks.get(originPaperId) || [];
+        const list = state.pendingReconcileBlocks.get(getCanonicalPaperId(originPaperId)) || [];
         list.push(makeQueuedRecord());
-        state.pendingReconcileBlocks.set(originPaperId, list);
+        state.pendingReconcileBlocks.set(getCanonicalPaperId(originPaperId), list);
       }
       return;
     }
@@ -596,7 +599,7 @@ export function createNoteSessions({ state, api, el, showToast, renderNotePrevie
 
   function showLoadedNote(paper, note) {
     const openDirEpoch = state.notesDirEpoch;
-    const existingDraft = state.noteDrafts.get(paper.id);
+    const existingDraft = state.noteDrafts.get(getCanonicalPaperId(paper));
     const hasUnsavedErrorDraft = Boolean(
       existingDraft && existingDraft.dirty && existingDraft.notesDirEpoch === openDirEpoch
     );
@@ -748,7 +751,7 @@ export function createNoteSessions({ state, api, el, showToast, renderNotePrevie
   }
 
   async function appendToCurrent(paper, openSeq, write) {
-    const draft = state.noteDrafts.get(paper.id);
+    const draft = state.noteDrafts.get(getCanonicalPaperId(paper));
     if (!draft || !draft.notePath || state.isSwitchingNotesDir) return false;
     const origin = {
       originPaper: paper,
