@@ -165,6 +165,8 @@ class StorageService {
       workspaceNavOpen: true,
       readerNavOpen: true,
       readerNavWidth: 240,
+      readingTheme: 'day',
+      pdfNightPaper: true,
       authSessionResetV121: false,
     };
 
@@ -251,6 +253,16 @@ class StorageService {
       }
       cleaned.notesDir = path.resolve(trimmedNotesDir);
       ensureDir(cleaned.notesDir);
+    }
+
+    if ('readingTheme' in cleaned) {
+      const allowedThemes = new Set(['day', 'sepia', 'sage', 'mist', 'night']);
+      cleaned.readingTheme = allowedThemes.has(String(cleaned.readingTheme))
+        ? String(cleaned.readingTheme)
+        : 'day';
+    }
+    if ('pdfNightPaper' in cleaned) {
+      cleaned.pdfNightPaper = Boolean(cleaned.pdfNightPaper);
     }
 
     const next = { ...this.config, ...cleaned };

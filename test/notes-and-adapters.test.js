@@ -413,3 +413,17 @@ test('1.6.1 page segment normalization preserves non-adjacent pages and legacy c
     [2, 5, 7]
   );
 });
+
+test('1.7.0 reading themes normalize and persist eye-care paper palettes', (t) => {
+  const { root } = fixture(t);
+  const store = new StorageService({ userDataDir: path.join(root, 'theme-user'), defaultDocumentsDir: root });
+  assert.equal(store.getConfig().readingTheme, 'day');
+  assert.equal(store.getConfig().pdfNightPaper, true);
+  store.updateConfig({ readingTheme: 'sepia' });
+  assert.equal(store.getConfig().readingTheme, 'sepia');
+  store.updateConfig({ readingTheme: 'sage', pdfNightPaper: false });
+  assert.equal(store.getConfig().readingTheme, 'sage');
+  assert.equal(store.getConfig().pdfNightPaper, false);
+  store.updateConfig({ readingTheme: 'unknown-theme' });
+  assert.equal(store.getConfig().readingTheme, 'day');
+});

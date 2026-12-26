@@ -10,6 +10,7 @@ export function setupSettings({
   syncAiSendControlsEnabled,
   setCropMode,
   refreshLibrary,
+  theme,
 }) {
   function openSettingsModal() {
     el.cfgZoteroDir.value = state.config.zoteroDataDir || '';
@@ -19,6 +20,7 @@ export function setupSettings({
     el.cfgAiProxy.value = state.config.aiProxyRules || '';
     el.cfgAutoSwitchSession.checked = state.config.autoSwitchPaperSession !== false;
     el.cfgAutoBindSession.checked = state.config.autoBindNewSession !== false;
+    theme?.applyFromConfig?.();
 
     api.setAiVisible(false);
     el.settingsModal.classList.remove('hidden');

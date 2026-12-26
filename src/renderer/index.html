@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="day">
 <head>
   <meta charset="UTF-8" />
   <meta
@@ -11,12 +11,20 @@
   <link rel="stylesheet" href="../../node_modules/pdfjs-dist/web/pdf_viewer.css" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
-<body>
+<body data-theme="day">
   <header id="top-tab-bar" class="top-tab-bar">
     <button id="tab-workspace" class="top-tab workspace-tab active" title="打开文献工作空间">📁 工作空间</button>
     <button id="reader-tabs-prev" class="top-tab-scroll" title="向左滚动文献标签">‹</button>
     <div id="reader-tabs-list" class="reader-tabs-list"></div>
     <button id="reader-tabs-next" class="top-tab-scroll" title="向右滚动文献标签">›</button>
+    <div id="theme-switcher-bar" class="theme-switcher-bar" role="group" aria-label="护眼阅读配色切换">
+      <button type="button" class="theme-swatch-btn active" data-theme-option="day" aria-pressed="true" title="晨光素白 — 现代素白纸感（Alt+T 循环切换）"><span class="theme-swatch-dot swatch-day"></span><span class="theme-swatch-label">晨白</span></button>
+      <button type="button" class="theme-swatch-btn" data-theme-option="sepia" aria-pressed="false" title="羊皮淡黄 — 读书暖卷护眼柔色（Alt+T 循环切换）"><span class="theme-swatch-dot swatch-sepia"></span><span class="theme-swatch-label">淡黄</span></button>
+      <button type="button" class="theme-swatch-btn" data-theme-option="sage" aria-pressed="false" title="豆沙淡绿 — 经典竹青护眼柔色（Alt+T 循环切换）"><span class="theme-swatch-dot swatch-sage"></span><span class="theme-swatch-label">淡绿</span></button>
+      <button type="button" class="theme-swatch-btn" data-theme-option="mist" aria-pressed="false" title="远山雾蓝 — 低对比度柔和冷光（Alt+T 循环切换）"><span class="theme-swatch-dot swatch-mist"></span><span class="theme-swatch-label">雾蓝</span></button>
+      <button type="button" class="theme-swatch-btn" data-theme-option="night" aria-pressed="false" title="静谧夜读 — 温润石墨暗色模式（Alt+T 循环切换）"><span class="theme-swatch-dot swatch-night"></span><span class="theme-swatch-label">夜读</span></button>
+      <button id="btn-pdf-night-paper" type="button" class="theme-night-paper-btn hidden" aria-pressed="true" title="夜读模式下切换 PDF 页面深色护眼反相 / 柔光原纸">◐ 深色纸张</button>
+    </div>
     <button id="top-btn-settings" class="icon-btn top-settings-btn" title="设置">⚙</button>
   </header>
   <div id="app-shell">
@@ -274,6 +282,15 @@
         <button id="btn-close-settings" class="icon-btn">✕</button>
       </div>
       <div class="modal-body">
+        <div class="form-group">
+          <label>阅读外观与护眼纸张配色（顶部栏可随时一键换色，或按 <code>Alt+T</code> 循环切换）</label>
+          <div id="settings-theme-grid" class="settings-theme-grid" role="group" aria-label="阅读护眼配色方案"></div>
+          <label class="checkbox-inline" style="margin-top: 4px;">
+            <input id="cfg-pdf-night-paper" type="checkbox" checked />
+            <span>夜读模式下将 PDF 页面智能反相为深色护眼纸张（自动保持彩色图表不失真）</span>
+          </label>
+        </div>
+
         <div class="form-group">
           <label>Zotero 数据目录（包含 <code>zotero.sqlite</code> 和 <code>storage</code> 文件夹）</label>
           <div class="input-row">

@@ -9,6 +9,7 @@ import { setupLayout } from './layout.mjs';
 import { setupAiPanel } from './ai-panel.mjs';
 import { setupReader } from './reader.mjs';
 import { createAnnotationsController } from './annotations.mjs';
+import { setupTheme } from './theme.mjs';
 
 const api = window.scholarDock;
 
@@ -27,6 +28,8 @@ const state = {
   readerNavView: 'outline',
   readerNavOpen: true,
   workspaceNavOpen: true,
+  readingTheme: 'day',
+  pdfNightPaper: true,
 
   // Monotonic request / generation tokens to isolate overlapping async opens & renders
   paperOpenSeq: 0,
@@ -86,6 +89,8 @@ const el = {
   readerTabsList: document.getElementById('reader-tabs-list'),
   readerTabsPrev: document.getElementById('reader-tabs-prev'),
   readerTabsNext: document.getElementById('reader-tabs-next'),
+  themeSwitcherBar: document.getElementById('theme-switcher-bar'),
+  btnPdfNightPaper: document.getElementById('btn-pdf-night-paper'),
   topBtnSettings: document.getElementById('top-btn-settings'),
   leftPane: document.getElementById('left-pane'),
   centerPane: document.getElementById('center-pane'),
@@ -190,6 +195,8 @@ const el = {
   btnPickZoteroDir: document.getElementById('btn-pick-zotero-dir'),
   btnPickAttDir: document.getElementById('btn-pick-att-dir'),
   btnPickNotesDir: document.getElementById('btn-pick-notes-dir'),
+  settingsThemeGrid: document.getElementById('settings-theme-grid'),
+  cfgPdfNightPaper: document.getElementById('cfg-pdf-night-paper'),
   cfgAutoSwitchSession: document.getElementById('cfg-auto-switch-session'),
   cfgAutoBindSession: document.getElementById('cfg-auto-bind-session'),
 
@@ -341,7 +348,9 @@ const { setupSplitters, syncAiBounds, applySavedLayout, clampLayoutToWindow } = 
 });
 window.__scholarDockClampLayout = clampLayoutToWindow;
 window.__scholarDockSyncAiBounds = syncAiBounds;
-setupSettings({ ...ui, notes, syncAiBounds, syncAiSendControlsEnabled, setCropMode, refreshLibrary });
+const theme = setupTheme(ui);
+window.__scholarDockTheme = theme;
+setupSettings({ ...ui, notes, syncAiBounds, syncAiSendControlsEnabled, setCropMode, refreshLibrary, theme });
 
 // ==================== NOTES DRAWER & BIDIRECTIONAL PAGE LINKS ====================
 el.btnToggleNotePreview.addEventListener('click', () => {
@@ -387,6 +396,7 @@ async function initApp() {
   state.readerNavOpen = state.config.readerNavOpen !== false;
   state.workspaceNavOpen = state.config.workspaceNavOpen !== false;
 
+  theme.applyFromConfig();
   applySavedLayout();
   updateProviderTabsUi(state.aiState.provider);
   updateZoteroStatusBadge();
@@ -409,6 +419,8 @@ window.__scholarDockDebug = {
   closePaperTab,
   refreshLibrary,
   setViewMode,
+  setReadingTheme: theme.setTheme,
+  setPdfNightPaper: theme.setPdfNightPaper,
   getOpenPaperTabs: () => state.openPaperTabs,
   getPdfRenderStats: () => {
     return reader.getPdfRenderStats();

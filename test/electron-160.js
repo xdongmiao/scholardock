@@ -275,7 +275,44 @@ async function main() {
   assert.ok(capB.liveCanvases <= 6, JSON.stringify(capB));
   assert.ok(capB.renderedPages - capA.renderedPages < 8, JSON.stringify({ capA, capB }));
 
-  fs.writeFileSync(report, JSON.stringify({ ok: true, passed: ['highlights', 'popover-note', 'annotation-sidebar', 'annotation-race-and-safety', 'segments-orphans-refresh-cap'] }));
+  // 1.7.0 eye-care reading themes (sepia warm yellow, sage soft green, mist, night dark paper)
+  const themeCheck = await run(`(async () => {
+    const swatches = [...document.querySelectorAll('#theme-switcher-bar [data-theme-option]')].map((b) => b.dataset.themeOption);
+    const settingsCards = document.querySelectorAll('#settings-theme-grid [data-theme-option]').length;
+    document.querySelector('#theme-switcher-bar [data-theme-option="sepia"]').click();
+    const slot = document.querySelector('.pdf-page-slot');
+    const wrapper = slot.querySelector('.canvasWrapper');
+    const sepiaBg = getComputedStyle(slot).backgroundColor;
+    const sepiaBlend = getComputedStyle(wrapper).mixBlendMode;
+    const sepiaNoteBg = getComputedStyle(document.getElementById('note-editor')).backgroundColor;
+    document.querySelector('#theme-switcher-bar [data-theme-option="sage"]').click();
+    const sageBg = getComputedStyle(slot).backgroundColor;
+    const sageBlend = getComputedStyle(wrapper).mixBlendMode;
+    document.querySelector('#theme-switcher-bar [data-theme-option="night"]').click();
+    const nightBtnVisible = !document.getElementById('btn-pdf-night-paper').classList.contains('hidden');
+    const nightFilterOn = getComputedStyle(wrapper).filter.includes('invert');
+    document.getElementById('btn-pdf-night-paper').click();
+    const nightFilterOff = !getComputedStyle(wrapper).filter.includes('invert');
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 't', code: 'KeyT', altKey: true, bubbles: true }));
+    const cycledTheme = document.body.dataset.theme;
+    const anims = document.getAnimations().length;
+    return { swatches, settingsCards, sepiaBg, sepiaBlend, sepiaNoteBg, sageBg, sageBlend, nightBtnVisible, nightFilterOn, nightFilterOff, cycledTheme, anims };
+  })()`);
+  assert.deepEqual(themeCheck.swatches, ['day', 'sepia', 'sage', 'mist', 'night']);
+  assert.equal(themeCheck.settingsCards, 5);
+  assert.equal(themeCheck.sepiaBg, 'rgb(248, 240, 223)');
+  assert.equal(themeCheck.sepiaBlend, 'multiply');
+  assert.equal(themeCheck.sepiaNoteBg, 'rgb(248, 241, 225)');
+  assert.equal(themeCheck.sageBg, 'rgb(228, 240, 230)');
+  assert.equal(themeCheck.sageBlend, 'multiply');
+  assert.equal(themeCheck.nightBtnVisible, true);
+  assert.equal(themeCheck.nightFilterOn, true);
+  assert.equal(themeCheck.nightFilterOff, true);
+  assert.equal(themeCheck.cycledTheme, 'day');
+  assert.equal(themeCheck.anims, 0);
+  assert.equal(storage.getConfig().readingTheme, 'day');
+
+  fs.writeFileSync(report, JSON.stringify({ ok: true, passed: ['highlights', 'popover-note', 'annotation-sidebar', 'annotation-race-and-safety', 'segments-orphans-refresh-cap', 'eye-care-themes'] }));
   win.destroy();
   app.quit();
 }
