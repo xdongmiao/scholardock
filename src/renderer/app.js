@@ -253,6 +253,7 @@ async function closePaperTab(paperId) {
   await flushPendingProgress();
   await notes.flushPaperNoteDraft(paperId);
   const wasActive = state.activePaper?.id === paperId;
+  await reader.closePaperTab(paperId);
   state.openPaperTabs.splice(index, 1);
   if (!wasActive) {
     renderTopTabs();
@@ -264,7 +265,7 @@ async function closePaperTab(paperId) {
     renderTopTabs();
     await reader.selectAndOpenPaper(next.paper);
   } else {
-    reader.clearPdfViewer();
+    reader.clearPdfViewer({ destroyAll: true });
     state.activePaper = null;
     state.notePath = '';
     setViewMode('workspace');
@@ -372,16 +373,7 @@ window.__scholarDockDebug = {
   setViewMode,
   getOpenPaperTabs: () => state.openPaperTabs,
   getPdfRenderStats: () => {
-    const gen = state.currentRenderState;
-    return {
-      ...(gen?.stats || {}),
-      liveCanvases: gen?.liveCanvases?.size || 0,
-      renderedPages: gen?.renderedPages?.size || 0,
-      previewCache: gen?.previewCache?.size || 0,
-      renderingPages: gen?.renderingPages?.size || 0,
-      pendingPages: gen?.pendingPages?.size || 0,
-      fastScrolling: Boolean(gen?.isFastScrolling),
-    };
+    return reader.getPdfRenderStats();
   },
 };
 

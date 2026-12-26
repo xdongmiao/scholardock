@@ -133,34 +133,41 @@ async function run() {
   const jumpGeometry = await runJs("(() => { const slot = document.querySelector('[data-page=\"145\"].pdf-page-slot'); return { top: document.querySelector('#pdf-scroll-container').scrollTop, expected: Math.max(0, slot.offsetTop - 16) }; })()");
   assert.equal(jumpGeometry.top, jumpGeometry.expected);
   await runJs('window.__scholarDockDebug.scrollToPage(70, false, { persist: false }); window.__scholarDockDebug.scrollToPage(145, false, { persist: false });');
-  await until(() => runJs("document.querySelectorAll('[data-page=\"145\"] canvas').length > 0"), 'page 145 canvas', 45000);
+  await until(() => runJs("document.querySelectorAll('.pdf-page-slot[data-page=\"145\"] canvas').length > 0"), 'page 145 canvas', 45000);
   const cancelledBeforeFastScroll = (await runJs('window.__scholarDockDebug.getPdfRenderStats()')).cancelledPages;
-  await runJs("(() => { const box = document.querySelector('#pdf-scroll-container'); for (const page of [1, 20, 45, 70, 95, 120, 145]) { const slot = document.querySelector('[data-page=\"' + page + '\"]'); box.scrollTop = slot.offsetTop; box.dispatchEvent(new Event('scroll')); } })()");
+  await runJs("(() => { const box = document.querySelector('#pdf-scroll-container'); for (const page of [1, 20, 45, 70, 95, 120, 145]) { const slot = document.querySelector('.pdf-page-slot[data-page=\"' + page + '\"]'); box.scrollTop = slot.offsetTop; box.dispatchEvent(new Event('scroll')); } })()");
   assert.equal(await runJs('window.__scholarDockDebug.getPdfRenderStats().fastScrolling'), true);
   await new Promise((resolve) => setTimeout(resolve, 120));
   await until(() => runJs('window.__scholarDockDebug.getPdfRenderStats().fastScrolling === false'), 'scroll settle gate');
-  await until(() => runJs("document.querySelectorAll('[data-page=\"145\"] canvas').length > 0"), 'settled target page');
+  await until(() => runJs("document.querySelectorAll('.pdf-page-slot[data-page=\"145\"] canvas').length > 0"), 'settled target page');
   assert.ok((await runJs('window.__scholarDockDebug.getPdfRenderStats().cancelledPages')) >= cancelledBeforeFastScroll);
   for (const page of [25, 50, 75, 100, 125, 145]) {
     await runJs('window.__scholarDockDebug.scrollToPage(' + page + ', false, { persist: false });');
-    await until(() => runJs("document.querySelectorAll('[data-page=\"" + page + "\"] canvas').length > 0"), 'LRU page ' + page, 45000);
-    for (let nearby = Math.max(1, page - 2); nearby <= Math.min(150, page + 2); nearby++) {
-      await until(() => runJs("document.querySelectorAll('[data-page=\"" + nearby + "\"] canvas').length > 0"), 'preload page ' + nearby, 45000);
-    }
+    await until(() => runJs("document.querySelectorAll('.pdf-page-slot[data-page=\"" + page + "\"] canvas').length > 0"), 'LRU page ' + page, 45000);
+    const jumpStats = await runJs('window.__scholarDockDebug.getPdfRenderStats()');
+    assert.ok(jumpStats.liveCanvases <= 6);
+    assert.equal(
+      await runJs("getComputedStyle(document.querySelector('#pdf-scroll-container')).backgroundColor"),
+      'rgb(223, 227, 234)'
+    );
   }
   await until(() => runJs('window.__scholarDockDebug.getPdfRenderStats().maxConcurrentRenders >= 1'), 'render stats');
   const stats = await runJs('window.__scholarDockDebug.getPdfRenderStats()');
   assert.ok(stats.maxConcurrentRenders <= 2);
   assert.ok(stats.cancelledPages >= 1);
-  assert.ok(stats.liveCanvases <= 18);
+  assert.ok(stats.liveCanvases <= 6);
   assert.ok(stats.canvasResets >= 1);
-  assert.notEqual(await runJs("getComputedStyle(document.querySelector('[data-page=\"145\"]')).backgroundColor"), 'rgb(0, 0, 0)');
-  await until(() => runJs('window.__scholarDockDebug.getPdfRenderStats().previewCache > 0'), 'idle preview generation', 45000);
+  assert.equal(await runJs("getComputedStyle(document.querySelector('.pdf-page-slot[data-page=\"145\"]')).backgroundColor"), 'rgb(255, 255, 255)');
   const previewCacheBeforeZoom = (await runJs('window.__scholarDockDebug.getPdfRenderStats()')).previewCache;
-  assert.ok(previewCacheBeforeZoom > 0);
+  assert.equal(previewCacheBeforeZoom, 0);
   await runJs("(() => { const select = document.querySelector('#zoom-select'); select.value = '1.5'; select.dispatchEvent(new Event('change', { bubbles: true })); })()");
   await until(() => runJs('window.__scholarDockDebug.getState().scaleMode === "1.5" && document.querySelectorAll(".pdf-page-slot").length === 150'), 'zoom rebuild without duplicate slots', 45000);
-  await until(() => runJs('window.__scholarDockDebug.getPdfRenderStats().previewCache >= ' + previewCacheBeforeZoom), 'preview cache reuse after zoom', 45000);
+  await runJs('document.querySelector("#btn-nav-thumbnails").click()');
+  await until(() => runJs('window.__scholarDockDebug.getPdfRenderStats().previewCache > 0'), 'on-demand thumbnail preview', 45000);
+  const previewCacheAfterThumbs = (await runJs('window.__scholarDockDebug.getPdfRenderStats()')).previewCache;
+  await runJs("(() => { const select = document.querySelector('#zoom-select'); select.value = '1.75'; select.dispatchEvent(new Event('change', { bubbles: true })); })()");
+  await until(() => runJs('window.__scholarDockDebug.getState().scaleMode === "1.75"'), 'second in-place zoom', 45000);
+  assert.ok((await runJs('window.__scholarDockDebug.getPdfRenderStats()')).previewCache >= previewCacheAfterThumbs);
   assert.equal(await runJs('document.querySelectorAll(".pdf-page-slot").length'), 150);
   assert.ok((await runJs('window.__scholarDockDebug.getPdfRenderStats().previewCache')) >= previewCacheBeforeZoom);
 
@@ -186,6 +193,12 @@ async function run() {
   await runJs('window.__scholarDockDebug.selectAndOpenPaper(' + JSON.stringify(paperB) + ')');
   await until(() => runJs('window.__scholarDockDebug.getOpenPaperTabs().length === 2'), 'two reader tabs');
   assert.equal(await runJs('document.querySelectorAll("#reader-tabs-list .reader-tab").length'), 2);
+  await runJs('document.querySelector("#reader-tabs-list .reader-tab").click()');
+  await until(() => runJs('window.__scholarDockDebug.getPdfRenderStats().tabCacheHits >= 1'), 'cached reader tab switch');
+  assert.equal(await runJs('window.__scholarDockDebug.getState().currentPage'), 85);
+  const paperC = { id: 'local:THIRD-130', source: 'local', key: 'THIRD-130', title: 'Third paper', pdfPath, pdfExists: true };
+  await runJs('window.__scholarDockDebug.selectAndOpenPaper(' + JSON.stringify(paperC) + ')');
+  await until(() => runJs('window.__scholarDockDebug.getOpenPaperTabs().length === 3'), 'three reader tabs');
   await runJs('document.querySelector("#tab-workspace").click()');
   assert.equal(await runJs('document.body.classList.contains("workspace-mode")'), true);
   assert.equal(await runJs('getComputedStyle(document.querySelector("#left-pane")).display'), "grid");
@@ -200,6 +213,7 @@ async function run() {
   await runJs('document.querySelector("#btn-toggle-nav").click()');
   assert.equal(await runJs('document.body.classList.contains("reader-nav-collapsed")'), false);
   assert.equal(await runJs('document.querySelector("#btn-toggle-nav").classList.contains("active")'), true);
+  await runJs('window.__scholarDockDebug.closePaperTab("local:THIRD-130")');
   await runJs('window.__scholarDockDebug.closePaperTab("local:SECOND-130")');
   await runJs('window.__scholarDockDebug.closePaperTab("local:LONG-130")');
   await until(() => runJs('document.body.classList.contains("workspace-mode")'), 'workspace after closing tabs');

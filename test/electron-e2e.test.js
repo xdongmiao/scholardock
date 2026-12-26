@@ -157,7 +157,7 @@ test('Sandboxed Markdown preview, navigation guards, PDF IPC, custom AI view and
 });
 
 
-test('ScholarDock 1.3.1 150-page PDF scheduler and scroll-settle performance', (t) => {
+test('ScholarDock 1.4.0 official PDFViewer, trimming, thumbnails, and workspace tabs', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-130-electron-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 180 }));
   const report = path.join(root, 'electron-130-result.json');

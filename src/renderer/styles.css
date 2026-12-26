@@ -387,10 +387,26 @@ html, body {
 
 .pdf-viewport {
   flex: 1;
-  overflow: auto;
+  min-height: 0;
   position: relative;
-  padding: 16px 0 36px;
   background: #263040;
+}
+
+.pdf-viewport-shell {
+  flex: 1 1 auto;
+  min-height: 0;
+  position: relative;
+}
+
+#pdf-scroll-container {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  padding: 0;
+}
+
+#pdf-scroll-container.pdf-loaded {
+  background: #dfe3ea;
 }
 
 .pdf-viewport.crop-cursor,
@@ -410,6 +426,30 @@ html, body {
   min-width: 100%;
   padding: 0 16px;
   gap: 16px;
+}
+
+.pdfViewer {
+  min-width: 100%;
+  width: max-content;
+  box-sizing: border-box;
+  padding: 16px 16px 36px;
+}
+
+.pdfViewer.removePageBorders .page {
+  margin: 0 auto 16px auto;
+}
+
+.pdfViewer .page.pdf-page-slot {
+  background: #ffffff;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.14);
+  border-radius: 2px;
+}
+
+.pdfViewer .page.loadingIcon::after,
+.pdfViewer .page.loading::after {
+  display: none !important;
+  transition: none !important;
+  animation: none !important;
 }
 
 .pdf-page-slot {
@@ -483,6 +523,10 @@ html, body {
   max-width: 680px;
   margin: 32px auto;
   padding: 0 20px;
+}
+#empty-reader-guide {
+  min-height: 100%;
+  background: #263040;
 }
 .guide-card {
   background: var(--bg-panel);
@@ -1095,7 +1139,7 @@ body.reader-mode #reader-nav-pane {
 }
 body.reader-mode #center-pane > .reader-toolbar,
 body.reader-mode #center-pane > .context-strip,
-body.reader-mode #center-pane > .pdf-viewport,
+body.reader-mode #center-pane > .pdf-viewport-shell,
 body.reader-mode #center-pane > .splitter-horizontal,
 body.reader-mode #center-pane > .notes-drawer {
   grid-column: 2;
@@ -1103,7 +1147,7 @@ body.reader-mode #center-pane > .notes-drawer {
 }
 body.reader-mode #center-pane > .reader-toolbar { grid-row: 1; }
 body.reader-mode #center-pane > .context-strip { grid-row: 2; }
-body.reader-mode #center-pane > .pdf-viewport { grid-row: 3; }
+body.reader-mode #center-pane > .pdf-viewport-shell { grid-row: 3; }
 body.reader-mode #center-pane > .splitter-horizontal { grid-row: 4; }
 body.reader-mode #center-pane > .notes-drawer { grid-row: 5; }
 .reader-nav-pane {
@@ -1312,7 +1356,6 @@ body.workspace-mode #left-pane > .papers-section .section-caption {
   padding-left: 16px;
 }
 .pdf-page-slot {
-  contain: layout paint size;
   background: #ffffff;
   border: 1px solid rgba(148, 163, 184, 0.18);
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.24);

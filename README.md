@@ -1,4 +1,4 @@
-# ScholarDock 1.3.1
+# ScholarDock 1.4.0
 
 Windows x64 便携版。左栏管理 Zotero 和本地文献，中间阅读 PDF、摘录和编辑 Markdown，右栏可登录 Gemini、ChatGPT 或 Claude 网页版。
 

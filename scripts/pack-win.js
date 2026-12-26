@@ -17,7 +17,7 @@ const windowsIgnore = [
   /\/node_modules\/sql\.js\/dist\/(?!sql-wasm-inline\.js$)/i,
   /\/node_modules\/pdfjs-dist\/build\/(?!pdf\.(?:min|worker\.min)\.mjs$)/i,
   /\/node_modules\/pdfjs-dist\/(?:legacy|types|image_decoders)($|\/)/i,
-  /\/node_modules\/pdfjs-dist\/web\/(?!pdf_viewer\.css$|images(?:\/|$))/i,
+  /\/node_modules\/pdfjs-dist\/web\/(?!pdf_viewer\.(?:css|mjs)$|images(?:\/|$))/i,
   /\/node_modules\/marked\/lib\/(?!marked\.umd\.js$)/i,
 ];
 

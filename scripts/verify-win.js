@@ -48,6 +48,8 @@ function verify(built, temp) {
     'dompurify/dist/purify.min.js',
     '@koromix/koffi-win32-x64/win32_x64/koffi.node',
     'pdfjs-dist/build/pdf.worker.min.mjs',
+    'pdfjs-dist/web/pdf_viewer.mjs',
+    'pdfjs-dist/web/pdf_viewer.css',
     'pdfjs-dist/cmaps/Adobe-CNS1-0.bcmap',
     'pdfjs-dist/standard_fonts/LiberationSans-Regular.ttf',
   ]) {
@@ -144,7 +146,7 @@ if (!process.versions.electron) {
     assert.ok(await run('!!window.__scholarDockReady'));
     await run('window.__scholarDockDebug.selectAndOpenPaper(' + JSON.stringify(paper) + ')');
     const pdfLoaded = await run(
-      "document.querySelector('#page-total-label').textContent==='1' && document.querySelector('.textLayer')?.textContent.includes('offline PDF fixture')"
+      "document.querySelector('#page-total-label').textContent==='1' && document.querySelector('.textLayer')?.textContent.normalize('NFKC').includes('offline PDF fixture')"
     );
     assert.ok(pdfLoaded, 'PDF body missing');
     const original = await storage.loadOrInitNote(paper);
