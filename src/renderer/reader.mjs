@@ -24,6 +24,11 @@ export function setupReader({
   renderPaperList,
   updateSessionBindUi,
 }) {
+  let outlineNodeCache = [];
+  let thumbnailNodeCache = [];
+  let lastActiveOutlineNode = null;
+  let lastActiveThumbnailNode = null;
+  const explicitProgressByPaper = new Map();
   // ==================== READING PROGRESS & CUSTOM ZOOM PERSISTENCE ====================
   function syncZoomSelectUi(scaleMode) {
     const modeStr = String(scaleMode || 'page-width');
@@ -41,19 +46,43 @@ export function setupReader({
     el.zoomSelect.value = modeStr;
   }
 
+  let progressTimer = null;
+  let pendingProgress = null;
+  let progressWritePromise = Promise.resolve();
+
+  function flushPendingProgress() {
+    if (progressTimer) {
+      clearTimeout(progressTimer);
+      progressTimer = null;
+    }
+    if (!pendingProgress) return progressWritePromise;
+    const pending = pendingProgress;
+    pendingProgress = null;
+    progressWritePromise = progressWritePromise
+      .catch(() => {})
+      .then(() => api.updatePaperProgress(pending.paperId, pending.page, pending.scale));
+    state.pendingProgressPromise = progressWritePromise;
+    return progressWritePromise;
+  }
+
   function persistReadingProgress({
     paperId = state.activePaper && state.activePaper.id,
-    page = state.currentPage,
+    page,
     scale = state.scaleMode,
   } = {}) {
     if (!paperId || state.readyPdfPaperId !== paperId) {
       return state.pendingProgressPromise;
     }
-    const normalizedPage = Math.max(1, Number(page) || 1);
+    const effectivePage = page == null ? (explicitProgressByPaper.get(paperId)?.page ?? state.currentPage) : page;
+    const normalizedPage = Math.max(1, Number(effectivePage) || 1);
     const normalizedScale = String(scale || 'page-width');
-
     const last = state.lastPersistedProgress;
-    if (last.paperId === paperId && last.page === normalizedPage && last.scale === normalizedScale) {
+    if (
+      last.paperId === paperId &&
+      last.page === normalizedPage &&
+      last.scale === normalizedScale &&
+      !pendingProgress
+    ) {
       return state.pendingProgressPromise;
     }
 
@@ -62,18 +91,20 @@ export function setupReader({
       page: normalizedPage,
       scale: normalizedScale,
     };
-
+    explicitProgressByPaper.set(paperId, { page: normalizedPage, scale: normalizedScale });
     state.bindings[paperId] = {
       ...(state.bindings[paperId] || {}),
       lastPage: normalizedPage,
       scale: normalizedScale,
     };
-
-    state.pendingProgressPromise = state.pendingProgressPromise
-      .catch(() => {})
-      .then(() => api.updatePaperProgress(paperId, normalizedPage, normalizedScale));
-
-    return state.pendingProgressPromise;
+    pendingProgress = { paperId, page: normalizedPage, scale: normalizedScale };
+    if (progressTimer) clearTimeout(progressTimer);
+    progressTimer = setTimeout(() => {
+      progressTimer = null;
+      void flushPendingProgress();
+    }, 350);
+    state.pendingProgressPromise = progressWritePromise;
+    return progressWritePromise;
   }
 
   // ==================== PDF.JS READER, QUOTE & CROP ====================
@@ -173,6 +204,12 @@ export function setupReader({
 
   async function selectAndOpenPaper(paper) {
     if (!paper || !paper.id || state.isSwitchingNotesDir) return;
+    const explicitProgress = state.activePaper ? explicitProgressByPaper.get(state.activePaper.id) : null;
+    if (explicitProgress && state.activePaper && state.readyPdfPaperId === state.activePaper.id) {
+      pendingProgress = { paperId: state.activePaper.id, page: explicitProgress.page, scale: state.lastPersistedProgress.scale || state.scaleMode };
+      state.lastPersistedProgress = { ...pendingProgress };
+    }
+    await flushPendingProgress();
     if (window.__scholarDockSetViewMode) {
       window.__scholarDockSetViewMode('reader');
     } else {
@@ -271,8 +308,10 @@ export function setupReader({
       el.contextStrip.classList.remove('hidden');
       el.contextStripText.textContent = `当前 PDF: ${paper.pdfPath}`;
 
-      const savedScale = String((openRes.binding && openRes.binding.scale) || 'page-width');
-      const savedPage = Math.max(1, Number((openRes.binding && openRes.binding.lastPage) || 1));
+      const explicitPaperProgress = explicitProgressByPaper.get(paper.id);
+      const progressOverride = explicitPaperProgress || (state.lastPersistedProgress.paperId === paper.id ? state.lastPersistedProgress : null);
+      const savedScale = String(progressOverride?.scale || (openRes.binding && openRes.binding.scale) || 'page-width');
+      const savedPage = Math.max(1, Number(progressOverride?.page || (openRes.binding && openRes.binding.lastPage) || 1));
 
       state.scaleMode = savedScale;
       if (savedScale !== 'page-width' && !Number.isNaN(Number(savedScale))) {
@@ -285,6 +324,7 @@ export function setupReader({
         page: savedPage,
         scale: savedScale,
       };
+      explicitProgressByPaper.set(paper.id, { page: savedPage, scale: savedScale });
 
       await loadPdfFromPath(paper, savedPage, openReqId);
     } catch (err) {
@@ -340,6 +380,7 @@ export function setupReader({
     state.pdfDoc = pdfDoc;
     state.totalPages = pdfDoc.numPages;
     state.currentPage = Math.min(state.totalPages, Math.max(1, initialPage));
+    const requestedInitialPage = state.currentPage;
 
     el.pageTotalLabel.textContent = String(state.totalPages);
     el.pageJumpInput.max = String(state.totalPages);
@@ -357,6 +398,9 @@ export function setupReader({
       if (openReqId !== state.paperOpenSeq || renderGen !== state.pdfRenderGen) return;
     }
 
+    state.currentPage = requestedInitialPage;
+    el.pageJumpInput.value = String(requestedInitialPage);
+
     // Enable reader & AI send actions ONLY after title, PDF body, page count, and target paper match
     state.readyPdfPaperId = paper.id;
     setReaderControlsEnabled(true);
@@ -373,7 +417,8 @@ export function setupReader({
     paper = state.activePaper,
     openReqId = state.paperOpenSeq,
     renderGen = state.pdfRenderGen,
-    reusePreview = null
+    reusePreview = null,
+    renderOutlineOnBuild = true
   ) {
     const doc = state.pdfDoc;
     if (!doc || !paper) return null;
@@ -400,6 +445,11 @@ export function setupReader({
         persistReadingProgress({ paperId: paper.id, page, scale: state.scaleMode });
         updateNavActivePage(page);
       },
+      onScrollPageHint: (page) => {
+        state.currentPage = page;
+        el.pageJumpInput.value = String(page);
+        updateNavActivePage(page);
+      },
       onPageRendered: () => {
         if (!state.currentRenderState?.outlineEmbedded) {
           clearTimeout(state.currentRenderState?.outlineFallbackTimer);
@@ -408,13 +458,15 @@ export function setupReader({
       },
       previewCache: reusePreview?.cache,
       previewOrder: reusePreview?.order,
+      previewObjectUrls: reusePreview?.objectUrls,
     });
     const genState = scheduler.genState;
     genState.scheduler = scheduler;
     state.currentRenderState = genState;
+    genState.outlineEmbedded = !renderOutlineOnBuild;
     scheduler.build();
-    renderThumbnails(genState);
-    void renderOutline();
+    if (state.readerNavView === 'thumbnails') renderThumbnails(genState);
+    if (renderOutlineOnBuild) void renderOutline();
     return genState;
   }
 
@@ -443,6 +495,7 @@ export function setupReader({
     const reusePreview = state.currentRenderState ? {
       cache: state.currentRenderState.previewCache,
       order: state.currentRenderState.previewOrder,
+      objectUrls: state.currentRenderState.previewObjectUrls,
     } : null;
     const openReqId = state.paperOpenSeq;
 
@@ -454,23 +507,24 @@ export function setupReader({
       state.activePageObserver.disconnect();
       state.activePageObserver = null;
     }
-    if (state.currentRenderState?.scheduler) state.currentRenderState.scheduler.cancelAll();
+    if (state.currentRenderState?.scheduler) state.currentRenderState.scheduler.cancelAll({ preservePreviews: true });
 
     const renderGen = ++state.pdfRenderGen;
-    await buildPdfPageSlots(state.activePaper, openReqId, renderGen, reusePreview);
+    await buildPdfPageSlots(state.activePaper, openReqId, renderGen, reusePreview, false);
     if (openReqId !== state.paperOpenSeq || renderGen !== state.pdfRenderGen) return;
 
     scrollToPage(keepPage, false, { persist: false });
   }
 
-  function scrollToPage(pageNum, smooth = true, { persist = true } = {}) {
+  function scrollToPage(pageNum, smooth = false, { persist = true } = {}) {
     if (!state.pdfDoc) return;
     const clamped = Math.min(state.totalPages, Math.max(1, Number(pageNum) || 1));
     const slot = el.pdfPagesList.querySelector(`.pdf-page-slot[data-page="${clamped}"]`);
     if (slot) {
       if (state.currentRenderState?.scheduler?.focusPage) state.currentRenderState.scheduler.focusPage(clamped);
-      slot.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'start' });
+      el.pdfScrollContainer.scrollTop = Math.max(0, slot.offsetTop - 16);
       state.currentPage = clamped;
+      if (state.activePaper) explicitProgressByPaper.set(state.activePaper.id, { page: clamped });
       updateNavActivePage(clamped);
       el.pageJumpInput.value = String(clamped);
       if (persist && state.activePaper) {
@@ -485,19 +539,25 @@ export function setupReader({
 
   function updateNavActivePage(page) {
     const currentPage = Number(page) || 1;
-    const outlineItems = [...document.querySelectorAll('.outline-item')];
-    const validOutlineItems = outlineItems.filter((node) => {
+    let activeOutline = outlineNodeCache.find((node) => Number(node.dataset.page) > 0) || null;
+    for (const node of outlineNodeCache) {
       const entryPage = Number(node.dataset.page);
-      return Number.isFinite(entryPage) && entryPage > 0;
-    });
-    let activeOutline = validOutlineItems[0] || null;
-    for (const node of validOutlineItems) {
-      if (Number(node.dataset.page) <= currentPage) activeOutline = node;
+      if (Number.isFinite(entryPage) && entryPage > 0 && entryPage <= currentPage) activeOutline = node;
     }
-    for (const node of outlineItems) node.classList.toggle('active', node === activeOutline);
-    for (const node of document.querySelectorAll('.thumbnail-item')) {
-      node.classList.toggle('active', Number(node.dataset.page) === currentPage);
+    if (lastActiveOutlineNode && lastActiveOutlineNode !== activeOutline) {
+      lastActiveOutlineNode.classList.remove('active');
     }
+    if (activeOutline && lastActiveOutlineNode !== activeOutline) activeOutline.classList.add('active');
+    lastActiveOutlineNode = activeOutline;
+
+    const activeThumbnail = thumbnailNodeCache.find(
+      (node) => Number(node.dataset.page) === currentPage
+    ) || null;
+    if (lastActiveThumbnailNode && lastActiveThumbnailNode !== activeThumbnail) {
+      lastActiveThumbnailNode.classList.remove('active');
+    }
+    if (activeThumbnail && lastActiveThumbnailNode !== activeThumbnail) activeThumbnail.classList.add('active');
+    lastActiveThumbnailNode = activeThumbnail;
   }
 
 
@@ -540,7 +600,7 @@ export function setupReader({
         button.dataset.page = String(page || '');
         button.textContent = item.title || '未命名章节';
         button.title = item.title || '';
-        if (page) button.addEventListener('click', () => scrollToPage(page, true, { persist: true }));
+        if (page) button.addEventListener('click', () => scrollToPage(page, false, { persist: true }));
         row.appendChild(button);
         parent.appendChild(row);
 
@@ -593,7 +653,7 @@ export function setupReader({
           button.dataset.page = String(entry.page);
           button.textContent = entry.title;
           button.title = '第 ' + entry.page + ' 页';
-          button.addEventListener('click', () => scrollToPage(entry.page, true, { persist: true }));
+          button.addEventListener('click', () => scrollToPage(entry.page, false, { persist: true }));
           list.appendChild(button);
         }
       } else {
@@ -610,10 +670,13 @@ export function setupReader({
       }
     }
     el.readerOutlinePanel.appendChild(list);
+    outlineNodeCache = [...list.querySelectorAll('.outline-item')];
+    lastActiveOutlineNode = null;
     updateNavActivePage(state.currentPage);
   }
   function renderThumbnails(genState = state.currentRenderState) {
-    if (!el.readerThumbnailsPanel || !genState) return;
+    if (!el.readerThumbnailsPanel || !genState || genState.thumbnailsBuilt) return;
+
     el.readerThumbnailsPanel.replaceChildren();
     const fragment = document.createDocumentFragment();
     for (let page = 1; page <= state.totalPages; page++) {
@@ -628,11 +691,14 @@ export function setupReader({
       const label = document.createElement('span');
       label.textContent = 'P.' + page;
       button.append(preview, label);
-      button.addEventListener('click', () => scrollToPage(page, true, { persist: true }));
+      button.addEventListener('click', () => scrollToPage(page, false, { persist: true }));
       genState.thumbnailRefs.set(page, preview);
       fragment.appendChild(button);
     }
     el.readerThumbnailsPanel.appendChild(fragment);
+    thumbnailNodeCache = [...el.readerThumbnailsPanel.querySelectorAll('.thumbnail-item')];
+    lastActiveThumbnailNode = null;
+    genState.thumbnailsBuilt = true;
     updateNavActivePage(state.currentPage);
   }
 
@@ -642,6 +708,7 @@ export function setupReader({
     el.btnNavThumbnails.classList.toggle('active', state.readerNavView === 'thumbnails');
     el.readerOutlinePanel.classList.toggle('hidden', state.readerNavView !== 'outline');
     el.readerThumbnailsPanel.classList.toggle('hidden', state.readerNavView !== 'thumbnails');
+    if (state.readerNavView === 'thumbnails') renderThumbnails(state.currentRenderState);
   }
 
   function filterOutlineTree(query) {
@@ -955,13 +1022,13 @@ export function setupReader({
 
   // ==================== TOOLBAR BUTTONS & FULL-PDF CONTEXT BRIDGE ====================
   el.btnPrevPage.addEventListener('click', () =>
-    scrollToPage(state.currentPage - 1, true, { persist: true })
+    scrollToPage(state.currentPage - 1, false, { persist: true })
   );
   el.btnNextPage.addEventListener('click', () =>
-    scrollToPage(state.currentPage + 1, true, { persist: true })
+    scrollToPage(state.currentPage + 1, false, { persist: true })
   );
   el.pageJumpInput.addEventListener('change', () =>
-    scrollToPage(Number(el.pageJumpInput.value), true, { persist: true })
+    scrollToPage(Number(el.pageJumpInput.value), false, { persist: true })
   );
 
   el.zoomSelect.addEventListener('change', async () => {
@@ -1054,6 +1121,7 @@ export function setupReader({
     hideSelectionToolbar,
     clearPdfViewer,
     toggleReaderNav,
+    flushPendingProgress,
     scrollToPage,
     setCropMode,
     syncAiSendControlsEnabled,

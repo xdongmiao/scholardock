@@ -1210,15 +1210,6 @@ body.reader-nav-collapsed #reader-nav-pane {
 .pdf-page-slot {
   background: #fff;
 }
-.pdf-page-skeleton {
-  position: absolute;
-  inset: 0;
-  min-height: 80px;
-  background: linear-gradient(90deg, #fff 25%, #f8fafc 50%, #fff 75%);
-  background-size: 220% 100%;
-  animation: pdf-skeleton 1.2s ease-in-out infinite;
-  pointer-events: none;
-}
 .pdf-page-preview {
   position: absolute;
   inset: 0;
@@ -1234,10 +1225,6 @@ body.reader-nav-collapsed #reader-nav-pane {
 }
 .pdf-page-slot .textLayer {
   z-index: 2;
-}
-@keyframes pdf-skeleton {
-  from { background-position: 100% 0; }
-  to { background-position: -100% 0; }
 }
 
 .splitter-nav {
@@ -1323,4 +1310,10 @@ body.workspace-mode #left-pane > .papers-section {
 }
 body.workspace-mode #left-pane > .papers-section .section-caption {
   padding-left: 16px;
+}
+.pdf-page-slot {
+  contain: layout paint size;
+  background: #ffffff;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.24);
 }

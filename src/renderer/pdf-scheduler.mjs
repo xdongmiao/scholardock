@@ -20,9 +20,11 @@ export function createPdfScheduler({
   initialViewport,
   attachRegionCropListeners,
   onActivePage,
+  onScrollPageHint,
   onPageRendered,
   previewCache,
   previewOrder,
+  previewObjectUrls,
 }) {
   const initialPreviewCache = previewCache instanceof Map ? new Map(previewCache) : new Map();
   const initialPreviewOrder = Array.isArray(previewOrder)
@@ -44,6 +46,17 @@ export function createPdfScheduler({
     liveCanvases: new Map(),
     previewCache: initialPreviewCache,
     previewOrder: initialPreviewOrder,
+    previewObjectUrls: new Set(previewObjectUrls || []),
+    previewTimers: new Map(),
+    slotRefs: [],
+    isFastScrolling: false,
+    scrollSettleTimer: null,
+    scrollListener: null,
+    programmaticScrollUntil: 0,
+    previousScrollTop: null,
+    previousScrollTime: 0,
+    lastScrollHintPage: null,
+    thumbnailsBuilt: false,
     thumbnailRefs: new Map(),
     schedulerTimer: null,
     destroyed: false,
@@ -113,52 +126,80 @@ export function createPdfScheduler({
     return image;
   }
 
-  function setPreview(pageNum, canvas, slot) {
-    let preview;
-    try {
-      const maxWidth = 220;
-      const ratio = canvas.height / Math.max(1, canvas.width);
-      const thumb = document.createElement('canvas');
-      thumb.width = maxWidth;
-      thumb.height = Math.max(1, Math.round(maxWidth * ratio));
-      const ctx = thumb.getContext('2d', { alpha: false });
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, thumb.width, thumb.height);
-      ctx.drawImage(canvas, 0, 0, thumb.width, thumb.height);
-      preview = thumb.toDataURL('image/jpeg', 0.68);
-    } catch (_) {
-      return;
-    }
+  function revokePreviewUrl(url) {
+    if (typeof url !== 'string' || !url.startsWith('blob:')) return;
+    try { URL.revokeObjectURL(url); } catch (_) {}
+    genState.previewObjectUrls.delete(url);
+  }
 
-    genState.previewCache.set(pageNum, preview);
+  function cachePreviewUrl(pageNum, url, slot) {
+    const previous = genState.previewCache.get(pageNum);
+    if (previous && previous !== url) revokePreviewUrl(previous);
+    genState.previewCache.set(pageNum, url);
     genState.previewOrder = genState.previewOrder.filter((page) => page !== pageNum);
     genState.previewOrder.push(pageNum);
     while (genState.previewOrder.length > MAX_PREVIEW_CACHE) {
       const old = genState.previewOrder.shift();
+      const oldUrl = genState.previewCache.get(old);
+      revokePreviewUrl(oldUrl);
       genState.previewCache.delete(old);
     }
-
-    let image = slot.querySelector('.pdf-page-preview');
-    if (!image) {
-      image = document.createElement('img');
-      image.className = 'pdf-page-preview';
-      image.alt = 'PDF 页面预览';
-      image.draggable = false;
-      slot.insertBefore(image, slot.firstChild);
-    }
-    image.src = preview;
-
+    attachPreviewImage(slot, url);
     const thumbnail = genState.thumbnailRefs.get(pageNum);
     if (thumbnail) {
-      thumbnail.style.backgroundImage = 'url("' + preview + '")';
+      thumbnail.style.backgroundImage = 'url("' + url + '")';
       thumbnail.classList.add('has-preview');
     }
   }
 
+  function schedulePreview(pageNum, canvas, slot) {
+    const oldTimer = genState.previewTimers.get(pageNum);
+    if (oldTimer) clearTimeout(oldTimer);
+    const timer = setTimeout(() => {
+      genState.previewTimers.delete(pageNum);
+      const buildPreview = () => {
+        if (
+          !isAlive() ||
+          genState.isFastScrolling ||
+          genState.renderingPages.size > 0 ||
+          genState.liveCanvases.get(pageNum)?.canvas !== canvas
+        ) return;
+        const maxWidth = 220;
+        const ratio = canvas.height / Math.max(1, canvas.width);
+        const thumb = document.createElement('canvas');
+        thumb.width = maxWidth;
+        thumb.height = Math.max(1, Math.round(maxWidth * ratio));
+        const ctx = thumb.getContext('2d', { alpha: false });
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, thumb.width, thumb.height);
+        ctx.drawImage(canvas, 0, 0, thumb.width, thumb.height);
+        thumb.toBlob((blob) => {
+          thumb.width = 0;
+          thumb.height = 0;
+          if (
+            !blob ||
+            !isAlive() ||
+            genState.isFastScrolling ||
+            genState.liveCanvases.get(pageNum)?.canvas !== canvas
+          ) return;
+          const url = URL.createObjectURL(blob);
+          genState.previewObjectUrls.add(url);
+          cachePreviewUrl(pageNum, url, slot);
+        }, 'image/jpeg', 0.62);
+      };
+      if (typeof window.requestIdleCallback === 'function') {
+        window.requestIdleCallback(buildPreview, { timeout: 500 });
+      } else {
+        buildPreview();
+      }
+    }, 220);
+    genState.previewTimers.set(pageNum, timer);
+  }
+
   async function renderTextLayer(page, viewport, slot, canvas) {
-    if (!isAlive() || canvas.parentNode !== slot) return;
+    if (!isAlive() || genState.isFastScrolling || canvas.parentNode !== slot) return;
     const textContent = await page.getTextContent();
-    if (!isAlive() || canvas.parentNode !== slot) return;
+    if (!isAlive() || genState.isFastScrolling || canvas.parentNode !== slot) return;
     const old = slot.querySelector('.textLayer');
     if (old) old.remove();
     const textLayerDiv = document.createElement('div');
@@ -176,7 +217,7 @@ export function createPdfScheduler({
     const pageNum = request.pageNum;
     const slotEl = request.slotEl;
     const page = await doc.getPage(pageNum);
-    if (!isAlive() || request.cancelled) return;
+    if (!isAlive() || request.cancelled || (!request.mustKeep && !inActiveWindow(pageNum))) return;
 
     const viewport = page.getViewport({ scale: genState.scale || 1.25 });
     const dpr = window.devicePixelRatio || 1;
@@ -202,9 +243,13 @@ export function createPdfScheduler({
     try {
       await renderTask.promise;
     } finally {
-      genState.renderTasks.delete(pageNum);
+      if (genState.renderTasks.get(pageNum) === renderTask) genState.renderTasks.delete(pageNum);
     }
-    if (!isAlive() || request.cancelled) return;
+    if (!isAlive() || request.cancelled || (!request.mustKeep && !inActiveWindow(pageNum))) {
+      canvas.width = 0;
+      canvas.height = 0;
+      return;
+    }
 
     const oldCanvas = [...slotEl.querySelectorAll('canvas')];
     slotEl.insertBefore(canvas, slotEl.firstChild);
@@ -217,7 +262,7 @@ export function createPdfScheduler({
     }
     genState.liveCanvases.set(pageNum, { canvas, slot: slotEl });
     genState.renderedPages.add(pageNum);
-    setPreview(pageNum, canvas, slotEl);
+    schedulePreview(pageNum, canvas, slotEl);
     enforceCanvasLru();
     onPageRendered?.(pageNum);
 
@@ -245,7 +290,7 @@ export function createPdfScheduler({
   }
 
   function pump(visibleOnly = false) {
-    if (!isAlive()) return;
+    if (!isAlive() || genState.isFastScrolling) return;
     while (genState.renderingPages.size < MAX_CONCURRENT_RENDERS && genState.pendingPages.size) {
       const requests = sortRequests();
       const request = visibleOnly
@@ -266,7 +311,7 @@ export function createPdfScheduler({
           request.resolve();
         })
         .finally(() => {
-          genState.renderingPages.delete(request.pageNum);
+          if (genState.renderingPages.get(request.pageNum) === request) genState.renderingPages.delete(request.pageNum);
           pump();
         });
       genState.renderingPages.set(request.pageNum, request);
@@ -275,6 +320,7 @@ export function createPdfScheduler({
   }
 
   function schedule(preferVisible = false) {
+    if (genState.isFastScrolling && !preferVisible) return;
     if (preferVisible) {
       if (genState.schedulerTimer) clearTimeout(genState.schedulerTimer);
       genState.schedulerTimer = null;
@@ -285,7 +331,7 @@ export function createPdfScheduler({
     genState.schedulerTimer = setTimeout(() => {
       genState.schedulerTimer = null;
       pump();
-    }, 55);
+    }, 80);
   }
 
   function cancelOutsideWindow() {
@@ -299,6 +345,8 @@ export function createPdfScheduler({
     for (const [pageNum, request] of genState.renderingPages) {
       if (!request.mustKeep && !inActiveWindow(pageNum)) {
         request.cancelled = true;
+        genState.renderingPages.delete(pageNum);
+        request.resolve();
         const task = genState.renderTasks.get(pageNum);
         if (task) {
           genState.stats.cancelledPages += 1;
@@ -359,7 +407,7 @@ export function createPdfScheduler({
       if (entry.isIntersecting && entry.intersectionRatio > 0) {
         genState.visiblePages.set(pageNum, entry.intersectionRatio);
         const slot = entry.target;
-        if (!genState.renderedPages.has(pageNum) && !genState.pendingPages.has(pageNum) && !genState.renderingPages.has(pageNum)) {
+        if (!genState.isFastScrolling && !genState.renderedPages.has(pageNum) && !genState.pendingPages.has(pageNum) && !genState.renderingPages.has(pageNum)) {
           queue(pageNum, slot, { mustKeep: false, waitForText: false });
         }
         changed = true;
@@ -368,13 +416,18 @@ export function createPdfScheduler({
       }
     }
     if (!changed) return;
-    updatePreload();
     cancelOutsideWindow();
+    if (genState.isFastScrolling) return;
+    updatePreload();
     pump(true);
     schedule(false);
   }
 
   function focusPage(pageNum) {
+    if (genState.scrollSettleTimer) clearTimeout(genState.scrollSettleTimer);
+    genState.scrollSettleTimer = null;
+    genState.isFastScrolling = false;
+    genState.programmaticScrollUntil = performance.now() + 1000;
     if (!isAlive()) return Promise.resolve();
     genState.visiblePages.clear();
     genState.visiblePages.set(pageNum, 1);
@@ -385,6 +438,68 @@ export function createPdfScheduler({
     pump(true);
     schedule(false);
     return promise;
+  }
+
+  function pageForScrollTop(scrollTop) {
+    const target = Math.max(0, Number(scrollTop) || 0) + 16;
+    const slots = genState.slotRefs;
+    if (!slots.length) return null;
+    let low = 0;
+    let high = slots.length - 1;
+    let best = 0;
+    while (low <= high) {
+      const mid = (low + high) >> 1;
+      if (slots[mid].offsetTop <= target) {
+        best = mid;
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+    return Number(slots[best].dataset.page) || null;
+  }
+
+  function updateScrollPageHint() {
+    const page = pageForScrollTop(el.pdfScrollContainer.scrollTop);
+    if (!page || page === genState.lastScrollHintPage) return;
+    genState.lastScrollHintPage = page;
+    state.currentPage = page;
+    el.pageJumpInput.value = String(page);
+    onScrollPageHint?.(page);
+  }
+
+  function armScrollSettleTimer() {
+    if (genState.scrollSettleTimer) clearTimeout(genState.scrollSettleTimer);
+    genState.scrollSettleTimer = setTimeout(() => {
+      genState.scrollSettleTimer = null;
+      genState.isFastScrolling = false;
+      updateScrollPageHint();
+      updatePreload();
+      cancelOutsideWindow();
+      pump(true);
+      schedule(false);
+    }, 85);
+  }
+
+  function handleScroll() {
+    const now = performance.now();
+    const top = el.pdfScrollContainer.scrollTop;
+    const previousTop = genState.previousScrollTop ?? top;
+    const previousTime = genState.previousScrollTime || now;
+    const delta = Math.abs(top - previousTop);
+    const dt = Math.max(1, now - previousTime);
+    genState.previousScrollTop = top;
+    genState.previousScrollTime = now;
+    updateScrollPageHint();
+    if (now <= genState.programmaticScrollUntil) return;
+    const velocity = delta / dt;
+    if (delta > 180 || velocity > 1.4) {
+      genState.isFastScrolling = true;
+    }
+    if (genState.isFastScrolling) {
+      cancelOutsideWindow();
+      armScrollSettleTimer();
+    }
   }
 
   function build() {
@@ -402,19 +517,14 @@ export function createPdfScheduler({
       }
       slot.style.setProperty('--scale-factor', String(genState.scale || 1.25));
       const cachedPreview = genState.previewCache.get(pageNum);
-      if (cachedPreview) {
-        attachPreviewImage(slot, cachedPreview);
-      } else {
-        const skeleton = document.createElement('div');
-        skeleton.className = 'pdf-page-skeleton';
-        slot.appendChild(skeleton);
-      }
+      if (cachedPreview) attachPreviewImage(slot, cachedPreview);
       const badge = document.createElement('span');
       badge.className = 'pdf-page-badge';
       badge.textContent = 'P.' + pageNum;
       slot.appendChild(badge);
       attachRegionCropListeners(slot, pageNum, paper, openReqId);
       el.pdfPagesList.appendChild(slot);
+      genState.slotRefs.push(slot);
     }
 
     state.pageObserver = new IntersectionObserver(onEntries, {
@@ -423,6 +533,7 @@ export function createPdfScheduler({
       threshold: [0, 0.15, 0.5, 0.9],
     });
     state.activePageObserver = new IntersectionObserver((entries) => {
+      if (genState.isFastScrolling || performance.now() <= genState.programmaticScrollUntil) return;
       let bestPage = null;
       let bestRatio = 0;
       for (const entry of entries) {
@@ -442,13 +553,22 @@ export function createPdfScheduler({
       state.pageObserver.observe(slot);
       state.activePageObserver.observe(slot);
     }
+    el.pdfScrollContainer.addEventListener('scroll', handleScroll, { passive: true });
+    genState.scrollListener = handleScroll;
     updatePreload();
     return genState;
   }
 
-  function cancelAll() {
+  function cancelAll({ preservePreviews = false } = {}) {
     genState.destroyed = true;
     if (genState.schedulerTimer) clearTimeout(genState.schedulerTimer);
+    if (genState.scrollSettleTimer) clearTimeout(genState.scrollSettleTimer);
+    for (const timer of genState.previewTimers.values()) clearTimeout(timer);
+    genState.previewTimers.clear();
+    if (genState.scrollListener) {
+      el.pdfScrollContainer.removeEventListener('scroll', genState.scrollListener);
+      genState.scrollListener = null;
+    }
     if (state.pageObserver) state.pageObserver.disconnect();
     if (state.activePageObserver) state.activePageObserver.disconnect();
     for (const task of genState.renderTasks.values()) {
@@ -465,7 +585,16 @@ export function createPdfScheduler({
     genState.renderingPages.clear();
     genState.liveCanvases.clear();
     genState.renderedPages.clear();
+    if (!preservePreviews) {
+      for (const url of new Set([...genState.previewObjectUrls, ...genState.previewCache.values()])) {
+        revokePreviewUrl(url);
+      }
+      genState.previewObjectUrls.clear();
+      genState.previewCache.clear();
+      genState.previewOrder = [];
+    }
   }
+
 
   return {
     genState,

@@ -250,6 +250,7 @@ function openPaperFromUi(paper) {
 async function closePaperTab(paperId) {
   const index = state.openPaperTabs.findIndex((tab) => tab.paper.id === paperId);
   if (index < 0) return;
+  await flushPendingProgress();
   await notes.flushPaperNoteDraft(paperId);
   const wasActive = state.activePaper?.id === paperId;
   state.openPaperTabs.splice(index, 1);
@@ -295,7 +296,7 @@ const { updateSessionBindUi, updateProviderTabsUi } = setupAiPanel({
   ...ui, renderPaperList, syncAiSendControlsEnabled: () => reader.syncAiSendControlsEnabled(),
 });
 const reader = setupReader({ ...ui, notes, dispatchScreenshotForPaper, renderPaperList, updateSessionBindUi });
-const { selectAndOpenPaper, scrollToPage, setCropMode, syncAiSendControlsEnabled, isNoteOperationReadyForActivePaper } = reader;
+const { selectAndOpenPaper, scrollToPage, flushPendingProgress, setCropMode, syncAiSendControlsEnabled, isNoteOperationReadyForActivePaper } = reader;
 const { setupSplitters, syncAiBounds, applySavedLayout, clampLayoutToWindow } = setupLayout({
   ...ui,
   hideSelectionToolbar: reader.hideSelectionToolbar,
@@ -379,6 +380,7 @@ window.__scholarDockDebug = {
       previewCache: gen?.previewCache?.size || 0,
       renderingPages: gen?.renderingPages?.size || 0,
       pendingPages: gen?.pendingPages?.size || 0,
+      fastScrolling: Boolean(gen?.isFastScrolling),
     };
   },
 };

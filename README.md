@@ -1,4 +1,4 @@
-# ScholarDock 1.3.0
+# ScholarDock 1.3.1
 
 Windows x64 便携版。左栏管理 Zotero 和本地文献，中间阅读 PDF、摘录和编辑 Markdown，右栏可登录 Gemini、ChatGPT 或 Claude 网页版。
 
@@ -7,7 +7,7 @@ Windows x64 便携版。左栏管理 Zotero 和本地文献，中间阅读 PDF�
 1. 把 ZIP 解压到一个新目录，双击 `ScholarDock.exe`。请保留同目录里的资源文件。
 2. 应用沿用当前 Windows 用户的 ScholarDock 设置、阅读进度和笔记目录。程序可以移动，账号和设置不会随 ZIP 一起迁移。升级前建议备份笔记和配置。
 3. 如果没有自动识别 Zotero，在左上角设置中选择含 `zotero.sqlite` 的数据目录。使用链接附件时还要填写附件根目录。程序读取数据库快照，不写回 Zotero。看到 WAL 警告时，显示的数据可能滞后。
-4. 在右栏登录所选服务。ScholarDock 使用 Electron 原生 User-Agent 和 Client Hints，不伪装 Chrome。1.3.0 首次启动会在确认没有 Google 登录 Cookie 时清理旧的被拒登录残留。已有登录会话不会被清理。登录、附件、配额和可用性由服务商决定。使用单位资料、未发表论文或含个人信息的文件前，先确认是否允许上传。使用系统剪贴板的操作会替换原剪贴板内容。
+4. 在右栏登录所选服务。ScholarDock 使用 Electron 原生 User-Agent 和 Client Hints，不伪装 Chrome。1.3.1 首次启动会在确认没有 Google 登录 Cookie 时清理旧的被拒登录残留。已有登录会话不会被清理。登录、附件、配额和可用性由服务商决定。使用单位资料、未发表论文或含个人信息的文件前，先确认是否允许上传。使用系统剪贴板的操作会替换原剪贴板内容。
 
 ## 阅读与提问
 

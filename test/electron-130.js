@@ -121,18 +121,30 @@ async function run() {
   await until(() => runJs('window.__scholarDockDebug.getState().readyPdfPaperId === "local:LONG-130"'), 'initial PDF canvas and text layer');
   await until(() => runJs('document.querySelectorAll(".pdf-page-slot").length === 150'), '150 page slots');
   await until(() => runJs('document.querySelectorAll("#reader-outline-panel .outline-item").length >= 3'), 'PDF outline');
+  assert.equal(await runJs('document.getAnimations().length'), 0);
+  assert.equal(await runJs('document.querySelectorAll(".pdf-page-skeleton").length'), 0);
   assert.equal(await runJs('document.body.classList.contains("reader-mode")'), true);
   assert.equal(await runJs('document.body.classList.contains("workspace-mode")'), false);
   assert.equal(await runJs('getComputedStyle(document.querySelector("#left-pane")).display === "none"'), true);
   assert.equal(await runJs('document.body.classList.contains("reader-nav-collapsed")'), false);
   assert.equal(await runJs('document.querySelector("#reader-nav-pane").classList.contains("hidden")'), false);
 
+  await runJs("document.querySelector('[data-page=\"145\"].outline-item').click()");
+  const jumpGeometry = await runJs("(() => { const slot = document.querySelector('[data-page=\"145\"].pdf-page-slot'); return { top: document.querySelector('#pdf-scroll-container').scrollTop, expected: Math.max(0, slot.offsetTop - 16) }; })()");
+  assert.equal(jumpGeometry.top, jumpGeometry.expected);
   await runJs('window.__scholarDockDebug.scrollToPage(70, false, { persist: false }); window.__scholarDockDebug.scrollToPage(145, false, { persist: false });');
   await until(() => runJs("document.querySelectorAll('[data-page=\"145\"] canvas').length > 0"), 'page 145 canvas', 45000);
+  const cancelledBeforeFastScroll = (await runJs('window.__scholarDockDebug.getPdfRenderStats()')).cancelledPages;
+  await runJs("(() => { const box = document.querySelector('#pdf-scroll-container'); for (const page of [1, 20, 45, 70, 95, 120, 145]) { const slot = document.querySelector('[data-page=\"' + page + '\"]'); box.scrollTop = slot.offsetTop; box.dispatchEvent(new Event('scroll')); } })()");
+  assert.equal(await runJs('window.__scholarDockDebug.getPdfRenderStats().fastScrolling'), true);
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  await until(() => runJs('window.__scholarDockDebug.getPdfRenderStats().fastScrolling === false'), 'scroll settle gate');
+  await until(() => runJs("document.querySelectorAll('[data-page=\"145\"] canvas').length > 0"), 'settled target page');
+  assert.ok((await runJs('window.__scholarDockDebug.getPdfRenderStats().cancelledPages')) >= cancelledBeforeFastScroll);
   for (const page of [25, 50, 75, 100, 125, 145]) {
     await runJs('window.__scholarDockDebug.scrollToPage(' + page + ', false, { persist: false });');
     await until(() => runJs("document.querySelectorAll('[data-page=\"" + page + "\"] canvas').length > 0"), 'LRU page ' + page, 45000);
-    for (let nearby = Math.max(1, page - 3); nearby <= Math.min(150, page + 3); nearby++) {
+    for (let nearby = Math.max(1, page - 2); nearby <= Math.min(150, page + 2); nearby++) {
       await until(() => runJs("document.querySelectorAll('[data-page=\"" + nearby + "\"] canvas').length > 0"), 'preload page ' + nearby, 45000);
     }
   }
@@ -143,7 +155,8 @@ async function run() {
   assert.ok(stats.liveCanvases <= 18);
   assert.ok(stats.canvasResets >= 1);
   assert.notEqual(await runJs("getComputedStyle(document.querySelector('[data-page=\"145\"]')).backgroundColor"), 'rgb(0, 0, 0)');
-  const previewCacheBeforeZoom = stats.previewCache;
+  await until(() => runJs('window.__scholarDockDebug.getPdfRenderStats().previewCache > 0'), 'idle preview generation', 45000);
+  const previewCacheBeforeZoom = (await runJs('window.__scholarDockDebug.getPdfRenderStats()')).previewCache;
   assert.ok(previewCacheBeforeZoom > 0);
   await runJs("(() => { const select = document.querySelector('#zoom-select'); select.value = '1.5'; select.dispatchEvent(new Event('change', { bubbles: true })); })()");
   await until(() => runJs('window.__scholarDockDebug.getState().scaleMode === "1.5" && document.querySelectorAll(".pdf-page-slot").length === 150'), 'zoom rebuild without duplicate slots', 45000);
