@@ -13,7 +13,7 @@ export const MAX_LIVE_CANVASES = 6;
 function isRenderingCancelled(error) {
   return Boolean(
     error &&
-      (error.name === 'RenderingCancelledException' || /cancel/i.test(String(error.message || error)))
+    (error.name === 'RenderingCancelledException' || /cancel/i.test(String(error.message || error)))
   );
 }
 
@@ -174,10 +174,12 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
     if (!tab || tab.destroyed || !tab.pdfViewer) return;
     recordPausedPages(tab);
     const keepIds = visibleIds(tab);
-    const cached = [...(tab.pdfViewer.getCachedPageViews?.() || [])]
-      .filter((view) => view?.renderingState !== RenderingStates.INITIAL && !keepIds.has(view.id));
-    const live = [...(tab.pdfViewer._pages || [])]
-      .filter((view) => pageHasCanvas(view) && !keepIds.has(view.id));
+    const cached = [...(tab.pdfViewer.getCachedPageViews?.() || [])].filter(
+      (view) => view?.renderingState !== RenderingStates.INITIAL && !keepIds.has(view.id)
+    );
+    const live = [...(tab.pdfViewer._pages || [])].filter(
+      (view) => pageHasCanvas(view) && !keepIds.has(view.id)
+    );
     const order = [...new Set([...cached, ...live])].sort(
       (a, b) => (tab.lastRenderedAt.get(a.id) || 0) - (tab.lastRenderedAt.get(b.id) || 0)
     );
@@ -201,11 +203,13 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
 
   function attachScrollListener(tab) {
     if (tab.scrollListenerAttached || tab.destroyed) return;
-    tab.scrollListener = tab.scrollListener || (() => {
-      if (!tab.isActive) return;
-      markActivity(tab, { scroll: true });
-      trimPageBuffer(tab);
-    });
+    tab.scrollListener =
+      tab.scrollListener ||
+      (() => {
+        if (!tab.isActive) return;
+        markActivity(tab, { scroll: true });
+        trimPageBuffer(tab);
+      });
     el.pdfScrollContainer.addEventListener('scroll', tab.scrollListener, { passive: true });
     tab.scrollListenerAttached = true;
   }
@@ -225,7 +229,10 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
   function attachPdfViewerScroll(tab) {
     const handler = tab.pdfViewer?.scroll?._eventHandler;
     if (handler && tab.pdfViewerScrollDetached) {
-      el.pdfScrollContainer.addEventListener('scroll', handler, { capture: true, signal: tab.abortController.signal });
+      el.pdfScrollContainer.addEventListener('scroll', handler, {
+        capture: true,
+        signal: tab.abortController.signal,
+      });
     }
     tab.pdfViewerScrollDetached = false;
   }
@@ -314,7 +321,11 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
     el.pdfScrollContainer.classList.add('pdf-loaded');
     const page = Math.min(tab.pdfDoc?.numPages || tab.savedPage || 1, Math.max(1, tab.savedPage || 1));
     if (tab.pdfViewer?._setCurrentPageNumber) tab.pdfViewer._setCurrentPageNumber(page, false);
-    if (tab.savedScaleMode && tab.pdfViewer?.currentScaleValue && tab.pdfViewer.currentScaleValue !== tab.savedScaleMode) {
+    if (
+      tab.savedScaleMode &&
+      tab.pdfViewer?.currentScaleValue &&
+      tab.pdfViewer.currentScaleValue !== tab.savedScaleMode
+    ) {
       tab.pdfViewer.currentScaleValue = tab.savedScaleMode;
     }
     el.pdfScrollContainer.scrollTop = Math.max(0, Number(tab.savedScrollTop) || 0);
@@ -384,8 +395,7 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
       outlineAbortController: new AbortController(),
       pagesInit: null,
     };
-    tab._trimPageBuffer = (keepRecent = PAGE_BUFFER_KEEP_RECENT) =>
-      trimPageBuffer(tab, keepRecent);
+    tab._trimPageBuffer = (keepRecent = PAGE_BUFFER_KEEP_RECENT) => trimPageBuffer(tab, keepRecent);
 
     // PDF.js 4.10 uses abortSignal for its resize/scroll listeners at runtime.
     const viewerOptions = {
@@ -412,7 +422,12 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
     const nativeGetHighestPriority = tab.pdfViewer.renderingQueue.getHighestPriority.bind(
       tab.pdfViewer.renderingQueue
     );
-    tab.pdfViewer.renderingQueue.getHighestPriority = (visible, views, scrolledDown, preRenderExtra = false) => {
+    tab.pdfViewer.renderingQueue.getHighestPriority = (
+      visible,
+      views,
+      scrolledDown,
+      preRenderExtra = false
+    ) => {
       const capped = cappedVisiblePages(tab, visible);
       const forceCap = (visible?.views?.length || 0) >= MAX_LIVE_CANVASES;
       return nativeGetHighestPriority(capped, views, scrolledDown, forceCap ? false : preRenderExtra);
@@ -421,57 +436,84 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
       if (
         tab.suspended ||
         (tab.isActive && tab.fastScrolling) ||
-        (tab.pdfViewer._pages || []).some((pageView) => pageView.renderingState === RenderingStates.RUNNING)
-      ) return;
+        (tab.pdfViewer._pages || []).some(
+          (pageView) => pageView.renderingState === RenderingStates.RUNNING
+        )
+      )
+        return;
       return nativeRenderHighestPriority(...args);
     };
     linkService.setViewer(tab.pdfViewer);
 
-    eventBus.on('pagesinit', () => {
-      decoratePages(tab);
-      tab.pagesInit?.resolve(tab);
-    }, { signal: abortController.signal });
-    eventBus.on('pagesloaded', () => {
-      decoratePages(tab);
-    }, { signal: abortController.signal });
-    eventBus.on('pagerender', ({ source }) => {
-      if (source !== tab.pdfViewer.getPageView(source.id - 1)) return;
-      tab.activeRenderPages.add(source.id);
-      tab.activeRenders = (tab.pdfViewer._pages || []).filter(
-        (pageView) => pageView.renderingState === RenderingStates.RUNNING && pageView.renderTask
-      ).length;
-      tab.stats.maxConcurrentRenders = Math.max(tab.stats.maxConcurrentRenders, tab.activeRenders);
-      if (source.renderingState === RenderingStates.PAUSED) tab.stats.pausedPages += 1;
-      markActivity(tab);
-    }, { signal: abortController.signal });
-    eventBus.on('pagerendered', ({ source, pageNumber, error }) => {
-      tab.activeRenderPages.delete(source?.id || pageNumber);
-      tab.activeRenders = (tab.pdfViewer._pages || []).filter(
-        (pageView) => pageView.renderingState === RenderingStates.RUNNING && pageView.renderTask
-      ).length;
-      if (isRenderingCancelled(error)) tab.stats.cancelledPages += 1;
-      if (!error && source?.renderingState === RenderingStates.FINISHED) {
-        tab.renderedPageIds.add(pageNumber);
-        tab.renderedPages.add(pageNumber);
-        tab.lastRenderedAt.set(pageNumber, performance.now());
-        tab.stats.renderedPages += 1;
-      }
-      decoratePages(tab);
-      trimPageBuffer(tab);
-      if (isCurrent(tab)) onActivePage?.(tab.pdfViewer.currentPageNumber, tab);
-    }, { signal: abortController.signal });
-    eventBus.on('pagechanging', ({ pageNumber }) => {
-      if (tab.initializing) return;
-      tab.savedPage = pageNumber;
-      if (isCurrent(tab)) onActivePage?.(pageNumber, tab);
-      markActivity(tab);
-    }, { signal: abortController.signal });
-    eventBus.on('updateviewarea', () => {
-      if (tab.isActive) {
+    eventBus.on(
+      'pagesinit',
+      () => {
+        decoratePages(tab);
+        tab.pagesInit?.resolve(tab);
+      },
+      { signal: abortController.signal }
+    );
+    eventBus.on(
+      'pagesloaded',
+      () => {
+        decoratePages(tab);
+      },
+      { signal: abortController.signal }
+    );
+    eventBus.on(
+      'pagerender',
+      ({ source }) => {
+        if (source !== tab.pdfViewer.getPageView(source.id - 1)) return;
+        tab.activeRenderPages.add(source.id);
+        tab.activeRenders = (tab.pdfViewer._pages || []).filter(
+          (pageView) => pageView.renderingState === RenderingStates.RUNNING && pageView.renderTask
+        ).length;
+        tab.stats.maxConcurrentRenders = Math.max(tab.stats.maxConcurrentRenders, tab.activeRenders);
+        if (source.renderingState === RenderingStates.PAUSED) tab.stats.pausedPages += 1;
         markActivity(tab);
+      },
+      { signal: abortController.signal }
+    );
+    eventBus.on(
+      'pagerendered',
+      ({ source, pageNumber, error }) => {
+        tab.activeRenderPages.delete(source?.id || pageNumber);
+        tab.activeRenders = (tab.pdfViewer._pages || []).filter(
+          (pageView) => pageView.renderingState === RenderingStates.RUNNING && pageView.renderTask
+        ).length;
+        if (isRenderingCancelled(error)) tab.stats.cancelledPages += 1;
+        if (!error && source?.renderingState === RenderingStates.FINISHED) {
+          tab.renderedPageIds.add(pageNumber);
+          tab.renderedPages.add(pageNumber);
+          tab.lastRenderedAt.set(pageNumber, performance.now());
+          tab.stats.renderedPages += 1;
+        }
+        decoratePages(tab);
         trimPageBuffer(tab);
-      }
-    }, { signal: abortController.signal });
+        if (isCurrent(tab)) onActivePage?.(tab.pdfViewer.currentPageNumber, tab);
+      },
+      { signal: abortController.signal }
+    );
+    eventBus.on(
+      'pagechanging',
+      ({ pageNumber }) => {
+        if (tab.initializing) return;
+        tab.savedPage = pageNumber;
+        if (isCurrent(tab)) onActivePage?.(pageNumber, tab);
+        markActivity(tab);
+      },
+      { signal: abortController.signal }
+    );
+    eventBus.on(
+      'updateviewarea',
+      () => {
+        if (tab.isActive) {
+          markActivity(tab);
+          trimPageBuffer(tab);
+        }
+      },
+      { signal: abortController.signal }
+    );
 
     tab.pagesInit = Promise.withResolvers();
     linkService.setDocument(pdfDoc, null);
@@ -500,7 +542,10 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
     const existing = tabs.get(paper.id);
     if (existing && existing.pdfPath === paper.pdfPath && existing.ready && !existing.destroyed) {
       existing.paper = { ...paper };
-      existing.savedPage = Math.min(existing.pdfDoc.numPages, Math.max(1, Number(existing.savedPage) || initialPage));
+      existing.savedPage = Math.min(
+        existing.pdfDoc.numPages,
+        Math.max(1, Number(existing.savedPage) || initialPage)
+      );
       existing.scaleMode = existing.savedScaleMode || scaleMode;
       activate(existing, { countCacheHit: true });
       onPagesReady?.(existing);
@@ -582,7 +627,10 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
     const pageView = tab.pdfViewer.getPageView(Math.max(0, Number(pageNumber) - 1));
     if (!pageView) return;
     if (pageView.renderingState === RenderingStates.FINISHED && pageHasCanvas(pageView)) return;
-    if (pageView.renderingState === RenderingStates.RUNNING || pageView.renderingState === RenderingStates.PAUSED) {
+    if (
+      pageView.renderingState === RenderingStates.RUNNING ||
+      pageView.renderingState === RenderingStates.PAUSED
+    ) {
       await waitForEvent(
         tab.eventBus,
         'pagerendered',
@@ -635,10 +683,16 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
     tab.thumbnailQueue = [];
     tab.outlineAbortController.abort();
     tab.abortController.abort();
-    try { tab.pdfViewer.setDocument(null); } catch (_) {}
-    try { tab.linkService.setDocument(null, null); } catch (_) {}
+    try {
+      tab.pdfViewer.setDocument(null);
+    } catch (_) {}
+    try {
+      tab.linkService.setDocument(null, null);
+    } catch (_) {}
     for (const pageView of tab.pdfViewer?._pages || []) resetPageView(tab, pageView, { destroy: true });
-    try { await tab.pdfDoc?.destroy?.(); } catch (_) {}
+    try {
+      await tab.pdfDoc?.destroy?.();
+    } catch (_) {}
     tab.viewerEl.replaceChildren();
     tab.destroyed = true;
     tabs.delete(paperId);
@@ -671,7 +725,9 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
 
   return {
     tabs,
-    get activeTab() { return activeTab; },
+    get activeTab() {
+      return activeTab;
+    },
     getSession,
     hasReady: (paperId, pdfPath) => {
       const tab = tabs.get(paperId);
@@ -685,8 +741,7 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
     renderPage,
     setScale,
     trimPageBuffer,
-    _trimPageBuffer: (tab, keepRecent = PAGE_BUFFER_KEEP_RECENT) =>
-      trimPageBuffer(tab, keepRecent),
+    _trimPageBuffer: (tab, keepRecent = PAGE_BUFFER_KEEP_RECENT) => trimPageBuffer(tab, keepRecent),
     getStats,
   };
 }

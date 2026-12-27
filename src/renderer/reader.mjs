@@ -26,8 +26,12 @@ export function setupReader({
   const progress = createReadingProgress({ state, api, showToast });
   const { flush: flushPendingProgress, schedule: persistReadingProgress } = progress;
   const {
-    clearNavigationPanels, updateNavActivePage, renderOutline, renderThumbnails,
-    filterOutlineTree, setReaderNavView,
+    clearNavigationPanels,
+    updateNavActivePage,
+    renderOutline,
+    renderThumbnails,
+    filterOutlineTree,
+    setReaderNavView,
   } = setupReaderNavigation({ state, el, scrollToPage, annotations });
   const pdfEngine = createPdfViewerEngine({
     state,
@@ -48,7 +52,12 @@ export function setupReader({
   });
   state.pdfViewerEngine = pdfEngine;
   const { setCropMode, attachRegionCropListeners } = setupRegionCrop({
-    state, el, showToast, pdfEngine, dispatchScreenshotForPaper, hideSelectionToolbar,
+    state,
+    el,
+    showToast,
+    pdfEngine,
+    dispatchScreenshotForPaper,
+    hideSelectionToolbar,
     isAiSendReadyForActivePaper,
   });
 
@@ -72,10 +81,10 @@ export function setupReader({
   function isNoteOperationReadyForActivePaper() {
     return Boolean(
       state.activePaper &&
-        !state.isSwitchingNotesDir &&
-        !state.noteReloadError &&
-        !el.noteEditor.disabled &&
-        state.notePath
+      !state.isSwitchingNotesDir &&
+      !state.noteReloadError &&
+      !el.noteEditor.disabled &&
+      state.notePath
     );
   }
 
@@ -190,7 +199,9 @@ export function setupReader({
     setViewMode('reader');
     const prevPaper = state.activePaper;
     const isSamePaper = Boolean(prevPaper && prevPaper.id === paper.id);
-    const isSameCanonicalPaper = Boolean(prevPaper && getCanonicalPaperId(prevPaper) === getCanonicalPaperId(paper));
+    const isSameCanonicalPaper = Boolean(
+      prevPaper && getCanonicalPaperId(prevPaper) === getCanonicalPaperId(paper)
+    );
     const openReqId = ++state.paperOpenSeq;
 
     // Immediately reflect target paper selection and lock reader/send controls until ready
@@ -199,7 +210,10 @@ export function setupReader({
       state.notePath = '';
     }
     state.activePaper = paper;
-    if (Array.isArray(state.openPaperTabs) && !state.openPaperTabs.some((tab) => tab.paper.id === paper.id)) {
+    if (
+      Array.isArray(state.openPaperTabs) &&
+      !state.openPaperTabs.some((tab) => tab.paper.id === paper.id)
+    ) {
       state.openPaperTabs.push({ paper: { ...paper } });
     }
     renderTopTabs();
@@ -218,7 +232,10 @@ export function setupReader({
     clearPdfViewer({ loadingText: paper.pdfExists ? '正在加载文献目录...' : '' });
     annotations.renderPanel();
 
-    el.activePaperTitle.textContent = paper.attachmentLabel && (paper.attachments?.length || 0) > 1 ? `${paper.title} [${paper.attachmentLabel}]` : paper.title;
+    el.activePaperTitle.textContent =
+      paper.attachmentLabel && (paper.attachments?.length || 0) > 1
+        ? `${paper.title} [${paper.attachmentLabel}]`
+        : paper.title;
     renderPaperVariantsBar(paper);
     el.activePaperTitle.title = paper.title;
     el.noteEditor.disabled = true;
@@ -284,8 +301,13 @@ export function setupReader({
       el.contextStripText.textContent = `当前 PDF: ${paper.pdfPath}`;
 
       const progressOverride = progress.get(paper.id);
-      const savedScale = String(progressOverride?.scale || (openRes.binding && openRes.binding.scale) || 'page-width');
-      const savedPage = Math.max(1, Number(progressOverride?.page || (openRes.binding && openRes.binding.lastPage) || 1));
+      const savedScale = String(
+        progressOverride?.scale || (openRes.binding && openRes.binding.scale) || 'page-width'
+      );
+      const savedPage = Math.max(
+        1,
+        Number(progressOverride?.page || (openRes.binding && openRes.binding.lastPage) || 1)
+      );
 
       state.scaleMode = savedScale;
       if (savedScale !== 'page-width' && !Number.isNaN(Number(savedScale))) {
@@ -450,8 +472,14 @@ export function setupReader({
     el.btnToggleNav.setAttribute('aria-pressed', String(state.readerNavOpen));
     clampLayout();
     requestAnimationFrame(() => syncAiBounds());
-    document.documentElement.style.setProperty('--reader-nav-width', (state.readerNavOpen ? (Number(state.desiredReaderNavWidth) || Number(state.config.readerNavWidth) || 240) : 0) + 'px');
-    const readerNavWidth = Number(state.desiredReaderNavWidth) || Number(state.config.readerNavWidth) || 240;
+    document.documentElement.style.setProperty(
+      '--reader-nav-width',
+      (state.readerNavOpen
+        ? Number(state.desiredReaderNavWidth) || Number(state.config.readerNavWidth) || 240
+        : 0) + 'px'
+    );
+    const readerNavWidth =
+      Number(state.desiredReaderNavWidth) || Number(state.config.readerNavWidth) || 240;
     state.desiredReaderNavWidth = readerNavWidth;
     api.updateConfig({ readerNavOpen: state.readerNavOpen, readerNavWidth });
     syncAiSendControlsEnabled();
@@ -674,8 +702,17 @@ export function setupReader({
   el.btnToggleNav.addEventListener('click', () => toggleReaderNav());
   el.btnCollapseNav?.addEventListener('click', () => toggleReaderNav(false));
   window.addEventListener('keydown', (event) => {
-    if (event.ctrlKey && event.key.toLowerCase() === 'b' && !event.altKey) { event.preventDefault(); toggleReaderNav(); }
-    if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 's' && !event.altKey && state.viewMode === 'reader') {
+    if (event.ctrlKey && event.key.toLowerCase() === 'b' && !event.altKey) {
+      event.preventDefault();
+      toggleReaderNav();
+    }
+    if (
+      event.ctrlKey &&
+      event.shiftKey &&
+      event.key.toLowerCase() === 's' &&
+      !event.altKey &&
+      state.viewMode === 'reader'
+    ) {
       event.preventDefault();
       toggleReaderNav();
     }

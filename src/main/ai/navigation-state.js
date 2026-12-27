@@ -1,7 +1,9 @@
 'use strict';
 
 const {
-  extractConversationIdentity, isSameConversationTarget, normalizeComparableUrl,
+  extractConversationIdentity,
+  isSameConversationTarget,
+  normalizeComparableUrl,
 } = require('./providers');
 
 // View-independent navigation state. Old load completions must never confirm a
@@ -106,7 +108,9 @@ class NavigationState {
       kind: meta.kind || 'manual',
       retryCount: Number(meta.retryCount || 0),
     };
-    st.readyPromise = new Promise(resolve => { st.resolveReady = resolve; });
+    st.readyPromise = new Promise((resolve) => {
+      st.resolveReady = resolve;
+    });
     return st.activeLoad;
   }
 
@@ -135,8 +139,12 @@ class NavigationState {
     const actual = extractConversationIdentity(provider, url, this.providers);
     const trusted = actual.trustedOrigin && !actual.isAuthPage;
     const blank = load?.kind === 'blank';
-    const expected = load?.kind === 'bound' ? load.targetUrl :
-      (!blank && paperId ? this.getBoundUrl(paperId, provider) : null);
+    const expected =
+      load?.kind === 'bound'
+        ? load.targetUrl
+        : !blank && paperId
+          ? this.getBoundUrl(paperId, provider)
+          : null;
     const mismatch = expected && !isSameConversationTarget(provider, url, expected, this.providers);
 
     if (mismatch || !trusted || (blank && actual.threadId)) {
@@ -146,8 +154,11 @@ class NavigationState {
         st.boundSessionInvalid = true;
         st.boundSessionExpectedUrl = expected;
         st.boundSessionActualUrl = url || '';
-        st.boundSessionReason = !trusted ? 'auth-required' :
-          actual.threadId ? 'wrong-thread' : 'redirected-home';
+        st.boundSessionReason = !trusted
+          ? 'auth-required'
+          : actual.threadId
+            ? 'wrong-thread'
+            : 'redirected-home';
       }
       return;
     }

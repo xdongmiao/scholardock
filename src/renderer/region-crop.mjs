@@ -1,5 +1,10 @@
 export function setupRegionCrop({
-  state, el, showToast, pdfEngine, dispatchScreenshotForPaper, hideSelectionToolbar,
+  state,
+  el,
+  showToast,
+  pdfEngine,
+  dispatchScreenshotForPaper,
+  hideSelectionToolbar,
   isAiSendReadyForActivePaper,
 }) {
   function setCropMode(active) {
@@ -30,7 +35,8 @@ export function setupRegionCrop({
         state.activePaper.id !== slotPaperId ||
         state.readyPdfPaperId !== slotPaperId ||
         !isAiSendReadyForActivePaper()
-      ) return;
+      )
+        return;
       e.preventDefault();
       e.stopPropagation();
 

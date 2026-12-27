@@ -9,10 +9,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   import.meta.url
 ).toString();
 
-export const PDF_CMAP_URL = new URL(
-  '../../node_modules/pdfjs-dist/cmaps/',
-  import.meta.url
-).toString();
+export const PDF_CMAP_URL = new URL('../../node_modules/pdfjs-dist/cmaps/', import.meta.url).toString();
 export const PDF_STANDARD_FONT_URL = new URL(
   '../../node_modules/pdfjs-dist/standard_fonts/',
   import.meta.url

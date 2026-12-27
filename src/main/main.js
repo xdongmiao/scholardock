@@ -92,7 +92,9 @@ function formatQuotedBlock(text) {
 
 function buildQuotePrompt({ paper, page, selectedText, mode }) {
   const title = (paper && paper.title) || '当前文献';
-    const pageTag = page ? `第 ${page} 页${paper?.attachmentVariant === 'zh' ? ' · 中译版' : ''}` : '原文片段';
+  const pageTag = page
+    ? `第 ${page} 页${paper?.attachmentVariant === 'zh' ? ' · 中译版' : ''}`
+    : '原文片段';
   const quoted = formatQuotedBlock(selectedText);
 
   if (mode === 'explain') {
@@ -245,9 +247,10 @@ function registerIpcHandlers(deps = {}) {
     });
     const canonicalBinding = curStore.getBinding(canonicalId);
     const progressBinding = curStore.getBinding(paper.id);
-    const binding = paper.id === canonicalId
-      ? canonicalBinding
-      : { ...canonicalBinding, lastPage: progressBinding.lastPage, scale: progressBinding.scale };
+    const binding =
+      paper.id === canonicalId
+        ? canonicalBinding
+        : { ...canonicalBinding, lastPage: progressBinding.lastPage, scale: progressBinding.scale };
     const aiSwitch =
       curAi && openSeq === latestOpenSeq
         ? curAi.setActivePaper(canonicalId)
@@ -471,10 +474,12 @@ function registerIpcHandlers(deps = {}) {
     const quote = String(payload.text || '').trim();
     const comment = String(payload.comment || '').trim();
     const contextSnippet = String(payload.contextSnippet || '').trim();
-    const tags = Array.isArray(payload.tags) && payload.tags.length ? `\n#${payload.tags.join(' #')}` : '';
-    const prompt = payload.mode === 'knowledge-card'
-      ? `请将下面的 PDF 批注整理为一张可独立复用的 Markdown 知识卡片。\n\n【核心命题/机制】\n【关键设计或指标】\n【我的批注延伸】\n【来源锚点 [P.${page}](#page=${page})】\n\n论文：${payload.paperTitle || '当前文献'}（第 ${page} 页${variant}）\n高亮原文：${quote}\n所在页上下文片段：${contextSnippet}\n我的批注：${comment}${tags}`
-      : `请结合第 ${page} 页${variant} 的高亮原文回答我的批注或疑问。\n论文：${payload.paperTitle || '当前文献'}\n高亮原文：${quote}\n我的批注：${comment}\n上下文：${contextSnippet}`;
+    const tags =
+      Array.isArray(payload.tags) && payload.tags.length ? `\n#${payload.tags.join(' #')}` : '';
+    const prompt =
+      payload.mode === 'knowledge-card'
+        ? `请将下面的 PDF 批注整理为一张可独立复用的 Markdown 知识卡片。\n\n【核心命题/机制】\n【关键设计或指标】\n【我的批注延伸】\n【来源锚点 [P.${page}](#page=${page})】\n\n论文：${payload.paperTitle || '当前文献'}（第 ${page} 页${variant}）\n高亮原文：${quote}\n所在页上下文片段：${contextSnippet}\n我的批注：${comment}${tags}`
+        : `请结合第 ${page} 页${variant} 的高亮原文回答我的批注或疑问。\n论文：${payload.paperTitle || '当前文献'}\n高亮原文：${quote}\n我的批注：${comment}\n上下文：${contextSnippet}`;
     return curAi.pasteTextToAi(prompt, {
       expectedPaperId: getCanonicalPaperId(payload.paperId || payload.paper),
       expectedProvider: payload.expectedProvider,

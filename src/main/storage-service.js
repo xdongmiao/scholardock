@@ -35,13 +35,19 @@ function isRecord(value) {
 }
 
 function validAnnotations(value) {
-  return isRecord(value.items) && Object.values(value.items).every(isRecord) &&
-    (value.tombstones === undefined || isRecord(value.tombstones));
+  return (
+    isRecord(value.items) &&
+    Object.values(value.items).every(isRecord) &&
+    (value.tombstones === undefined || isRecord(value.tombstones))
+  );
 }
 
 function validLibrary(value) {
-  return Array.isArray(value.items) && value.items.every(isRecord) &&
-    (value.collections === undefined || Array.isArray(value.collections));
+  return (
+    Array.isArray(value.items) &&
+    value.items.every(isRecord) &&
+    (value.collections === undefined || Array.isArray(value.collections))
+  );
 }
 
 class StorageService {
@@ -86,10 +92,18 @@ class StorageService {
     this.config = { ...this.defaultConfig, ...loadedCfg };
     ensureDir(this.config.notesDir);
 
-    this.bindings = this._readJson(this.bindingsPath, {}, data => Object.values(data).every(isRecord));
-    this.annotations = this._readJson(this.annotationsPath, { items: {}, tombstones: {} }, validAnnotations);
+    this.bindings = this._readJson(this.bindingsPath, {}, (data) => Object.values(data).every(isRecord));
+    this.annotations = this._readJson(
+      this.annotationsPath,
+      { items: {}, tombstones: {} },
+      validAnnotations
+    );
     this.annotations.tombstones ??= {};
-    this.localLibrary = this._readJson(this.localLibraryPath, { collections: [], items: [] }, validLibrary);
+    this.localLibrary = this._readJson(
+      this.localLibraryPath,
+      { collections: [], items: [] },
+      validLibrary
+    );
 
     this.notePaths = new NotePaths(this);
     this.notes = new NoteRepository(this.notePaths);
@@ -429,7 +443,7 @@ class StorageService {
   }
 
   removeLocalItem(paperId) {
-    this._commitLocalItems(this.localLibrary.items.filter(item => item.id !== paperId));
+    this._commitLocalItems(this.localLibrary.items.filter((item) => item.id !== paperId));
     return true;
   }
 

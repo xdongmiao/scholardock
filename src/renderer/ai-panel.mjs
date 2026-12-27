@@ -11,12 +11,12 @@ export function setupAiPanel({ state, api, el, showToast, syncAiSendControlsEnab
     if (!paper || !paper.id) return false;
     return Boolean(
       state.aiState &&
-        state.aiState.contextReady &&
-        !state.aiState.isLoading &&
-        !state.aiState.boundSessionInvalid &&
-        state.aiState.paperId === getCanonicalPaperId(paper) &&
-        state.aiState.confirmedPaperId === getCanonicalPaperId(paper) &&
-        state.aiState.isSpecificThread
+      state.aiState.contextReady &&
+      !state.aiState.isLoading &&
+      !state.aiState.boundSessionInvalid &&
+      state.aiState.paperId === getCanonicalPaperId(paper) &&
+      state.aiState.confirmedPaperId === getCanonicalPaperId(paper) &&
+      state.aiState.isSpecificThread
     );
   }
 

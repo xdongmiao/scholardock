@@ -169,7 +169,10 @@ export function setupTheme({ state, el, api, showToast }) {
   window.addEventListener('keydown', (event) => {
     if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.code === 'KeyT') {
       const tag = String(document.activeElement?.tagName || '').toUpperCase();
-      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag) || (document.activeElement instanceof HTMLElement && document.activeElement.isContentEditable)) {
+      if (
+        ['INPUT', 'TEXTAREA', 'SELECT'].includes(tag) ||
+        (document.activeElement instanceof HTMLElement && document.activeElement.isContentEditable)
+      ) {
         return;
       }
       event.preventDefault();

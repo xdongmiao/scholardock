@@ -233,7 +233,9 @@ export function setupScreenshots({ state, el, api, showToast, notes }) {
         }
       } finally {
         state.isRetryingScreenshotNotes = false;
-        updateNoteSaveStatusUi(state.activePaper ? state.noteDrafts.get(getCanonicalPaperId(state.activePaper)) : null);
+        updateNoteSaveStatusUi(
+          state.activePaper ? state.noteDrafts.get(getCanonicalPaperId(state.activePaper)) : null
+        );
       }
 
       const remaining = getRelevantFailedScreenshotsForActiveDir().length;

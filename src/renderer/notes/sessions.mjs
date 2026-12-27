@@ -14,7 +14,13 @@ function canAdvanceAfterAppend(baseVersion, result) {
 }
 
 export function createNoteSessions({
-  state, api, el, showToast, renderNotePreview, flushProgress, flushAnnotations,
+  state,
+  api,
+  el,
+  showToast,
+  renderNotePreview,
+  flushProgress,
+  flushAnnotations,
 }) {
   const status = createNoteStatus(state, el);
   const { updateNoteSaveStatusUi } = status;
@@ -386,7 +392,10 @@ export function createNoteSessions({
         draft.editRev += 1;
         draft.dirty = true;
       }
-      if (getCanonicalPaperId(state.activePaper) === originPaperId && state.notePath === draft.notePath) {
+      if (
+        getCanonicalPaperId(state.activePaper) === originPaperId &&
+        state.notePath === draft.notePath
+      ) {
         el.noteEditor.value = draft.content;
         if (state.notePreviewMode) renderNotePreview();
         updateNoteSaveStatusUi(draft);
@@ -608,11 +617,11 @@ export function createNoteSessions({
     );
     const keepConflictSession = Boolean(
       note.conflictCopyPath &&
-        (!existingDraft ||
-          (existingDraft.notesDirEpoch === openDirEpoch &&
-            (!existingDraft.conflictCopyPath ||
-              normalizePathForCompare(existingDraft.conflictCopyPath) ===
-                normalizePathForCompare(note.conflictCopyPath))))
+      (!existingDraft ||
+        (existingDraft.notesDirEpoch === openDirEpoch &&
+          (!existingDraft.conflictCopyPath ||
+            normalizePathForCompare(existingDraft.conflictCopyPath) ===
+              normalizePathForCompare(note.conflictCopyPath))))
     );
     state.notePath = note.notePath;
 

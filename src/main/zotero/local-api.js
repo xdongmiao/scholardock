@@ -4,8 +4,11 @@ const path = require('node:path');
 const http = require('node:http');
 const { isLocalPdf } = require('../local-files');
 const {
-  detectZoteroPathsFromProfile, resolveZoteroAttachmentPath, extractYear,
-  classifyAndSortPdfAttachments, cleanZoteroAnnotationHtml,
+  detectZoteroPathsFromProfile,
+  resolveZoteroAttachmentPath,
+  extractYear,
+  classifyAndSortPdfAttachments,
+  cleanZoteroAnnotationHtml,
 } = require('./metadata');
 
 function fetchLocalZoteroJson(apiPath, timeoutMs = 1200) {
@@ -140,9 +143,10 @@ async function overlayRecentItemsFromLocalApi(
       if (!found) return null;
       let position = {};
       try {
-        position = d.annotationPosition && typeof d.annotationPosition === 'string'
-          ? JSON.parse(d.annotationPosition)
-          : (d.annotationPosition || {});
+        position =
+          d.annotationPosition && typeof d.annotationPosition === 'string'
+            ? JSON.parse(d.annotationPosition)
+            : d.annotationPosition || {};
       } catch (_) {}
       const paper = found.paper;
       const att = found.att;
@@ -162,7 +166,7 @@ async function overlayRecentItemsFromLocalApi(
         attachmentVariant: att.variant,
         page: Number.isInteger(position.pageIndex)
           ? position.pageIndex + 1
-          : (parseInt(d.annotationPageLabel, 10) || 1),
+          : parseInt(d.annotationPageLabel, 10) || 1,
         rects: Array.isArray(position.rects) ? position.rects : [],
         nextPageRects: Array.isArray(position.nextPageRects) ? position.nextPageRects : [],
         pageSegments: Array.isArray(position.pageSegments) ? position.pageSegments : [],
@@ -212,14 +216,16 @@ async function overlayRecentItemsFromLocalApi(
               .filter(Boolean),
             pdfPath,
             pdfExists: exists,
-            attachments: classifyAndSortPdfAttachments([{
-              attachmentID: Number(d.itemID || 0),
-              attachmentKey: String(d.key),
-              rawPath: d.path || (d.filename ? `storage:${d.filename}` : ''),
-              pdfPath,
-              exists,
-              title: d.title || '',
-            }]),
+            attachments: classifyAndSortPdfAttachments([
+              {
+                attachmentID: Number(d.itemID || 0),
+                attachmentKey: String(d.key),
+                rawPath: d.path || (d.filename ? `storage:${d.filename}` : ''),
+                pdfPath,
+                exists,
+                title: d.title || '',
+              },
+            ]),
             dateAdded: d.dateAdded || '',
             dateModified: d.dateModified || '',
           });
@@ -280,10 +286,11 @@ async function overlayRecentItemsFromLocalApi(
         collections: (d.collections || [])
           .map((ck) => colKeyToId.get(`${libraryID}:${ck}`) || colKeyToId.get(ck))
           .filter(Boolean),
-         pdfPath: primaryPdf && primaryPdf.exists
-           ? primaryPdf.pdfPath
-           : (attachments.find((att) => att.exists)?.pdfPath || primaryPdf?.pdfPath || null),
-         pdfExists: attachments.some((att) => att.exists),
+        pdfPath:
+          primaryPdf && primaryPdf.exists
+            ? primaryPdf.pdfPath
+            : attachments.find((att) => att.exists)?.pdfPath || primaryPdf?.pdfPath || null,
+        pdfExists: attachments.some((att) => att.exists),
         attachments,
         dateAdded: d.dateAdded || '',
         dateModified: d.dateModified || '',
@@ -307,9 +314,10 @@ async function overlayRecentItemsFromLocalApi(
         for (const entry of recentAnnotations) {
           const annotation = parseApiAnnotation(entry);
           if (!annotation) continue;
-          const previousId = annotationsById.has(annotation.id) ? annotation.id :
-            previousIds.get(annotation.id) || (annotation.legacyId &&
-              (previousIds.get(annotation.legacyId) || annotation.legacyId));
+          const previousId = annotationsById.has(annotation.id)
+            ? annotation.id
+            : previousIds.get(annotation.id) ||
+              (annotation.legacyId && (previousIds.get(annotation.legacyId) || annotation.legacyId));
           const previous = annotationsById.get(previousId);
           if (!annotation.legacyId && previous?.legacyId) annotation.legacyId = previous.legacyId;
           annotationsById.set(annotation.id, { ...previous, ...annotation });

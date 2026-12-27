@@ -205,9 +205,13 @@ function showToast(msg, durationMs = 2800) {
 }
 
 const ui = { state, api, el, showToast };
-const renderNotePreview = createNotePreview({ ...ui, scrollToPage: (...args) => reader.scrollToPage(...args) });
+const renderNotePreview = createNotePreview({
+  ...ui,
+  scrollToPage: (...args) => reader.scrollToPage(...args),
+});
 const notes = createNoteSessions({
-  ...ui, renderNotePreview,
+  ...ui,
+  renderNotePreview,
   flushProgress: () => reader.flushPendingProgress(),
   flushAnnotations: () => annotations.flushPendingSaves(),
 });
@@ -222,7 +226,9 @@ function renderTopTabs() {
     const button = document.createElement('button');
     button.className = `top-tab reader-tab${state.activePaper?.id === tab.paper.id ? ' active' : ''}`;
     button.dataset.paperId = tab.paper.id;
-    const hasMultiVariant = Boolean(tab.paper.attachmentLabel && (tab.paper.attachments?.length || 0) > 1);
+    const hasMultiVariant = Boolean(
+      tab.paper.attachmentLabel && (tab.paper.attachments?.length || 0) > 1
+    );
     const vSuffix = hasMultiVariant ? ` \u00b7 ${tab.paper.attachmentLabel}` : '';
     button.title = `${tab.paper.title}${vSuffix}`;
     const title = document.createElement('span');
@@ -270,11 +276,20 @@ function setViewMode(mode) {
   state.viewMode = mode === 'reader' ? 'reader' : 'workspace';
   document.body.classList.toggle('reader-mode', state.viewMode === 'reader');
   document.body.classList.toggle('workspace-mode', state.viewMode === 'workspace');
-  const navWidth = state.viewMode === 'reader' && state.readerNavOpen ? Number(state.desiredReaderNavWidth) || Number(state.config.readerNavWidth) || 240 : 0;
+  const navWidth =
+    state.viewMode === 'reader' && state.readerNavOpen
+      ? Number(state.desiredReaderNavWidth) || Number(state.config.readerNavWidth) || 240
+      : 0;
   document.documentElement.style.setProperty('--reader-nav-width', navWidth + 'px');
-  document.body.classList.toggle('reader-nav-collapsed', state.viewMode !== 'reader' || !state.readerNavOpen);
+  document.body.classList.toggle(
+    'reader-nav-collapsed',
+    state.viewMode !== 'reader' || !state.readerNavOpen
+  );
   el.btnToggleNav?.classList.toggle('active', state.viewMode === 'reader' && state.readerNavOpen);
-  el.btnToggleNav?.setAttribute('aria-pressed', String(state.viewMode === 'reader' && state.readerNavOpen));
+  el.btnToggleNav?.setAttribute(
+    'aria-pressed',
+    String(state.viewMode === 'reader' && state.readerNavOpen)
+  );
   el.btnToggleWorkspaceNav?.classList.toggle('active', state.workspaceNavOpen !== false);
   clampLayoutToWindow?.();
   api.setAiVisible(state.viewMode === 'reader');
@@ -293,7 +308,7 @@ function openPaperFromUi(paper) {
 }
 
 async function closePaperTab(paperId) {
-  if (!state.openPaperTabs.some(tab => tab.paper.id === paperId)) return;
+  if (!state.openPaperTabs.some((tab) => tab.paper.id === paperId)) return;
   try {
     await flushPendingProgress();
     const result = await notes.flushPaperNoteDraft(paperId);
@@ -304,7 +319,7 @@ async function closePaperTab(paperId) {
   }
   const wasActive = state.activePaper?.id === paperId;
   await reader.closePaperTab(paperId);
-  const index = state.openPaperTabs.findIndex(tab => tab.paper.id === paperId);
+  const index = state.openPaperTabs.findIndex((tab) => tab.paper.id === paperId);
   if (index < 0) return;
   state.openPaperTabs.splice(index, 1);
   if (!wasActive) {
@@ -332,41 +347,76 @@ function activateWorkspace() {
 
 el.tabWorkspace.addEventListener('click', activateWorkspace);
 el.topBtnSettings.addEventListener('click', () => el.btnOpenSettings.click());
-el.readerTabsPrev.addEventListener('click', () => el.readerTabsList.scrollBy({ left: -240, behavior: 'smooth' }));
-el.readerTabsNext.addEventListener('click', () => el.readerTabsList.scrollBy({ left: 240, behavior: 'smooth' }));
-el.readerTabsList.addEventListener('wheel', (event) => {
-  if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
-    event.preventDefault();
-    el.readerTabsList.scrollBy({ left: event.deltaY, behavior: 'auto' });
-  }
-}, { passive: false });
+el.readerTabsPrev.addEventListener('click', () =>
+  el.readerTabsList.scrollBy({ left: -240, behavior: 'smooth' })
+);
+el.readerTabsNext.addEventListener('click', () =>
+  el.readerTabsList.scrollBy({ left: 240, behavior: 'smooth' })
+);
+el.readerTabsList.addEventListener(
+  'wheel',
+  (event) => {
+    if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+      event.preventDefault();
+      el.readerTabsList.scrollBy({ left: event.deltaY, behavior: 'auto' });
+    }
+  },
+  { passive: false }
+);
 
 const navigation = {
   selectAndOpenPaper: openPaperFromUi,
   scrollToPage: (...args) => reader.scrollToPage(...args),
 };
 const annotations = createAnnotationsController({
-  ...ui, ...navigation, notes, renderPaperList: () => library.renderPaperList(),
+  ...ui,
+  ...navigation,
+  notes,
+  renderPaperList: () => library.renderPaperList(),
 });
 const library = setupLibrary({ ...ui, ...navigation, annotations, renderTopTabs });
 const { renderCollections, renderPaperList, updateZoteroStatusBadge, refreshLibrary } = library;
 const { updateSessionBindUi, updateProviderTabsUi } = setupAiPanel({
-  ...ui, renderPaperList, syncAiSendControlsEnabled: () => reader.syncAiSendControlsEnabled(),
+  ...ui,
+  renderPaperList,
+  syncAiSendControlsEnabled: () => reader.syncAiSendControlsEnabled(),
 });
 const reader = setupReader({
-  ...ui, notes, annotations, dispatchScreenshotForPaper, renderPaperList, updateSessionBindUi,
-  openPaperFromUi, setViewMode, renderTopTabs,
+  ...ui,
+  notes,
+  annotations,
+  dispatchScreenshotForPaper,
+  renderPaperList,
+  updateSessionBindUi,
+  openPaperFromUi,
+  setViewMode,
+  renderTopTabs,
   clampLayout: () => clampLayoutToWindow(),
   syncAiBounds: () => syncAiBounds(),
 });
-const { selectAndOpenPaper, scrollToPage, flushPendingProgress, setCropMode, syncAiSendControlsEnabled, isNoteOperationReadyForActivePaper } = reader;
+const {
+  selectAndOpenPaper,
+  scrollToPage,
+  flushPendingProgress,
+  setCropMode,
+  syncAiSendControlsEnabled,
+  isNoteOperationReadyForActivePaper,
+} = reader;
 const { setupSplitters, syncAiBounds, applySavedLayout, clampLayoutToWindow } = setupLayout({
   ...ui,
   hideSelectionToolbar: reader.hideSelectionToolbar,
   rerenderAllPdfPages: reader.rerenderAllPdfPages,
 });
 const theme = setupTheme(ui);
-setupSettings({ ...ui, notes, syncAiBounds, syncAiSendControlsEnabled, setCropMode, refreshLibrary, theme });
+setupSettings({
+  ...ui,
+  notes,
+  syncAiBounds,
+  syncAiSendControlsEnabled,
+  setCropMode,
+  refreshLibrary,
+  theme,
+});
 
 // ==================== NOTES DRAWER & BIDIRECTIONAL PAGE LINKS ====================
 el.btnToggleNotePreview.addEventListener('click', () => {
@@ -385,7 +435,9 @@ el.btnCaptureAiReply.addEventListener('click', async () => {
   const capturePage = state.currentPage;
 
   try {
-    const ok = await notes.appendToCurrent(originPaper, originOpenSeq, options => api.captureClipboardToNote(originPaper, capturePage, options));
+    const ok = await notes.appendToCurrent(originPaper, originOpenSeq, (options) =>
+      api.captureClipboardToNote(originPaper, capturePage, options)
+    );
     if (!ok) return;
     showToast(`📋 已将剪贴板中的 AI 回复归档至笔记（已关联 [P.${capturePage}]）`);
   } catch (err) {
@@ -450,7 +502,7 @@ function installTestHooks() {
   };
 }
 
-initApp().catch(error => {
+initApp().catch((error) => {
   console.error(error);
   showToast('启动失败。' + error.message, 15000);
 });

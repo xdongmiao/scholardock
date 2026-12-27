@@ -7,7 +7,9 @@ function inspectComposer({ action, token, selectors }) {
   const queryAllDeep = (root, selector, depth = 6, output = [], seen = new Set()) => {
     if (!root || depth < 0) return output;
     let nodes = [];
-    try { nodes = [...root.querySelectorAll(selector)]; } catch (_) {}
+    try {
+      nodes = [...root.querySelectorAll(selector)];
+    } catch (_) {}
     for (const node of nodes) {
       if (!seen.has(node)) {
         seen.add(node);
@@ -16,7 +18,9 @@ function inspectComposer({ action, token, selectors }) {
     }
     if (depth === 0) return output;
     let all = [];
-    try { all = [...root.querySelectorAll('*')]; } catch (_) {}
+    try {
+      all = [...root.querySelectorAll('*')];
+    } catch (_) {}
     for (const node of all) {
       if (node.shadowRoot) queryAllDeep(node.shadowRoot, selector, depth - 1, output, seen);
     }
@@ -40,12 +44,15 @@ function inspectComposer({ action, token, selectors }) {
   }
 
   function usable(el) {
-    if (!el?.isConnected || el.disabled || el.readOnly || el.getAttribute('aria-disabled') === 'true') return false;
+    if (!el?.isConnected || el.disabled || el.readOnly || el.getAttribute('aria-disabled') === 'true')
+      return false;
     if (el.tagName !== 'TEXTAREA' && !el.isContentEditable) return false;
     if (el.closest('dialog,[role="dialog"],[aria-modal="true"],header,nav,[inert]')) return false;
     const fields = ['id', 'name', 'aria-label', 'placeholder', 'data-testid']
-      .map((name) => el.getAttribute(name)).join(' ');
-    if (/\b(feedback|search|filter|rename|comment|title-input|find)\b|反馈|搜索/i.test(fields)) return false;
+      .map((name) => el.getAttribute(name))
+      .join(' ');
+    if (/\b(feedback|search|filter|rename|comment|title-input|find)\b|反馈|搜索/i.test(fields))
+      return false;
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility === 'visible';
   }
@@ -58,7 +65,11 @@ function inspectComposer({ action, token, selectors }) {
     }
     if (!target) return null;
     target.setAttribute(attr, token);
-    try { target.focus({ preventScroll: true }); } catch (_) { target.focus(); }
+    try {
+      target.focus({ preventScroll: true });
+    } catch (_) {
+      target.focus();
+    }
     if (target.isContentEditable) {
       const range = document.createRange();
       range.selectNodeContents(target);
@@ -71,11 +82,23 @@ function inspectComposer({ action, token, selectors }) {
     target = findAnchoredDeep(document, attr, token);
   }
 
-  if (!usable(target) || !selectors.some((selector) => {
-    try { return target.matches(selector); } catch (_) { return false; }
-  })) return null;
+  if (
+    !usable(target) ||
+    !selectors.some((selector) => {
+      try {
+        return target.matches(selector);
+      } catch (_) {
+        return false;
+      }
+    })
+  )
+    return null;
   if (action === 'caption' && deepestActiveElement() === document.body) {
-    try { target.focus({ preventScroll: true }); } catch (_) { target.focus(); }
+    try {
+      target.focus({ preventScroll: true });
+    } catch (_) {
+      target.focus();
+    }
   }
   const active = deepestActiveElement();
   const focused = Boolean(active && (active === target || target.contains(active)));
@@ -83,10 +106,16 @@ function inspectComposer({ action, token, selectors }) {
   if (action === 'focus' && !focused) return null;
 
   const attachmentSelectors = [
-    '[data-attachment]', '[data-testid*="attachment"]', '[data-testid*="file"]',
-    'img[src^="blob:"]', '.attachment-chip', 'form button[aria-label*="Remove" i]',
-    'form button[aria-label*="移除"]', 'form [aria-label*="删除"]',
-    '[aria-label*="Remove file" i]', '[aria-label*="移除"]',
+    '[data-attachment]',
+    '[data-testid*="attachment"]',
+    '[data-testid*="file"]',
+    'img[src^="blob:"]',
+    '.attachment-chip',
+    'form button[aria-label*="Remove" i]',
+    'form button[aria-label*="移除"]',
+    'form [aria-label*="删除"]',
+    '[aria-label*="Remove file" i]',
+    '[aria-label*="移除"]',
   ];
   const attachments = new Set();
   for (const selector of attachmentSelectors) {

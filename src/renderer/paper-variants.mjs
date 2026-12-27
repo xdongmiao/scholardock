@@ -16,7 +16,8 @@ export function getPaperVariants(paper) {
   const canonicalId = getCanonicalPaperId(paper);
   const baseTitle = paper.baseTitle || paper.title;
   const attachments = orderAttachments(Array.isArray(paper.attachments) ? paper.attachments : []);
-  if (attachments.length === 0) return [{ ...paper, id: canonicalId, canonicalPaperId: canonicalId, baseTitle }];
+  if (attachments.length === 0)
+    return [{ ...paper, id: canonicalId, canonicalPaperId: canonicalId, baseTitle }];
   return attachments.map((att, index) => ({
     ...paper,
     id: index === 0 ? canonicalId : `${canonicalId}::att:${att.attachmentKey || index}`,

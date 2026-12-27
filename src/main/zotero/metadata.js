@@ -164,16 +164,26 @@ function extractYear(dateStr) {
 function classifyPdfAttachment({ title = '', rawPath = '', pdfPath = '' }) {
   const base = path.basename(pdfPath || rawPath || '', path.extname(pdfPath || rawPath || ''));
   const source = `${title} ${path.basename(pdfPath || rawPath || '')}`.trim();
-  if (/chinese\s*translation|中译|中文|译版|译文|翻译|精译|(?:^|[\s_.-])zh(?:[-_]?cn|[-_]?hans)?(?:[\s_.-]|$)/i.test(source)) {
+  if (
+    /chinese\s*translation|中译|中文|译版|译文|翻译|精译|(?:^|[\s_.-])zh(?:[-_]?cn|[-_]?hans)?(?:[\s_.-]|$)/i.test(
+      source
+    )
+  ) {
     return { variant: 'zh', label: '中译版' };
   }
   if (
-    /^original(?:\s+pdf)?$|原版|英文原版|^full\s*text(?:\s+pdf)?$|^submitted\s+version$|^accepted\s+version$/i.test(String(title).trim()) ||
-    /^original(?:\s+pdf)?$|原版|英文原版|^full\s*text(?:\s+pdf)?$|^submitted\s+version$|^accepted\s+version$/i.test(base)
+    /^original(?:\s+pdf)?$|原版|英文原版|^full\s*text(?:\s+pdf)?$|^submitted\s+version$|^accepted\s+version$/i.test(
+      String(title).trim()
+    ) ||
+    /^original(?:\s+pdf)?$|原版|英文原版|^full\s*text(?:\s+pdf)?$|^submitted\s+version$|^accepted\s+version$/i.test(
+      base
+    )
   ) {
     return { variant: 'orig', label: '原版' };
   }
-  const cleanTitle = String(title || '').replace(/\.pdf$|\s*PDF$/i, '').trim();
+  const cleanTitle = String(title || '')
+    .replace(/\.pdf$|\s*PDF$/i, '')
+    .trim();
   return { variant: 'default', label: cleanTitle ? cleanTitle.slice(0, 16) : 'PDF' };
 }
 
@@ -203,7 +213,9 @@ function classifyAndSortPdfAttachments(attachments) {
     for (const att of classified) {
       if (att.variant === 'default') {
         att.variant = 'extra';
-        const cleanTitle = String(att.title || '').replace(/\.pdf$|\s*PDF$/i, '').trim();
+        const cleanTitle = String(att.title || '')
+          .replace(/\.pdf$|\s*PDF$/i, '')
+          .trim();
         att.label = cleanTitle ? cleanTitle.slice(0, 16) : `附件 ${att._order + 1}`;
       }
     }
@@ -220,12 +232,20 @@ function cleanZoteroAnnotationHtml(value) {
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/p>\s*<p>/gi, '\n')
     .replace(/<[^>]+>/g, '')
-    .replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"').replace(/&#39;/gi, "'").replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&nbsp;/gi, ' ')
     .trim();
 }
 
 module.exports = {
-  detectZoteroPathsFromProfile, resolveZoteroAttachmentPath, extractYear,
-  classifyPdfAttachment, classifyAndSortPdfAttachments, cleanZoteroAnnotationHtml,
+  detectZoteroPathsFromProfile,
+  resolveZoteroAttachmentPath,
+  extractYear,
+  classifyPdfAttachment,
+  classifyAndSortPdfAttachments,
+  cleanZoteroAnnotationHtml,
 };

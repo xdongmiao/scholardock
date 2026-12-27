@@ -2,7 +2,14 @@ import { getCanonicalPaperId, getPaperVariants, indexPaperVariants } from './pap
 import { refreshSnapshot } from './annotation-store.mjs';
 
 export function setupLibrary({
-  state, api, el, showToast, selectAndOpenPaper, annotations, scrollToPage, renderTopTabs,
+  state,
+  api,
+  el,
+  showToast,
+  selectAndOpenPaper,
+  annotations,
+  scrollToPage,
+  renderTopTabs,
 }) {
   function getAllPapersCombined() {
     const zItems = (state.zoteroLibrary && state.zoteroLibrary.items) || [];
@@ -232,7 +239,8 @@ export function setupLibrary({
       }
 
       card.addEventListener('click', () => {
-        const target = variants.length > 1 ? (variants.find((v) => v.pdfExists) || variants[0] || paper) : paper;
+        const target =
+          variants.length > 1 ? variants.find((v) => v.pdfExists) || variants[0] || paper : paper;
         selectAndOpenPaper(target);
       });
       card.addEventListener('contextmenu', (e) => {
@@ -252,7 +260,6 @@ export function setupLibrary({
       el.paperList.appendChild(card);
     }
   }
-
 
   function renderGlobalAnnotations(knowledgeOnly) {
     const all = (state.annotations || []).filter((ann) => !knowledgeOnly || ann.promoted);
@@ -292,7 +299,13 @@ export function setupLibrary({
       const variantPart = ann.attachmentLabel ? ' \u00b7 ' + ann.attachmentLabel : '';
       const paper = resolveAnnotationPaper(ann);
       const missing = !paper || !paper.pdfExists;
-      head.textContent = (ann.promoted ? '⭐ ' : '🖍 ') + (ann.paperTitle || '文献') + ' \u00b7 P.' + ann.page + variantPart + (missing ? ' \u00b7 源附件缺失' : '');
+      head.textContent =
+        (ann.promoted ? '⭐ ' : '🖍 ') +
+        (ann.paperTitle || '文献') +
+        ' \u00b7 P.' +
+        ann.page +
+        variantPart +
+        (missing ? ' \u00b7 源附件缺失' : '');
 
       const comment = document.createElement('strong');
       comment.textContent = ann.comment || '（仅高亮原文，未添加评论）';

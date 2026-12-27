@@ -33,7 +33,10 @@ export function setupLayout({ state, api, el, hideSelectionToolbar, rerenderAllP
     api.updateConfig({ workspaceNavOpen: open });
   }
   function clampSideWidthsForWindow(desiredLeft, desiredRight, winWidth = window.innerWidth) {
-    const leftW = Math.min(MAX_LEFT_PANE_WIDTH, Math.max(MIN_LEFT_PANE_WIDTH, Number(desiredLeft) || 280));
+    const leftW = Math.min(
+      MAX_LEFT_PANE_WIDTH,
+      Math.max(MIN_LEFT_PANE_WIDTH, Number(desiredLeft) || 280)
+    );
     let rightW = Math.min(
       MAX_RIGHT_PANE_WIDTH,
       Math.max(MIN_RIGHT_PANE_WIDTH, Number(desiredRight) || 480)
@@ -41,7 +44,10 @@ export function setupLayout({ state, api, el, hideSelectionToolbar, rerenderAllP
 
     if (state.viewMode === 'reader') {
       const navW = state.readerNavOpen
-        ? Math.min(MAX_READER_NAV_WIDTH, Math.max(MIN_READER_NAV_WIDTH, Number(state.desiredReaderNavWidth) || 240))
+        ? Math.min(
+            MAX_READER_NAV_WIDTH,
+            Math.max(MIN_READER_NAV_WIDTH, Number(state.desiredReaderNavWidth) || 240)
+          )
         : 0;
       const maxReaderRight = Math.max(
         MIN_RIGHT_PANE_WIDTH,
@@ -71,11 +77,18 @@ export function setupLayout({ state, api, el, hideSelectionToolbar, rerenderAllP
   }
 
   function applyReaderNavLayout() {
-    const width = state.viewMode === 'reader' && state.readerNavOpen
-      ? Math.min(MAX_READER_NAV_WIDTH, Math.max(MIN_READER_NAV_WIDTH, Number(state.desiredReaderNavWidth) || 240))
-      : 0;
+    const width =
+      state.viewMode === 'reader' && state.readerNavOpen
+        ? Math.min(
+            MAX_READER_NAV_WIDTH,
+            Math.max(MIN_READER_NAV_WIDTH, Number(state.desiredReaderNavWidth) || 240)
+          )
+        : 0;
     document.documentElement.style.setProperty('--reader-nav-width', width + 'px');
-    document.body.classList.toggle('reader-nav-collapsed', !state.readerNavOpen || state.viewMode !== 'reader');
+    document.body.classList.toggle(
+      'reader-nav-collapsed',
+      !state.readerNavOpen || state.viewMode !== 'reader'
+    );
   }
 
   function clampLayoutToWindow() {
@@ -163,9 +176,12 @@ export function setupLayout({ state, api, el, hideSelectionToolbar, rerenderAllP
     bindDrag(
       el.splitterRight,
       (ev) => {
-        const currentLeftW = state.viewMode === 'reader'
-          ? (state.readerNavOpen ? el.readerNavPane.getBoundingClientRect().width : 0)
-          : el.leftPane.getBoundingClientRect().width;
+        const currentLeftW =
+          state.viewMode === 'reader'
+            ? state.readerNavOpen
+              ? el.readerNavPane.getBoundingClientRect().width
+              : 0
+            : el.leftPane.getBoundingClientRect().width;
         const maxRightAllowed = Math.min(
           MAX_RIGHT_PANE_WIDTH,
           Math.max(
@@ -253,7 +269,7 @@ export function setupLayout({ state, api, el, hideSelectionToolbar, rerenderAllP
   el.btnExpandNotes?.addEventListener('click', () => toggleNotesDrawer(true));
   el.btnToggleWorkspaceNav?.addEventListener('click', () => toggleWorkspaceNav());
   window.addEventListener('keydown', (event) => {
-    if (!event.ctrlKey || event.altKey || event.shiftKey && event.key.toLowerCase() !== 's') return;
+    if (!event.ctrlKey || event.altKey || (event.shiftKey && event.key.toLowerCase() !== 's')) return;
     if (event.key.toLowerCase() === 'j' && state.viewMode === 'reader') {
       event.preventDefault();
       toggleNotesDrawer();
@@ -263,5 +279,12 @@ export function setupLayout({ state, api, el, hideSelectionToolbar, rerenderAllP
     }
   });
 
-  return { setupSplitters, syncAiBounds, applySavedLayout, clampLayoutToWindow, toggleNotesDrawer, toggleWorkspaceNav };
+  return {
+    setupSplitters,
+    syncAiBounds,
+    applySavedLayout,
+    clampLayoutToWindow,
+    toggleNotesDrawer,
+    toggleWorkspaceNav,
+  };
 }

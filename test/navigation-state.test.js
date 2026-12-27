@@ -10,7 +10,11 @@ const thread = home + '/abc123';
 
 test('late and cancelled loads cannot settle a new navigation', async () => {
   const context = { paperId: 'A', epoch: 1 };
-  const nav = new NavigationState(AI_PROVIDERS, () => context, () => null);
+  const nav = new NavigationState(
+    AI_PROVIDERS,
+    () => context,
+    () => null
+  );
   const old = nav.begin('gemini', thread, { kind: 'bound' });
   const ready = nav.get('gemini').readyPromise;
   context.paperId = 'B';
@@ -26,7 +30,11 @@ test('late and cancelled loads cannot settle a new navigation', async () => {
 });
 
 test('a bound redirect stays invalid until its exact thread loads', () => {
-  const nav = new NavigationState(AI_PROVIDERS, () => ({ paperId: 'P', epoch: 4 }), () => thread);
+  const nav = new NavigationState(
+    AI_PROVIDERS,
+    () => ({ paperId: 'P', epoch: 4 }),
+    () => thread
+  );
   const state = nav.get('gemini');
   nav.complete('gemini', nav.begin('gemini', thread, { kind: 'bound' }), home);
   assert.equal(state.boundSessionReason, 'redirected-home');

@@ -4,8 +4,12 @@ const fs = require('fs');
 const path = require('path');
 const { readConsistentSqliteSnapshot, mergeSqliteWalSnapshot } = require('./zotero/sqlite-snapshot');
 const {
-  detectZoteroPathsFromProfile, resolveZoteroAttachmentPath, extractYear,
-  classifyPdfAttachment, classifyAndSortPdfAttachments, cleanZoteroAnnotationHtml,
+  detectZoteroPathsFromProfile,
+  resolveZoteroAttachmentPath,
+  extractYear,
+  classifyPdfAttachment,
+  classifyAndSortPdfAttachments,
+  cleanZoteroAnnotationHtml,
 } = require('./zotero/metadata');
 const { overlayRecentItemsFromLocalApi, probeZoteroLocalApi } = require('./zotero/local-api');
 const { isLocalPdf } = require('./local-files');
@@ -281,10 +285,11 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
         abstractNote: f.abstractNote || '',
         tags: tagsByItem.get(itemID) || [],
         collections: collectionItemMap.get(itemID) || [],
-         pdfPath: primaryPdf && primaryPdf.exists
-           ? primaryPdf.pdfPath
-           : (atts.find((att) => att.exists)?.pdfPath || primaryPdf?.pdfPath || null),
-         pdfExists: atts.some((att) => att.exists),
+        pdfPath:
+          primaryPdf && primaryPdf.exists
+            ? primaryPdf.pdfPath
+            : atts.find((att) => att.exists)?.pdfPath || primaryPdf?.pdfPath || null,
+        pdfExists: atts.some((att) => att.exists),
         attachments: atts,
         dateAdded: row.dateAdded || '',
         dateModified: row.dateModified || '',
@@ -324,18 +329,24 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
     const annotations = [];
     if (tableExists(db, 'itemAnnotations')) {
       const deletedAnn = hasDeletedItems ? 'AND ia.itemID NOT IN (SELECT itemID FROM deletedItems)' : '';
-      const deletedParent = hasDeletedItems ? 'AND ia.parentItemID NOT IN (SELECT itemID FROM deletedItems)' : '';
-      const rows = queryRows(db, `
+      const deletedParent = hasDeletedItems
+        ? 'AND ia.parentItemID NOT IN (SELECT itemID FROM deletedItems)'
+        : '';
+      const rows = queryRows(
+        db,
+        `
         SELECT ia.itemID, ia.parentItemID, ia.type, ia.text, ia.comment, ia.color,
                ia.pageLabel, ia.sortIndex, ia.position, i.key, i.libraryID,
                i.dateAdded, i.dateModified
         FROM itemAnnotations ia JOIN items i ON i.itemID = ia.itemID
         WHERE 1=1 ${deletedAnn} ${deletedParent}
         ORDER BY ia.sortIndex ASC, ia.itemID ASC
-      `);
-      const tagRows = tableExists(db, 'itemTags') && tableExists(db, 'tags')
-        ? queryRows(db, 'SELECT it.itemID, t.name FROM itemTags it JOIN tags t ON it.tagID = t.tagID')
-        : [];
+      `
+      );
+      const tagRows =
+        tableExists(db, 'itemTags') && tableExists(db, 'tags')
+          ? queryRows(db, 'SELECT it.itemID, t.name FROM itemTags it JOIN tags t ON it.tagID = t.tagID')
+          : [];
       const tagsByAnnotation = new Map();
       for (const row of tagRows) {
         const id = Number(row.itemID);
@@ -343,12 +354,16 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
         tagsByAnnotation.get(id).push(String(row.name || ''));
       }
       const attachmentMap = new Map();
-      for (const paper of items) for (const att of paper.attachments || []) attachmentMap.set(Number(att.attachmentID), { paper, att });
+      for (const paper of items)
+        for (const att of paper.attachments || [])
+          attachmentMap.set(Number(att.attachmentID), { paper, att });
       for (const row of rows) {
         const found = attachmentMap.get(Number(row.parentItemID));
         if (!found) continue;
         let position = {};
-        try { position = row.position ? JSON.parse(row.position) : {}; } catch (_) {}
+        try {
+          position = row.position ? JSON.parse(row.position) : {};
+        } catch (_) {}
         const paper = found.paper;
         const att = found.att;
         annotations.push({
@@ -359,14 +374,17 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
           legacyId: `zotero-ann:${Number(row.libraryID || 1)}:${Number(row.itemID)}`,
           source: 'zotero',
           canonicalPaperId: paper.id,
-          paperId: (paper.attachments || []).indexOf(att) <= 0
-            ? paper.id
-            : `${paper.id}::att:${att.attachmentKey || (paper.attachments || []).indexOf(att)}`,
+          paperId:
+            (paper.attachments || []).indexOf(att) <= 0
+              ? paper.id
+              : `${paper.id}::att:${att.attachmentKey || (paper.attachments || []).indexOf(att)}`,
           paperTitle: paper.title,
           attachmentKey: att.attachmentKey,
           attachmentLabel: att.label,
           attachmentVariant: att.variant,
-          page: Number.isInteger(position.pageIndex) ? position.pageIndex + 1 : (parseInt(row.pageLabel, 10) || 1),
+          page: Number.isInteger(position.pageIndex)
+            ? position.pageIndex + 1
+            : parseInt(row.pageLabel, 10) || 1,
           rects: Array.isArray(position.rects) ? position.rects : [],
           nextPageRects: Array.isArray(position.nextPageRects) ? position.nextPageRects : [],
           pageSegments: Array.isArray(position.pageSegments) ? position.pageSegments : [],

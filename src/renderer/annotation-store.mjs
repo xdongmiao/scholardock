@@ -16,35 +16,40 @@ export function createAnnotationStore(state, api) {
     const previous = tails.get(id) || Promise.resolve();
     const next = previous.then(operation, operation);
     tails.set(id, next);
-    const clear = () => { if (tails.get(id) === next) tails.delete(id); };
+    const clear = () => {
+      if (tails.get(id) === next) tails.delete(id);
+    };
     next.then(clear, clear);
     return track(next);
   }
 
   function publish(id, record, patch = record) {
     const items = state.annotations || [];
-    if (!record) state.annotations = items.filter(item => item.id !== id);
-    else if (items.some(item => item.id === id)) {
-      state.annotations = items.map(item => item.id === id ? record : item);
+    if (!record) state.annotations = items.filter((item) => item.id !== id);
+    else if (items.some((item) => item.id === id)) {
+      state.annotations = items.map((item) => (item.id === id ? record : item));
     } else {
       state.annotations = [...items, record];
     }
     if (!state.refreshingAnnotations) return;
     state.annotationMutationSeq = (state.annotationMutationSeq || 0) + 1;
     state.annotationMutationLog.push({
-      seq: state.annotationMutationSeq, annotationId: id, operation: record ? 'upsert' : 'delete',
-      record, patch,
+      seq: state.annotationMutationSeq,
+      annotationId: id,
+      operation: record ? 'upsert' : 'delete',
+      record,
+      patch,
     });
   }
 
   function update(id, patch) {
     if (deleting.has(id)) return Promise.resolve(null);
     return enqueue(id, async () => {
-      const current = state.annotations.find(item => item.id === id);
+      const current = state.annotations.find((item) => item.id === id);
       if (!current) return null;
       const saved = await api.upsertAnnotation({ ...current, ...patch, id });
-      const latest = state.annotations.find(item => item.id === id);
-      const fields = Object.fromEntries(Object.keys(patch).map(key => [key, saved[key]]));
+      const latest = state.annotations.find((item) => item.id === id);
+      const fields = Object.fromEntries(Object.keys(patch).map((key) => [key, saved[key]]));
       if (saved.updatedAt) fields.updatedAt = saved.updatedAt;
       const record = latest?.source === 'zotero' ? { ...latest, ...fields } : saved;
       publish(id, record, fields);
@@ -53,10 +58,12 @@ export function createAnnotationStore(state, api) {
   }
 
   function create(record) {
-    return track(api.upsertAnnotation(record).then(saved => {
-      publish(saved.id, saved);
-      return saved;
-    }));
+    return track(
+      api.upsertAnnotation(record).then((saved) => {
+        publish(saved.id, saved);
+        return saved;
+      })
+    );
   }
 
   function remove(id) {
@@ -87,11 +94,12 @@ export async function refreshSnapshot(state, api) {
   try {
     const snapshot = await api.refreshLibrary();
     if (seq !== state.libraryRefreshSeq) return null;
-    const records = new Map((snapshot.annotations || state.annotations).map(item => [item.id, item]));
+    const records = new Map((snapshot.annotations || state.annotations).map((item) => [item.id, item]));
     for (const change of state.annotationMutationLog) {
       const { annotationId: id, record, patch } = change;
       if (change.operation === 'delete') records.delete(id);
-      else if (record) records.set(id, records.has(id) ? { ...records.get(id), ...(patch || record) } : record);
+      else if (record)
+        records.set(id, records.has(id) ? { ...records.get(id), ...(patch || record) } : record);
     }
     state.annotations = [...records.values()];
     return snapshot;

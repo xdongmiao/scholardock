@@ -27,10 +27,11 @@ async function attachFileViaDebuggerInput(wc, filePath, checkFocus, selectors, t
       const attrs = await wc.debugger.sendCommand('DOM.getAttributes', { nodeId });
       const pairs = attrs.attributes || [];
       const map = new Map();
-      for (let i = 0; i < pairs.length; i += 2) map.set(String(pairs[i]).toLowerCase(), String(pairs[i + 1] || ''));
+      for (let i = 0; i < pairs.length; i += 2)
+        map.set(String(pairs[i]).toLowerCase(), String(pairs[i + 1] || ''));
       if (map.has('webkitdirectory') || map.has('disabled')) continue;
       const accept = map.get('accept') || '';
-      if (accept && !(/application\/pdf|\.pdf|\*\/\*/i.test(accept))) continue;
+      if (accept && !/application\/pdf|\.pdf|\*\/\*/i.test(accept)) continue;
       candidate = nodeId;
       break;
     }
@@ -41,7 +42,9 @@ async function attachFileViaDebuggerInput(wc, filePath, checkFocus, selectors, t
     return await probe(wc, 'inspect', token, selectors).catch(() => null);
   } finally {
     if (attachedHere) {
-      try { wc.debugger.detach(); } catch (_) {}
+      try {
+        wc.debugger.detach();
+      } catch (_) {}
     }
   }
 }
@@ -63,7 +66,10 @@ class PasteService {
       expectedEpoch: options.expectedEpoch ?? manager.paperContextEpoch,
     };
     const run = this.tail.then(() => this.deliver(kind, payload, context));
-    this.tail = run.then(() => {}, () => {});
+    this.tail = run.then(
+      () => {},
+      () => {}
+    );
     return run;
   }
 
@@ -92,9 +98,10 @@ class PasteService {
 
     manager._assertLivePageMatchesPaperBinding(provider, view);
     checkPage();
-    const savedText = clipboard.isSystemClipboard && typeof clipboard.readText === 'function'
-      ? clipboard.readText()
-      : '';
+    const savedText =
+      clipboard.isSystemClipboard && typeof clipboard.readText === 'function'
+        ? clipboard.readText()
+        : '';
     let partialImageOnly = false;
     try {
       wc.focus();
@@ -121,18 +128,34 @@ class PasteService {
       const after = await probe(wc, 'inspect', token, selectors).catch(() => null);
       let confirmed = Boolean(
         after &&
-          (kind === 'text'
-            ? after.textLength > before.textLength
-            : after.attachmentCount > before.attachmentCount)
+        (kind === 'text'
+          ? after.textLength > before.textLength
+          : after.attachmentCount > before.attachmentCount)
       );
-      if (!confirmed && kind === 'file' && clipboard.isSystemClipboard && typeof wc.debugger?.attach === 'function') {
-        const cdpAfter = await attachFileViaDebuggerInput(wc, payload.file, checkFocus, selectors, token);
+      if (
+        !confirmed &&
+        kind === 'file' &&
+        clipboard.isSystemClipboard &&
+        typeof wc.debugger?.attach === 'function'
+      ) {
+        const cdpAfter = await attachFileViaDebuggerInput(
+          wc,
+          payload.file,
+          checkFocus,
+          selectors,
+          token
+        );
         if (cdpAfter) {
           confirmed = cdpAfter.attachmentCount > before.attachmentCount;
           if (confirmed) method = 'cdp-file-input';
         }
       }
-      if (!confirmed && kind === 'text' && clipboard.isSystemClipboard && typeof wc.insertText === 'function') {
+      if (
+        !confirmed &&
+        kind === 'text' &&
+        clipboard.isSystemClipboard &&
+        typeof wc.insertText === 'function'
+      ) {
         await checkFocus();
         await wc.insertText(String(payload.text || ''));
         await wait(60);
@@ -170,8 +193,15 @@ class PasteService {
       }
       return result;
     } finally {
-      if (savedText && !partialImageOnly && clipboard.isSystemClipboard && typeof clipboard.writeText === 'function') {
-        try { clipboard.writeText(savedText); } catch (_) {}
+      if (
+        savedText &&
+        !partialImageOnly &&
+        clipboard.isSystemClipboard &&
+        typeof clipboard.writeText === 'function'
+      ) {
+        try {
+          clipboard.writeText(savedText);
+        } catch (_) {}
       }
       if (!wc.isDestroyed()) await probe(wc, 'release', token, selectors).catch(() => {});
     }

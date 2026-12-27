@@ -17,7 +17,10 @@ export function createReadingProgress({ state, api, showToast }) {
   async function flush() {
     clearTimeout(timer);
     do {
-      if (!running) running = writePending().finally(() => { running = null; });
+      if (!running)
+        running = writePending().finally(() => {
+          running = null;
+        });
       await running;
     } while (pending.size);
     clearTimeout(timer);
@@ -41,9 +44,15 @@ export function createReadingProgress({ state, api, showToast }) {
     state.bindings[paperId] = { ...state.bindings[paperId], lastPage: next.page, scale: next.scale };
     clearTimeout(timer);
     timer = setTimeout(() => {
-      flush().catch(error => showToast('阅读进度尚未保存。' + error.message));
+      flush().catch((error) => showToast('阅读进度尚未保存。' + error.message));
     }, 350);
   }
 
-  return { schedule, flush, remember, get: id => positions.get(id), forget: id => positions.delete(id) };
+  return {
+    schedule,
+    flush,
+    remember,
+    get: (id) => positions.get(id),
+    forget: (id) => positions.delete(id),
+  };
 }

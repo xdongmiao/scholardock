@@ -43,8 +43,10 @@ class AiWebViewManager {
     this.navigation = new NavigationState(
       providers,
       () => ({ paperId: this.currentPaperId, epoch: this.paperContextEpoch }),
-      (id, provider) => storage.getConfig().autoSwitchPaperSession === false
-        ? null : storage.getBinding(id).sessions?.[provider]
+      (id, provider) =>
+        storage.getConfig().autoSwitchPaperSession === false
+          ? null
+          : storage.getBinding(id).sessions?.[provider]
     );
 
     const configuredProvider = storage.getConfig().activeAiProvider || 'gemini';
@@ -443,11 +445,11 @@ class AiWebViewManager {
     );
     const contextReady = Boolean(
       !isLoading &&
-        !isErrorPage &&
-        liveId.trustedOrigin &&
-        !liveId.isAuthPage &&
-        !boundSessionInvalid &&
-        epochMatches
+      !isErrorPage &&
+      liveId.trustedOrigin &&
+      !liveId.isAuthPage &&
+      !boundSessionInvalid &&
+      epochMatches
     );
 
     return {
@@ -920,11 +922,10 @@ class AiWebViewManager {
         initId.threadId === null &&
         liveId.threadId === null &&
         String(liveId.origin || '').toLowerCase() === String(initId.origin || '').toLowerCase()
-      ) && (
-        liveId.threadId !== null ||
+      ) &&
+      (liveId.threadId !== null ||
         new URL(initialUrl).pathname !== new URL(liveUrl).pathname ||
-        String(liveId.origin || '').toLowerCase() !== String(initId.origin || '').toLowerCase()
-      )
+        String(liveId.origin || '').toLowerCase() !== String(initId.origin || '').toLowerCase())
     ) {
       throw new Error('右侧空白对话页面在图片粘贴后跳转至其他会话，已停止粘贴说明文字');
     }
