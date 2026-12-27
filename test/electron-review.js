@@ -270,6 +270,27 @@ async function runTests() {
     loads.filter(([id]) => id === 'claude'),
     [['claude', origin + '/new']]
   );
+  const { Menu } = require('electron');
+  const { buildContextMenuTemplate } = require('../src/main/context-menu');
+  const claudeWc = manager.views.get('claude').webContents;
+  assert.ok(claudeWc.listenerCount('context-menu') >= 1);
+  const nativeSelMenu = Menu.buildFromTemplate(
+    buildContextMenuTemplate(wc, { selectionText: 'PDF text', editFlags: { canCopy: true } })
+  );
+  const nativeEditMenu = Menu.buildFromTemplate(
+    buildContextMenuTemplate(
+      claudeWc,
+      {
+        isEditable: true,
+        misspelledWord: 'teh',
+        dictionarySuggestions: ['the'],
+        editFlags: { canPaste: true },
+      },
+      { allowNavigation: true }
+    )
+  );
+  assert.equal(nativeSelMenu.items[0].label, '复制');
+  assert.ok(nativeEditMenu.items.some((item) => item.label === '粘贴' && item.enabled));
   manager.destroy();
   passed.push('provider');
 

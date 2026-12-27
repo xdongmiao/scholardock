@@ -505,6 +505,7 @@ export function setupReader({
   }
 
   document.addEventListener('mouseup', (e) => {
+    if (typeof e.button === 'number' && e.button !== 0) return;
     if (el.selectionToolbar.contains(e.target)) return;
     if (state.cropMode || e.altKey) return;
     setTimeout(() => {
@@ -555,6 +556,12 @@ export function setupReader({
   el.pdfScrollContainer.addEventListener('scroll', () => {
     if (!el.selectionToolbar.classList.contains('hidden')) {
       hideSelectionToolbar();
+    }
+  });
+
+  el.pdfScrollContainer.addEventListener('contextmenu', () => {
+    if (!el.selectionToolbar.classList.contains('hidden')) {
+      el.selectionToolbar.classList.add('hidden');
     }
   });
 

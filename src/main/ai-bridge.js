@@ -6,6 +6,7 @@ const { buildValidPdfDragIconBuffer, getPdfDragIcon } = require('./ai/drag-icon'
 const { loadErrorPage } = require('./ai/load-error');
 const { PasteService } = require('./ai/paste');
 const { NavigationState } = require('./ai/navigation-state');
+const { attachContextMenu } = require('./context-menu');
 const {
   AI_PROVIDERS,
   getProviderSpec,
@@ -263,6 +264,19 @@ class AiWebViewManager {
         shell.openExternal(url);
       }
       return { action: 'deny' };
+    });
+
+    attachContextMenu(view.webContents, {
+      getWindow: () => this.mainWindow,
+      allowNavigation: true,
+      onReload: () => {
+        if (this.activeProvider === provider) this.navigate('reload');
+        else view.webContents.reload();
+      },
+    });
+
+    view.webContents.on('did-create-window', (childWindow) => {
+      attachContextMenu(childWindow.webContents, { getWindow: () => childWindow });
     });
 
     const handleViewEvent = (eventType, navigatedUrl = '') => {

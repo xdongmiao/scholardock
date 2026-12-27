@@ -170,3 +170,112 @@ test('resolvePaperVariant hydrates single-PDF attachment identity and config tol
   assert.equal(recovered.getConfig().zoteroDataDir, '');
   assert.equal(recovered.getConfig().readingTheme, 'sage');
 });
+
+test('context menu supports PDF selection copy, AI editable paste/spellcheck, safe links and navigation', () => {
+  const { EventEmitter } = require('node:events');
+  const { buildContextMenuTemplate, attachContextMenu } = require('../src/main/context-menu');
+
+  const actions = [];
+  const wc = Object.assign(new EventEmitter(), {
+    isDestroyed: () => false,
+    copy: () => actions.push('copy'),
+    cut: () => actions.push('cut'),
+    paste: () => actions.push('paste'),
+    pasteAndMatchStyle: () => actions.push('paste-plain'),
+    undo: () => actions.push('undo'),
+    redo: () => actions.push('redo'),
+    selectAll: () => actions.push('select-all'),
+    replaceMisspelling: (w) => actions.push('spell:' + w),
+    copyImageAt: (x, y) => actions.push(`img:${x},${y}`),
+    goBack: () => actions.push('back'),
+    goForward: () => actions.push('forward'),
+    reload: () => actions.push('reload'),
+    navigationHistory: { canGoBack: () => true, canGoForward: () => false },
+  });
+
+  // 1. Empty click on main window produces no menu
+  assert.deepEqual(buildContextMenuTemplate(wc, {}), []);
+
+  // 2. PDF / AI reply text selection offers Copy (and blocks unsafe file:// or javascript: links)
+  const pdfMenu = buildContextMenuTemplate(wc, {
+    selectionText: 'Selected PDF theorem',
+    linkURL: 'javascript:alert(1)',
+    editFlags: { canCopy: true },
+  });
+  assert.deepEqual(
+    pdfMenu.map((item) => item.label),
+    ['复制']
+  );
+  pdfMenu[0].click();
+  assert.deepEqual(actions.splice(0), ['copy']);
+
+  // 3. Editable AI composer with image on clipboard enables Paste & Spellcheck
+  const clipWritten = [];
+  const openedLinks = [];
+  const clip = {
+    readText: () => '',
+    readImage: () => ({ isEmpty: () => false }),
+    writeText: (t) => clipWritten.push(t),
+  };
+  const sh = { openExternal: (u) => openedLinks.push(u) };
+  const editMenu = buildContextMenuTemplate(
+    wc,
+    {
+      isEditable: true,
+      misspelledWord: 'teh',
+      dictionarySuggestions: ['the'],
+      selectionText: 'teh',
+      editFlags: { canUndo: true, canRedo: false, canCut: true, canCopy: true, canPaste: false },
+    },
+    { allowNavigation: true, clipboardAdapter: clip, shellAdapter: sh }
+  );
+  const byLabel = new Map(editMenu.filter((i) => i.label).map((i) => [i.label, i]));
+  assert.equal(byLabel.get('粘贴').enabled, true);
+  assert.equal(byLabel.get('粘贴为纯文本').enabled, true);
+  byLabel.get('the').click();
+  byLabel.get('粘贴').click();
+  assert.deepEqual(actions.splice(0), ['spell:the', 'paste']);
+
+  // 4. AI view link + image + navigation menu and popup wiring
+  const popped = [];
+  const win = { isDestroyed: () => false };
+  const detach = attachContextMenu(wc, {
+    getWindow: () => win,
+    allowNavigation: true,
+    clipboardAdapter: clip,
+    shellAdapter: sh,
+    onReload: () => actions.push('custom-reload'),
+    menuAdapter: {
+      buildFromTemplate: (tpl) => ({
+        popup: (opts) => popped.push({ tpl, opts }),
+      }),
+    },
+  });
+  wc.emit(
+    'context-menu',
+    {},
+    {
+      mediaType: 'image',
+      hasImageContents: true,
+      x: 42,
+      y: 88,
+      linkURL: 'https://scholar.google.com/scholar?q=transformer',
+    }
+  );
+  assert.equal(popped.length, 1);
+  assert.equal(popped[0].opts.window, win);
+  const aiLabels = new Map(popped[0].tpl.filter((i) => i.label).map((i) => [i.label, i]));
+  aiLabels.get('复制图片').click();
+  aiLabels.get('在浏览器中打开链接').click();
+  aiLabels.get('复制链接地址').click();
+  aiLabels.get('后退').click();
+  aiLabels.get('重新加载页面').click();
+  assert.equal(aiLabels.get('前进').enabled, false);
+  assert.deepEqual(actions.splice(0), ['img:42,88', 'back', 'custom-reload']);
+  assert.deepEqual(openedLinks, ['https://scholar.google.com/scholar?q=transformer']);
+  assert.deepEqual(clipWritten, ['https://scholar.google.com/scholar?q=transformer']);
+
+  detach();
+  wc.emit('context-menu', {}, { selectionText: 'after detach' });
+  assert.equal(popped.length, 1);
+});

@@ -11,6 +11,7 @@ const {
   probeZoteroLocalApi,
 } = require('./zotero-service');
 const { protectMainWindow, mainWindowIpc, webLink } = require('./window-policy');
+const { attachContextMenu } = require('./context-menu');
 const { readNoteImage, requirePdf } = require('./local-files');
 const { StorageService } = require('./storage-service');
 const { commitSettings } = require('./settings');
@@ -657,6 +658,7 @@ function createMainWindow() {
   });
 
   protectMainWindow(mainWindow);
+  attachContextMenu(mainWindow.webContents, { getWindow: () => mainWindow });
   mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
 
   mainWindow.webContents.on('did-finish-load', () => {
