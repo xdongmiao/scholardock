@@ -263,7 +263,7 @@ async function runTests() {
   manager.navigate('new-chat');
   await manager._waitForViewReady('lab');
   assert.equal(manager.getCurrentUrl(), origin + '/custom-home');
-  assert.ok(manager._isUrlSuppressedForPaper(paper.id, 'lab', origin + '/thread/bound'));
+  assert.ok(manager.navigation.isSuppressed(paper.id, 'lab', origin + '/thread/bound'));
   manager.switchProvider('claude');
   await manager._waitForViewReady('claude');
   assert.deepEqual(

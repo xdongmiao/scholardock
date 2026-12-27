@@ -1,4 +1,4 @@
-import { getCanonicalPaperId, getPaperVariants } from './paper-variants.mjs';
+import { getCanonicalPaperId, getPaperVariants, indexPaperVariants } from './paper-variants.mjs';
 import { refreshSnapshot } from './annotation-store.mjs';
 
 export function setupLibrary({
@@ -281,16 +281,7 @@ export function setupLibrary({
       return;
     }
 
-    const allVariants = getAllPapersCombined().flatMap((item) => getPaperVariants(item));
-    const resolveAnnotationPaper = (ann) => {
-      if (ann.attachmentKey) {
-        return allVariants.find((v) => getCanonicalPaperId(v) === ann.canonicalPaperId && v.attachmentKey === ann.attachmentKey) || null;
-      }
-      if (String(ann.paperId || '').includes('::att:')) {
-        return allVariants.find((v) => v.id === ann.paperId) || null;
-      }
-      return allVariants.find((v) => v.id === ann.paperId && !String(v.id).includes('::att:')) || null;
-    };
+    const { resolveAnnotationPaper } = indexPaperVariants(getAllPapersCombined());
     for (const ann of list) {
       const card = document.createElement('article');
       card.className = 'annotation-global-card';
@@ -359,14 +350,13 @@ export function setupLibrary({
     state.localLibrary = libs.localLibrary;
     state.zoteroPing = libs.zoteroPing;
     state.bindings = libs.bindings;
-    const refreshedItems = getAllPapersCombined();
-    const refreshedVariants = refreshedItems.flatMap((item) => getPaperVariants(item));
+    const { byId } = indexPaperVariants(getAllPapersCombined());
     state.openPaperTabs = (state.openPaperTabs || []).map((tab) => {
-      const next = refreshedVariants.find((variant) => variant.id === tab.paper.id);
+      const next = byId.get(tab.paper.id);
       return next ? { ...tab, paper: { ...tab.paper, ...next } } : tab;
     });
     if (state.activePaper) {
-      const nextActive = refreshedVariants.find((variant) => variant.id === state.activePaper.id);
+      const nextActive = byId.get(state.activePaper.id);
       if (nextActive) state.activePaper = { ...state.activePaper, ...nextActive };
     }
     updateZoteroStatusBadge();

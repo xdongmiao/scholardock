@@ -65,3 +65,28 @@ test('Zotero aliases merge once and deleting the new id also hides the legacy en
   store.deleteAnnotation(remote.id);
   assert.deepEqual(store.mergeAnnotations([remote]), []);
 });
+
+test('single PDF attachments resolve by key without crossing library boundaries', async () => {
+  const { indexPaperVariants } = await import('../src/renderer/paper-variants.mjs');
+  const { resolveAnnotationPaper } = indexPaperVariants([1, 2].map(n => ({
+    id: 'zotero:' + n + ':K', attachments: [{ attachmentKey: 'A', exists: true, pdfPath: n + '.pdf' }],
+  })));
+  const source = { paperId: 'zotero:2:K', attachmentKey: 'A' };
+  assert.equal(resolveAnnotationPaper(source).pdfPath, '2.pdf');
+  assert.equal(resolveAnnotationPaper({ ...source, attachmentKey: 'deleted' }), null);
+});
+
+test('unrelated Local API annotations without numeric ids remain distinct', async () => {
+  const { overlayRecentItemsFromLocalApi } = require('../src/main/zotero-service');
+  const library = {
+    walWarning: 'stale', items: [{ id: 'zotero:1:P', libraryID: 1, attachments: [{ attachmentKey: 'A' }] }],
+    annotations: [{ id: 'zotero-ann:2:X', zoteroKey: 'X', legacyId: '' }],
+  };
+  const result = await overlayRecentItemsFromLocalApi(library, {
+    dataDir: __dirname, profileDataDir: __dirname,
+    fetchJson: async url => url.includes('itemType=annotation') ? ['X', 'Y'].map(key => ({
+      data: { key, parentItem: 'A', itemType: 'annotation' },
+    })) : [],
+  });
+  assert.deepEqual(result.annotations.map(x => x.id).sort(), ['zotero-ann:1:X', 'zotero-ann:1:Y', 'zotero-ann:2:X']);
+});

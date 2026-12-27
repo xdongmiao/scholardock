@@ -1,4 +1,4 @@
-import { getCanonicalPaperId, getPaperVariants } from './paper-variants.mjs';
+import { getCanonicalPaperId, indexPaperVariants } from './paper-variants.mjs';
 import { createAnnotationStore } from './annotation-store.mjs';
 
 export const ANNOTATION_COLORS = [
@@ -575,17 +575,10 @@ export function createAnnotationsController({
     el.readerAnnotationsPanel.appendChild(filterBar);
 
     const list = forPaper();
-    const allVariants = [
-      ...((state.localLibrary && state.localLibrary.items) || []),
-      ...((state.zoteroLibrary && state.zoteroLibrary.items) || []),
-    ].flatMap((item) => getPaperVariants(item));
-    const resolveAnnotationPaper = (ann) => {
-      if (ann.attachmentKey) {
-        return allVariants.find((v) => getCanonicalPaperId(v) === ann.canonicalPaperId && v.attachmentKey === ann.attachmentKey) || null;
-      }
-      if (String(ann.paperId || '').includes('::att:')) return allVariants.find((v) => v.id === ann.paperId) || null;
-      return allVariants.find((v) => v.id === ann.paperId && !String(v.id).includes('::att:')) || null;
-    };
+    const { resolveAnnotationPaper } = indexPaperVariants([
+      ...(state.localLibrary?.items || []),
+      ...(state.zoteroLibrary?.items || []),
+    ]);
     for (const ann of list) {
       const card = document.createElement('div');
       card.className = 'annotation-card';

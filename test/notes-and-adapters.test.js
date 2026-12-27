@@ -253,9 +253,10 @@ test('typing while another editor changes a just-appended note preserves both dr
   assert.equal(draft.dirty, false);
 });
 
-test('1.5.0 multi-PDF classification and canonical paper variants', () => {
+test('1.5.0 multi-PDF classification and canonical paper variants', async () => {
   const { classifyPdfAttachment } = require('../src/main/zotero-service');
-  const { getCanonicalPaperId, getPaperVariants, toCanonicalPaper } = require('../src/main/paper-variants');
+  const { getCanonicalPaperId, toCanonicalPaper } = require('../src/main/paper-variants');
+  const { getPaperVariants } = await import('../src/renderer/paper-variants.mjs');
   const orig = classifyPdfAttachment({ title: 'Original PDF', pdfPath: 'C:/Zotero/storage/AAA/paper.pdf', index: 0, totalCount: 2 });
   const zh = classifyPdfAttachment({ title: 'Chinese Translation PDF', pdfPath: 'C:/Zotero/storage/BBB/paper_zh_CN.pdf', index: 1, totalCount: 2 });
   assert.equal(orig.variant, 'orig');
