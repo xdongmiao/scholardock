@@ -27,7 +27,8 @@ class NavigationState {
         isTransitioning: false,
         pendingTargetUrl: '',
         transitionToken: 0,
-        activeLoad: null, // { token, targetUrl, paperId, epoch, provider, kind, retryCount }
+        cancelled: false,
+        activeLoad: null, // { token, targetUrl, paperId, epoch, provider, kind, retryCount, started }
         confirmedContextEpoch: 0,
         confirmedPaperId: null,
         boundSessionInvalid: false,
@@ -97,6 +98,7 @@ class NavigationState {
     const context = this.getContext();
     this.settle(provider);
     this.clearInvalid(st);
+    st.cancelled = false;
     st.isTransitioning = true;
     st.pendingTargetUrl = targetUrl || '';
     st.activeLoad = {
@@ -107,11 +109,27 @@ class NavigationState {
       provider,
       kind: meta.kind || 'manual',
       retryCount: Number(meta.retryCount || 0),
+      started: false,
     };
     st.readyPromise = new Promise((resolve) => {
       st.resolveReady = resolve;
     });
     return st.activeLoad;
+  }
+
+  markLoadStarted(provider, load) {
+    const st = this.get(provider);
+    if (load && st.activeLoad === load) {
+      load.started = true;
+      st.cancelled = false;
+    }
+  }
+
+  noteExternalLoadStart(provider) {
+    const st = this.get(provider);
+    if (!st.activeLoad) {
+      st.cancelled = false;
+    }
   }
 
   settle(provider, token) {
@@ -126,13 +144,17 @@ class NavigationState {
   }
 
   cancel(provider) {
-    this.get(provider).transitionToken++;
+    const st = this.get(provider);
+    st.transitionToken++;
+    st.cancelled = true;
     this.settle(provider);
   }
 
   complete(provider, load, url) {
     const st = this.get(provider);
+    if (!load && st.cancelled) return;
     if (!this.settle(provider, load?.token)) return;
+    st.cancelled = false;
     const { paperId, epoch } = this.getContext();
     if (load && load.epoch !== epoch) return;
 

@@ -24,6 +24,23 @@ const {
   classifyFrontMatterOwnership,
 } = require('./notes/identity');
 
+const RENAME_RETRYABLE_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const retryWaitBuffer = new Int32Array(new SharedArrayBuffer(4));
+
+function renameWithWin32Retry(staged, target) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(staged, target);
+      return;
+    } catch (err) {
+      if (process.platform !== 'win32' || attempt >= 3 || !RENAME_RETRYABLE_CODES.has(err && err.code)) {
+        throw err;
+      }
+      Atomics.wait(retryWaitBuffer, 0, 0, 15 * (attempt + 1));
+    }
+  }
+}
+
 function ensureDir(dirPath) {
   if (!fs.existsSync(dirPath)) {
     fs.mkdirSync(dirPath, { recursive: true });
@@ -86,8 +103,16 @@ class StorageService {
 
     const loadedCfg = this._readJson(this.configPath, {});
     delete loadedCfg.autoWatchClipboard;
-    if ('notesDir' in loadedCfg && !String(loadedCfg.notesDir || '').trim()) {
+    if (
+      'notesDir' in loadedCfg &&
+      (typeof loadedCfg.notesDir !== 'string' || !loadedCfg.notesDir.trim())
+    ) {
       delete loadedCfg.notesDir;
+    }
+    for (const dirField of ['zoteroDataDir', 'zoteroAttachmentBaseDir']) {
+      if (dirField in loadedCfg && typeof loadedCfg[dirField] !== 'string') {
+        delete loadedCfg[dirField];
+      }
     }
     this.config = { ...this.defaultConfig, ...loadedCfg };
     ensureDir(this.config.notesDir);
@@ -127,13 +152,17 @@ class StorageService {
   _writeJson(filePath, data) {
     ensureDir(path.dirname(filePath));
     const staged = filePath + '.' + crypto.randomUUID() + '.tmp';
+    let committed = false;
     try {
       fs.writeFileSync(staged, JSON.stringify(data, null, 2), { flag: 'wx', flush: true });
-      fs.renameSync(staged, filePath);
+      renameWithWin32Retry(staged, filePath);
+      committed = true;
     } finally {
-      try {
-        fs.unlinkSync(staged);
-      } catch {}
+      if (!committed) {
+        try {
+          fs.unlinkSync(staged);
+        } catch {}
+      }
     }
   }
 

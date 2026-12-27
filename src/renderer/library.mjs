@@ -239,9 +239,7 @@ export function setupLibrary({
       }
 
       card.addEventListener('click', () => {
-        const target =
-          variants.length > 1 ? variants.find((v) => v.pdfExists) || variants[0] || paper : paper;
-        selectAndOpenPaper(target);
+        selectAndOpenPaper(paper);
       });
       card.addEventListener('contextmenu', (e) => {
         e.preventDefault();

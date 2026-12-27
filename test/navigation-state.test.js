@@ -44,3 +44,23 @@ test('a bound redirect stays invalid until its exact thread loads', () => {
   assert.equal(state.confirmedPaperId, 'P');
   assert.equal(state.confirmedContextEpoch, 4);
 });
+
+test('a trailing stop event after cancel cannot confirm a stale page until a new load starts', () => {
+  const context = { paperId: 'A', epoch: 1 };
+  const nav = new NavigationState(
+    AI_PROVIDERS,
+    () => context,
+    () => null
+  );
+  nav.begin('gemini', thread, { kind: 'manual' });
+  context.paperId = 'B';
+  context.epoch = 2;
+  nav.cancel('gemini');
+  nav.complete('gemini', null, home);
+  assert.equal(nav.get('gemini').confirmedPaperId, null);
+
+  nav.noteExternalLoadStart('gemini');
+  nav.complete('gemini', null, home);
+  assert.equal(nav.get('gemini').confirmedPaperId, 'B');
+  assert.equal(nav.get('gemini').confirmedContextEpoch, 2);
+});

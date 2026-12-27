@@ -132,30 +132,31 @@ class AiWebViewManager {
 
   _cancelInFlightNavigation(provider, view) {
     const st = this.navigation.get(provider);
-    if (
-      view &&
-      !view.webContents.isDestroyed() &&
-      (st.isTransitioning || view.webContents.isLoading())
-    ) {
+    const shouldStop = Boolean(
+      view && !view.webContents.isDestroyed() && (st.isTransitioning || view.webContents.isLoading())
+    );
+    this.navigation.cancel(provider);
+    if (shouldStop) {
       try {
         view.webContents.stop();
       } catch (_) {}
     }
-    this.navigation.cancel(provider);
   }
 
   _loadUrlTracked(provider, view, targetUrl, metaContext = {}) {
     if (!view || view.webContents.isDestroyed()) return;
-    if (view.webContents.isLoading()) {
+    const wasLoading = view.webContents.isLoading();
+    const loadInfo = this.navigation.begin(provider, targetUrl, metaContext);
+    if (wasLoading) {
       try {
         view.webContents.stop();
       } catch (_) {}
     }
-    const loadInfo = this.navigation.begin(provider, targetUrl, metaContext);
     const wc = view.webContents;
     const start = async () => {
       const st = this.navigation.get(provider);
       if (wc.isDestroyed() || st.activeLoad !== loadInfo) return;
+      this.navigation.markLoadStarted(provider, loadInfo);
       try {
         if (this.proxyError) {
           st.failedUrl = targetUrl;
@@ -266,6 +267,9 @@ class AiWebViewManager {
 
     const handleViewEvent = (eventType, navigatedUrl = '') => {
       if (view.webContents.isDestroyed()) return;
+      if (eventType === 'did-start-loading') {
+        this.navigation.noteExternalLoadStart(provider);
+      }
       const currentUrl = navigatedUrl || view.webContents.getURL();
       st.url = currentUrl;
       st.title = view.webContents.getTitle();
@@ -381,9 +385,10 @@ class AiWebViewManager {
       'did-fail-load',
       async (_ev, errorCode, errorDescription, validatedURL, isMainFrame) => {
         if (!isMainFrame || errorCode === -3) return;
-        this.navigation.settle(provider);
-        if (String(validatedURL || '').startsWith('data:')) return;
+        if (st.activeLoad && !st.activeLoad.started) return;
         const token = st.transitionToken;
+        if (!this.navigation.settle(provider, token)) return;
+        if (String(validatedURL || '').startsWith('data:')) return;
         const targetUrl = validatedURL || meta.homeUrl;
         let resolvedProxy = 'SYSTEM';
         try {

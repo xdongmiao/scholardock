@@ -141,3 +141,32 @@ test('local PDF updates and removals are not published after failed commits', (t
   store.updateLocalItemMeta(item.id, { year: '2026' });
   assert.equal(reopen().getLocalLibrary().items[0].title, item.title);
 });
+
+test('resolvePaperVariant hydrates single-PDF attachment identity and config tolerates non-string paths', async (t) => {
+  const { resolvePaperVariant } = await import('../src/renderer/paper-variants.mjs');
+  const singleZh = resolvePaperVariant({
+    id: 'zotero:1:SINGLE',
+    title: 'Single Translated PDF',
+    pdfPath: 'zh.pdf',
+    pdfExists: true,
+    attachments: [
+      { attachmentKey: 'ATT_ZH', label: '中译版', variant: 'zh', pdfPath: 'zh.pdf', exists: true },
+    ],
+  });
+  assert.equal(singleZh.id, 'zotero:1:SINGLE');
+  assert.equal(singleZh.attachmentKey, 'ATT_ZH');
+  assert.equal(singleZh.attachmentVariant, 'zh');
+  assert.equal(singleZh.attachmentLabel, '中译版');
+
+  const reopen = fixture(t);
+  const initial = reopen();
+  fs.writeFileSync(
+    initial.configPath,
+    JSON.stringify({ notesDir: 12345, zoteroDataDir: ['invalid'], readingTheme: 'sage' })
+  );
+  const recovered = reopen();
+  assert.equal(typeof recovered.getConfig().notesDir, 'string');
+  assert.ok(recovered.getConfig().notesDir.length > 0);
+  assert.equal(recovered.getConfig().zoteroDataDir, '');
+  assert.equal(recovered.getConfig().readingTheme, 'sage');
+});

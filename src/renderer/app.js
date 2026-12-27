@@ -1,4 +1,4 @@
-import { getCanonicalPaperId } from './paper-variants.mjs';
+import { getCanonicalPaperId, resolvePaperVariant } from './paper-variants.mjs';
 import { createNotePreview } from './notes/preview.mjs';
 import { createNoteState } from './notes/state.mjs';
 import { createNoteSessions } from './notes/sessions.mjs';
@@ -297,7 +297,8 @@ function setViewMode(mode) {
   if (state.viewMode === 'reader') requestAnimationFrame(() => syncAiBounds());
 }
 
-function openPaperFromUi(paper) {
+function openPaperFromUi(rawPaper) {
+  const paper = resolvePaperVariant(rawPaper);
   if (!paper || !paper.id) return;
   const existing = state.openPaperTabs.find((tab) => tab.paper.id === paper.id);
   if (existing) existing.paper = { ...existing.paper, ...paper };
@@ -310,6 +311,7 @@ function openPaperFromUi(paper) {
 async function closePaperTab(paperId) {
   if (!state.openPaperTabs.some((tab) => tab.paper.id === paperId)) return;
   try {
+    await annotations.flushPendingSaves();
     await flushPendingProgress();
     const result = await notes.flushPaperNoteDraft(paperId);
     if (!result.ok) return;

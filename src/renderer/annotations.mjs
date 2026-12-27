@@ -1,4 +1,4 @@
-import { getCanonicalPaperId, indexPaperVariants } from './paper-variants.mjs';
+import { getCanonicalPaperId, indexPaperVariants, resolvePaperVariant } from './paper-variants.mjs';
 import { createAnnotationStore } from './annotation-store.mjs';
 
 export const ANNOTATION_COLORS = [
@@ -70,8 +70,16 @@ export function createAnnotationsController({
   let lastTrackedPaperId = null;
   let pendingCommentDraft = null;
   let commentSaveTimer = null;
-  const store = createAnnotationStore(state, api);
-  const failedComments = new Map();
+  const store = createAnnotationStore(state, api, {
+    onRecovered: (saved) => {
+      if (activeAnnotation?.id === saved.id) {
+        activeAnnotation = saved;
+        syncPopoverSwatchesAndStar(saved);
+        renderTags(saved.tags || []);
+      }
+      refreshViews();
+    },
+  });
 
   function run(action) {
     return store.track(action).catch((error) => {
@@ -96,15 +104,17 @@ export function createAnnotationsController({
 
   function forActiveVariant(paper = state.activePaper) {
     if (!paper) return [];
-    const canonicalPaperId = getCanonicalPaperId(paper);
+    const resolved = resolvePaperVariant(paper);
+    const canonicalPaperId = getCanonicalPaperId(resolved);
     return (state.annotations || []).filter((ann) => {
-      if (ann.attachmentKey && paper.attachmentKey) {
+      if (ann.attachmentKey && (resolved.attachmentKey || Array.isArray(resolved.attachments))) {
         return (
+          Boolean(resolved.attachmentKey) &&
           getCanonicalPaperId(ann.canonicalPaperId || ann.paperId) === canonicalPaperId &&
-          ann.attachmentKey === paper.attachmentKey
+          ann.attachmentKey === resolved.attachmentKey
         );
       }
-      return ann.paperId === paper.id;
+      return ann.paperId === resolved.id;
     });
   }
 
@@ -233,7 +243,7 @@ export function createAnnotationsController({
     const variantSuffix = annotation.attachmentLabel ? ` \u00b7 ${annotation.attachmentLabel}` : '';
     el.annPopoverPage.textContent = `页 ${annotation.page}${variantSuffix}`;
     syncPopoverSwatchesAndStar(annotation);
-    el.annCommentInput.value = failedComments.get(annotation.id)?.comment ?? annotation.comment ?? '';
+    el.annCommentInput.value = store.pendingDraft(annotation.id)?.comment ?? annotation.comment ?? '';
     renderTags(annotation.tags || []);
 
     const rect =
@@ -303,29 +313,17 @@ export function createAnnotationsController({
     return saveAnnotation(patch, target);
   }
 
-  async function persistComment(draft) {
-    try {
-      const saved = await saveAnnotation({ comment: draft.comment }, draft.snapshot);
-      failedComments.delete(draft.annotationId);
-      return saved;
-    } catch (error) {
-      failedComments.set(draft.annotationId, draft);
-      throw error;
-    }
-  }
-
   async function flushPendingCommentSave() {
     clearTimeout(commentSaveTimer);
     commentSaveTimer = null;
     const draft = pendingCommentDraft;
     pendingCommentDraft = null;
-    if (draft) return persistComment(draft);
+    if (draft) return saveAnnotation({ comment: draft.comment }, draft.snapshot);
   }
 
   async function flushPendingSaves() {
     await flushPendingCommentSave();
     await store.drain();
-    for (const draft of [...failedComments.values()]) await persistComment(draft);
   }
 
   async function removeAnnotation(id) {
@@ -339,7 +337,6 @@ export function createAnnotationsController({
       clearTimeout(commentSaveTimer);
       pendingCommentDraft = null;
     }
-    failedComments.delete(id);
     if (activeAnnotation?.id === id) await closePopover();
     refreshViews();
     return true;

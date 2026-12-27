@@ -1,6 +1,6 @@
 import { PDF_CMAP_URL, PDF_STANDARD_FONT_URL, pdfjsLib } from './pdfjs-init.mjs';
 import { createPdfViewerEngine } from './pdf-viewer-engine.mjs';
-import { getCanonicalPaperId, getPaperVariants } from './paper-variants.mjs';
+import { getCanonicalPaperId, getPaperVariants, resolvePaperVariant } from './paper-variants.mjs';
 import { setupReaderNavigation } from './reader-navigation.mjs';
 import { setupRegionCrop } from './region-crop.mjs';
 import { createReadingProgress } from './reading-progress.mjs';
@@ -186,7 +186,8 @@ export function setupReader({
     setReaderControlsEnabled(false);
   }
 
-  async function selectAndOpenPaper(paper) {
+  async function selectAndOpenPaper(rawPaper) {
+    const paper = resolvePaperVariant(rawPaper);
     if (!paper || !paper.id || state.isSwitchingNotesDir) return;
     if (!state.activePaper || state.activePaper.id !== paper.id) {
       clearNavigationPanels({ loadingText: paper.pdfExists ? '正在加载文献目录...' : '' });

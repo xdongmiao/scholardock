@@ -267,3 +267,66 @@ test('a failed comment persists on retry without another keystroke', async (t) =
   await ctl.flushPendingSaves();
   assert.equal(state.annotations[0].comment, 'unsaved text');
 });
+
+test('failed non-comment star and highlight writes remain retryable on flushPendingSaves', async (t) => {
+  let fail = true;
+  const { ctl, events, state } = await setup(t, {
+    upsertAnnotation: async (record) => {
+      if (fail) throw Error('disk full');
+      return record;
+    },
+  });
+  events.btnAnnStar();
+  await tick();
+  await assert.rejects(ctl.flushPendingSaves(), /disk full/);
+  assert.equal(Boolean(state.annotations[0].promoted), false);
+
+  fail = false;
+  await ctl.flushPendingSaves();
+  assert.equal(state.annotations[0].promoted, true);
+});
+
+test('single-PDF replacement attachment hides orphaned highlight rects on canvas', async (t) => {
+  const { ctl, state } = await setup(t);
+  const children = [];
+  const div = {
+    querySelector: () => null,
+    appendChild: (layer) => children.push(layer),
+  };
+  state.activePaper = {
+    id: 'zotero:1:REPLACED',
+    attachments: [{ attachmentKey: 'NEW_ATT', pdfPath: 'new.pdf', exists: true }],
+  };
+  state.annotations = [
+    {
+      id: 'ann:old',
+      paperId: 'zotero:1:REPLACED',
+      canonicalPaperId: 'zotero:1:REPLACED',
+      attachmentKey: 'OLD_ATT',
+      page: 1,
+      rects: [[10, 10, 40, 20]],
+      text: 'stale highlight',
+    },
+  ];
+  state.currentRenderState = {
+    pdfViewer: {
+      _pages: [
+        {
+          id: 1,
+          div,
+          viewport: { convertToViewportRectangle: (r) => r },
+        },
+      ],
+    },
+  };
+  global.document.createElement = () => ({
+    style: {},
+    dataset: {},
+    classList: { add() {}, toggle() {} },
+    replaceChildren() {},
+    appendChild() {},
+    addEventListener() {},
+  });
+  ctl.renderAll();
+  assert.equal(children.length, 0);
+});

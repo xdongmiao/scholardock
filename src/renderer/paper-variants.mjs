@@ -33,6 +33,16 @@ export function getPaperVariants(paper) {
   }));
 }
 
+export function resolvePaperVariant(paper) {
+  if (!paper || paper.attachmentKey) return paper;
+  const variants = getPaperVariants(paper);
+  if (variants.length <= 1) return variants[0] || paper;
+  if (String(paper.id || '').includes('::att:')) {
+    return variants.find((v) => v.id === paper.id) || variants[0] || paper;
+  }
+  return variants.find((v) => v.pdfExists) || variants[0] || paper;
+}
+
 // An attachment key is unique within the canonical paper, not across libraries.
 // Never redirect an orphaned annotation to a replacement PDF sharing its tab id.
 export function indexPaperVariants(papers) {

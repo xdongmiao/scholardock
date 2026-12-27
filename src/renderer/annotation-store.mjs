@@ -1,9 +1,11 @@
 // Apply a patch to the latest committed record, in input order for this id.
-// Only successful writes become visible or participate in a library refresh.
-export function createAnnotationStore(state, api) {
+// Only successful writes become visible or participate in a library refresh;
+// failed creates and updates remain retryable on drain() before tab/window close.
+export function createAnnotationStore(state, api, { onRecovered = null } = {}) {
   const tails = new Map();
   const pending = new Set();
   const deleting = new Set();
+  const failed = new Map();
 
   function track(work) {
     pending.add(work);
@@ -45,25 +47,59 @@ export function createAnnotationStore(state, api) {
   function update(id, patch) {
     if (deleting.has(id)) return Promise.resolve(null);
     return enqueue(id, async () => {
+      const priorFailure = failed.get(id);
+      if (priorFailure?.kind === 'create') {
+        const candidate = { ...priorFailure.record, ...patch, id };
+        try {
+          const saved = await api.upsertAnnotation(candidate);
+          failed.delete(id);
+          failed.delete(saved.id);
+          publish(saved.id, saved);
+          return saved;
+        } catch (error) {
+          if (!deleting.has(id)) failed.set(id, { kind: 'create', record: candidate });
+          throw error;
+        }
+      }
+      const mergedPatch =
+        priorFailure?.kind === 'update' ? { ...priorFailure.patch, ...patch } : { ...patch };
       const current = state.annotations.find((item) => item.id === id);
-      if (!current) return null;
-      const saved = await api.upsertAnnotation({ ...current, ...patch, id });
-      const latest = state.annotations.find((item) => item.id === id);
-      const fields = Object.fromEntries(Object.keys(patch).map((key) => [key, saved[key]]));
-      if (saved.updatedAt) fields.updatedAt = saved.updatedAt;
-      const record = latest?.source === 'zotero' ? { ...latest, ...fields } : saved;
-      publish(id, record, fields);
-      return record;
+      if (!current) {
+        failed.delete(id);
+        return null;
+      }
+      try {
+        const saved = await api.upsertAnnotation({ ...current, ...mergedPatch, id });
+        failed.delete(id);
+        const latest = state.annotations.find((item) => item.id === id);
+        const fields = Object.fromEntries(Object.keys(mergedPatch).map((key) => [key, saved[key]]));
+        if (saved.updatedAt) fields.updatedAt = saved.updatedAt;
+        const record = latest?.source === 'zotero' ? { ...latest, ...fields } : saved;
+        publish(id, record, fields);
+        return record;
+      } catch (error) {
+        if (!deleting.has(id)) failed.set(id, { kind: 'update', patch: mergedPatch });
+        throw error;
+      }
     });
   }
 
-  function create(record) {
-    return track(
-      api.upsertAnnotation(record).then((saved) => {
+  function create(record, retryKey = record.id || `create:${globalThis.crypto.randomUUID()}`) {
+    return enqueue(retryKey, async () => {
+      const priorFailure = failed.get(retryKey);
+      const payload =
+        priorFailure?.kind === 'create' ? { ...priorFailure.record, ...record } : { ...record };
+      try {
+        const saved = await api.upsertAnnotation(payload);
+        failed.delete(retryKey);
+        failed.delete(saved.id);
         publish(saved.id, saved);
         return saved;
-      })
-    );
+      } catch (error) {
+        if (!deleting.has(retryKey)) failed.set(retryKey, { kind: 'create', record: payload });
+        throw error;
+      }
+    });
   }
 
   function remove(id) {
@@ -72,6 +108,7 @@ export function createAnnotationStore(state, api) {
     return enqueue(id, async () => {
       try {
         await api.deleteAnnotation(id);
+        failed.delete(id);
         publish(id, null);
       } finally {
         deleting.delete(id);
@@ -79,11 +116,23 @@ export function createAnnotationStore(state, api) {
     });
   }
 
+  function pendingDraft(id) {
+    const entry = failed.get(id);
+    if (!entry) return null;
+    return entry.kind === 'create' ? entry.record : entry.patch;
+  }
+
   async function drain() {
+    while (pending.size) await Promise.all([...pending]);
+    for (const [id, entry] of [...failed.entries()]) {
+      const saved =
+        entry.kind === 'create' ? await create(entry.record, id) : await update(id, entry.patch);
+      if (saved) onRecovered?.(saved);
+    }
     while (pending.size) await Promise.all([...pending]);
   }
 
-  return { create, update, remove, track, drain };
+  return { create, update, remove, track, drain, pendingDraft };
 }
 
 // Keep only edits acknowledged while this particular snapshot was being read.
