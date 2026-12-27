@@ -229,11 +229,21 @@ function renderTopTabs() {
     const button = document.createElement('button');
     button.className = `top-tab reader-tab${state.activePaper?.id === tab.paper.id ? ' active' : ''}`;
     button.dataset.paperId = tab.paper.id;
-    const vSuffix = tab.paper.attachmentLabel && (tab.paper.attachments?.length || 0) > 1 ? ` \u00b7 ${tab.paper.attachmentLabel}` : '';
+    const hasMultiVariant = Boolean(tab.paper.attachmentLabel && (tab.paper.attachments?.length || 0) > 1);
+    const vSuffix = hasMultiVariant ? ` \u00b7 ${tab.paper.attachmentLabel}` : '';
     button.title = `${tab.paper.title}${vSuffix}`;
     const title = document.createElement('span');
     title.className = 'reader-tab-title';
-    title.textContent = `\ud83d\udcc4 ${tab.paper.title}${vSuffix}`;
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'reader-tab-name';
+    nameSpan.textContent = `\ud83d\udcc4 ${tab.paper.title}`;
+    title.appendChild(nameSpan);
+    if (hasMultiVariant) {
+      const badgeSpan = document.createElement('span');
+      badgeSpan.className = 'reader-tab-variant-pill';
+      badgeSpan.textContent = tab.paper.attachmentLabel;
+      title.appendChild(badgeSpan);
+    }
     const close = document.createElement('button');
     close.className = 'reader-tab-close';
     close.type = 'button';
@@ -245,7 +255,12 @@ function renderTopTabs() {
     });
     button.append(title, close);
     button.addEventListener('click', () => {
+      const alreadyReadyHere =
+        state.activePaper?.id === tab.paper.id &&
+        state.readyPdfPaperId === tab.paper.id &&
+        state.pdfViewerEngine?.activeTab?.paper?.id === tab.paper.id;
       setViewMode('reader');
+      if (alreadyReadyHere) return;
       reader.selectAndOpenPaper(tab.paper);
     });
     button.addEventListener('auxclick', (event) => {

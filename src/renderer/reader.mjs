@@ -198,8 +198,28 @@ export function setupReader({
     }
   }
 
-  function clearPdfViewer({ destroyAll = false } = {}) {
+  function clearNavigationPanels({ loadingText = '' } = {}) {
+    outlineNodeCache = [];
+    thumbnailNodeCache = [];
+    lastActiveOutlineNode = null;
+    lastActiveThumbnailNode = null;
+    if (el.readerOutlinePanel) {
+      el.readerOutlinePanel.replaceChildren();
+      if (loadingText) {
+        const placeholder = document.createElement('div');
+        placeholder.className = 'outline-empty';
+        placeholder.textContent = loadingText;
+        el.readerOutlinePanel.appendChild(placeholder);
+      }
+    }
+    if (el.readerThumbnailsPanel) {
+      el.readerThumbnailsPanel.replaceChildren();
+    }
+  }
+
+  function clearPdfViewer({ destroyAll = false, loadingText = '' } = {}) {
     renderPaperVariantsBar(null);
+    clearNavigationPanels({ loadingText });
     state.pdfRenderGen += 1;
     state.readyPdfPaperId = null;
 
@@ -236,6 +256,9 @@ export function setupReader({
 
   async function selectAndOpenPaper(paper) {
     if (!paper || !paper.id || state.isSwitchingNotesDir) return;
+    if (!state.activePaper || state.activePaper.id !== paper.id) {
+      clearNavigationPanels({ loadingText: paper.pdfExists ? '正在加载文献目录...' : '' });
+    }
     const explicitProgress = state.activePaper ? explicitProgressByPaper.get(state.activePaper.id) : null;
     if (explicitProgress && state.activePaper && state.readyPdfPaperId === state.activePaper.id) {
       pendingProgress = { paperId: state.activePaper.id, page: explicitProgress.page, scale: state.lastPersistedProgress.scale || state.scaleMode };
@@ -274,9 +297,13 @@ export function setupReader({
       boundSessionInvalid: isSameCanonicalPaper ? state.aiState.boundSessionInvalid : false,
       paperId: getCanonicalPaperId(paper),
     };
+    if (!isSameCanonicalPaper && state.readerNavView !== 'annotations' && el.outlineSearchInput) {
+      el.outlineSearchInput.value = '';
+    }
     renderPaperList();
     hideSelectionToolbar();
-    clearPdfViewer();
+    clearPdfViewer({ loadingText: paper.pdfExists ? '正在加载文献目录...' : '' });
+    window.__scholarDockAnnotations?.renderPanel();
 
     el.activePaperTitle.textContent = paper.attachmentLabel && (paper.attachments?.length || 0) > 1 ? `${paper.title} [${paper.attachmentLabel}]` : paper.title;
     renderPaperVariantsBar(paper);
@@ -329,6 +356,7 @@ export function setupReader({
 
       // 3. Load PDF if available
       if (!paper.pdfPath || !paper.pdfExists) {
+        clearNavigationPanels({ loadingText: '当前条目暂无本地 PDF 附件' });
         el.emptyGuide.classList.remove('hidden');
         el.contextStrip.classList.add('hidden');
         showToast(
@@ -386,7 +414,7 @@ export function setupReader({
       el.contextStrip.classList.remove('hidden');
       state.readyPdfPaperId = paper.id;
       setReaderControlsEnabled(true);
-      renderOutline();
+      void renderOutline(tab);
       window.__scholarDockAnnotations?.renderAll();
       window.__scholarDockAnnotations?.renderPanel();
       if (state.readerNavView === 'thumbnails') renderThumbnails(tab);
@@ -434,9 +462,25 @@ export function setupReader({
       return;
     }
 
+    let outlineStartedForTab = false;
     const tab = await pdfEngine.openLoaded(paper, pdfDoc, openReqId, {
       initialPage,
       scaleMode: state.scaleMode || 'page-width',
+      onPagesReady: (readyTab) => {
+        if (openReqId !== state.paperOpenSeq) return;
+        state.pdfDoc = readyTab.pdfDoc;
+        state.currentRenderState = readyTab;
+        state.totalPages = readyTab.pdfDoc.numPages;
+        state.currentPage = readyTab.savedPage;
+        state.numericScale = readyTab.pdfViewer.currentScale || state.numericScale;
+        el.pageTotalLabel.textContent = String(state.totalPages);
+        el.pageJumpInput.max = String(state.totalPages);
+        el.pageJumpInput.value = String(state.currentPage);
+        setReaderControlsEnabled(true);
+        outlineStartedForTab = true;
+        void renderOutline(readyTab);
+        if (state.readerNavView === 'thumbnails') renderThumbnails(readyTab);
+      },
     });
     if (openReqId !== state.paperOpenSeq) {
       await pdfEngine.destroyTab(paper.id);
@@ -455,17 +499,12 @@ export function setupReader({
     // Enable reader & AI send actions ONLY after title, PDF body, page count, and target paper match
     state.readyPdfPaperId = paper.id;
     setReaderControlsEnabled(true);
-    void renderOutline();
+    if (!outlineStartedForTab) {
+      void renderOutline(tab);
+      if (state.readerNavView === 'thumbnails') renderThumbnails(tab);
+    }
     window.__scholarDockAnnotations?.renderAll();
     window.__scholarDockAnnotations?.renderPanel();
-    if (state.readerNavView === 'thumbnails') renderThumbnails(tab);
-
-    if (state.currentPage > 1) {
-      scrollToPage(state.currentPage, false, { persist: false });
-    } else {
-      el.pdfScrollContainer.scrollTop = 0;
-    }
-    el.pdfScrollContainer.scrollLeft = 0;
   }
 
   function isRenderGenAlive(genState) {
@@ -566,11 +605,12 @@ export function setupReader({
     return output;
   }
 
-  async function renderOutline() {
-    const tab = state.currentRenderState;
-    const doc = state.pdfDoc;
-    if (!el.readerOutlinePanel || !doc || !tab) return;
+  async function renderOutline(targetTab = state.currentRenderState) {
+    const tab = targetTab;
+    const doc = tab?.pdfDoc;
+    if (!el.readerOutlinePanel || !doc || !tab || tab.destroyed) return;
     const outline = tab.outlineCache?.outline || await doc.getOutline().catch(() => null);
+    if (tab.destroyed || state.currentRenderState !== tab || state.pdfDoc !== doc) return;
     const items = Array.isArray(outline) && outline.length ? outline : [];
     if (!tab.outlineCache) tab.outlineCache = { outline: items, resolved: new Map() };
     else tab.outlineCache.outline = items;
@@ -636,6 +676,9 @@ export function setupReader({
       outlineNodeCache = [...list.querySelectorAll('.outline-item')];
       lastActiveOutlineNode = null;
       updateNavActivePage(state.currentPage);
+      if (state.readerNavView === 'outline' && el.outlineSearchInput?.value?.trim()) {
+        filterOutlineTree(el.outlineSearchInput.value);
+      }
 
       // Resolve destinations in small asynchronous batches after the tree is
       // visible. This keeps large outlines responsive and lets the first click
@@ -664,47 +707,48 @@ export function setupReader({
       return;
     }
 
-    const renderedPages = [...(tab.renderedPages || [])].sort((a, b) => a - b);
+    const total = Number(doc.numPages) || 1;
+    const step = total > 200 ? Math.max(25, Math.round(total / 16 / 10) * 10) : total > 40 ? 10 : 1;
+    const candidatePages = new Set([...(tab.renderedPages || []), 1]);
+    for (let p = 1; p <= total && candidatePages.size < 20; p += step) candidatePages.add(p);
+    if (total > 1) candidatePages.add(total);
+    const sortedCandidates = [...candidatePages].filter((p) => p >= 1 && p <= total).sort((a, b) => a - b);
     const fallbackEntries = [];
-    for (const pageNum of renderedPages.slice(0, 24)) {
+    for (const pageNum of sortedCandidates.slice(0, 20)) {
+      if (tab.destroyed || state.currentRenderState !== tab || state.pdfDoc !== doc) return;
       try {
         const page = await doc.getPage(pageNum);
         const content = await page.getTextContent();
-        const title = content.items.map((item) => String(item.str || '').trim()).filter(Boolean)
-          .join(' ').replace(/\s+/g, ' ').slice(0, 96);
-        if (title) fallbackEntries.push({ page: pageNum, title });
-      } catch (_) {}
-    }
-    if (fallbackEntries.length) {
-      const heading = document.createElement('div');
-      heading.className = 'outline-empty';
-      heading.textContent = '\u6682\u65e0\u5185\u5d4c\u76ee\u5f55\uff0c\u5df2\u6309\u5df2\u52a0\u8f7d\u9875\u9762\u63d0\u53d6\u6807\u9898';
-      el.readerOutlinePanel.appendChild(heading);
-      const switchToThumbs = document.createElement('button');
-      switchToThumbs.className = 'outline-switch-thumbnails';
-      switchToThumbs.type = 'button';
-      switchToThumbs.textContent = '\u5207\u6362\u7f29\u7565\u56fe\u6d4f\u89c8';
-      switchToThumbs.addEventListener('click', () => setReaderNavView('thumbnails'));
-      el.readerOutlinePanel.appendChild(switchToThumbs);
-      for (const entry of fallbackEntries) {
-        const button = document.createElement('button');
-        button.className = 'outline-item outline-fallback-item';
-        button.dataset.page = String(entry.page);
-        button.textContent = entry.title;
-        button.addEventListener('click', () => scrollToPage(entry.page, false, { persist: true }));
-        el.readerOutlinePanel.appendChild(button);
+        const snippet = content.items.map((item) => String(item.str || '').trim()).filter(Boolean)
+          .join(' ').replace(/\s+/g, ' ').slice(0, 64);
+        fallbackEntries.push({
+          page: pageNum,
+          title: snippet ? `P.${pageNum}  ${snippet}` : `第 ${pageNum} 页`,
+        });
+      } catch (_) {
+        fallbackEntries.push({ page: pageNum, title: `第 ${pageNum} 页` });
       }
-    } else {
-      const fallback = document.createElement('div');
-      fallback.className = 'outline-empty';
-      fallback.textContent = '\u76ee\u5f55\u6682\u65e0\u5339\u914d\u9879';
-      el.readerOutlinePanel.appendChild(fallback);
-      const switchToThumbs = document.createElement('button');
-      switchToThumbs.className = 'outline-switch-thumbnails';
-      switchToThumbs.type = 'button';
-      switchToThumbs.textContent = '\u5207\u6362\u7f29\u7565\u56fe\u6d4f\u89c8';
-      switchToThumbs.addEventListener('click', () => setReaderNavView('thumbnails'));
-      el.readerOutlinePanel.appendChild(switchToThumbs);
+    }
+    if (tab.destroyed || state.currentRenderState !== tab || state.pdfDoc !== doc) return;
+    el.readerOutlinePanel.replaceChildren();
+    const heading = document.createElement('div');
+    heading.className = 'outline-empty';
+    heading.textContent = '该 PDF 未内嵌章节书签，已生成快捷页码索引';
+    el.readerOutlinePanel.appendChild(heading);
+    const switchToThumbs = document.createElement('button');
+    switchToThumbs.className = 'outline-switch-thumbnails';
+    switchToThumbs.type = 'button';
+    switchToThumbs.textContent = '切换缩略图浏览';
+    switchToThumbs.addEventListener('click', () => setReaderNavView('thumbnails'));
+    el.readerOutlinePanel.appendChild(switchToThumbs);
+    for (const entry of fallbackEntries) {
+      const button = document.createElement('button');
+      button.className = 'outline-item outline-fallback-item';
+      button.dataset.page = String(entry.page);
+      button.textContent = entry.title;
+      button.title = entry.title;
+      button.addEventListener('click', () => scrollToPage(entry.page, false, { persist: true }));
+      el.readerOutlinePanel.appendChild(button);
     }
     outlineNodeCache = [...el.readerOutlinePanel.querySelectorAll('.outline-item')];
     lastActiveOutlineNode = null;
@@ -1153,8 +1197,17 @@ export function setupReader({
     await rerenderAllPdfPages();
   });
 
+  function resolveCurrentNumericScale() {
+    const live = Number(state.currentRenderState?.pdfViewer?.currentScale);
+    if (state.scaleMode === 'page-width' && Number.isFinite(live) && live > 0) return live;
+    const stored = Number(state.numericScale);
+    if (Number.isFinite(stored) && stored > 0) return stored;
+    return Number.isFinite(live) && live > 0 ? live : 1.0;
+  }
+
   el.btnZoomIn.addEventListener('click', async () => {
-    state.numericScale = Math.min(3.0, Math.round((state.numericScale + 0.2) * 100) / 100);
+    const base = resolveCurrentNumericScale();
+    state.numericScale = Math.min(3.0, Math.round((base + 0.2) * 100) / 100);
     state.scaleMode = String(state.numericScale);
     syncZoomSelectUi(state.scaleMode);
     persistReadingProgress({ scale: state.scaleMode });
@@ -1162,7 +1215,8 @@ export function setupReader({
   });
 
   el.btnZoomOut.addEventListener('click', async () => {
-    state.numericScale = Math.max(0.5, Math.round((state.numericScale - 0.2) * 100) / 100);
+    const base = resolveCurrentNumericScale();
+    state.numericScale = Math.max(0.5, Math.round((base - 0.2) * 100) / 100);
     state.scaleMode = String(state.numericScale);
     syncZoomSelectUi(state.scaleMode);
     persistReadingProgress({ scale: state.scaleMode });

@@ -312,7 +312,52 @@ async function main() {
   assert.equal(themeCheck.anims, 0);
   assert.equal(storage.getConfig().readingTheme, 'day');
 
-  fs.writeFileSync(report, JSON.stringify({ ok: true, passed: ['highlights', 'popover-note', 'annotation-sidebar', 'annotation-race-and-safety', 'segments-orphans-refresh-cap', 'eye-care-themes'] }));
+  // 1.7.1 regression: opening paper at savedPage > 1 never deadlocks on Page 1, zoom controls enable promptly, and switching papers never leaks previous outline
+  storage.bindings['local:WIDE171'] = { lastPage: 5, scale: 'page-width', sessions: {} };
+  const wide171 = {
+    id: 'local:WIDE171',
+    source: 'local',
+    key: 'WIDE171',
+    title: 'Saved Page Five Book',
+    pdfPath: pdfWide,
+    pdfExists: true,
+    attachments: [],
+  };
+  const tOpen5 = Date.now();
+  const navAndZoomCheck = await run(`(async () => {
+    const wide = ${JSON.stringify(wide171)};
+    const st = window.__scholarDockDebug.getState();
+    st.localLibrary.items.push(wide);
+    // Seed fake stale outline node before switching to prove synchronous frame-0 outline cleanup
+    const staleDiv = document.createElement('button');
+    staleDiv.className = 'outline-item';
+    staleDiv.textContent = 'STALE_PREVIOUS_BOOK_CHAPTER';
+    document.getElementById('reader-outline-panel').appendChild(staleDiv);
+
+    const openPromise = window.__scholarDockOpenPaperVariant(wide);
+    const staleClearedImmediately = !document.getElementById('reader-outline-panel').textContent.includes('STALE_PREVIOUS_BOOK_CHAPTER');
+    await openPromise;
+    const pageVal = document.getElementById('page-jump-input').value;
+    const totalVal = document.getElementById('page-total-label').textContent;
+    const zoomDisabled = document.getElementById('zoom-select').disabled;
+    const btnInDisabled = document.getElementById('btn-zoom-in').disabled;
+    const fallbackItems = [...document.querySelectorAll('#reader-outline-panel .outline-fallback-item')].map((n) => n.textContent.trim());
+    document.getElementById('btn-zoom-in').click();
+    await new Promise((r) => setTimeout(r, 80));
+    const zoomAfterClick = document.getElementById('zoom-select').value;
+    return { staleClearedImmediately, pageVal, totalVal, zoomDisabled, btnInDisabled, fallbackCount: fallbackItems.length, zoomAfterClick };
+  })()`);
+  const open5Elapsed = Date.now() - tOpen5;
+  assert.ok(open5Elapsed < 8000, `Expected savedPage=5 open < 8000ms, got ${open5Elapsed}ms`);
+  assert.equal(navAndZoomCheck.staleClearedImmediately, true);
+  assert.equal(navAndZoomCheck.pageVal, '5');
+  assert.equal(navAndZoomCheck.totalVal, '8');
+  assert.equal(navAndZoomCheck.zoomDisabled, false);
+  assert.equal(navAndZoomCheck.btnInDisabled, false);
+  assert.ok(navAndZoomCheck.fallbackCount >= 2);
+  assert.notEqual(navAndZoomCheck.zoomAfterClick, 'page-width');
+
+  fs.writeFileSync(report, JSON.stringify({ ok: true, passed: ['highlights', 'popover-note', 'annotation-sidebar', 'annotation-race-and-safety', 'segments-orphans-refresh-cap', 'eye-care-themes', 'saved-page-zoom-and-outline-isolation'] }));
   win.destroy();
   app.quit();
 }

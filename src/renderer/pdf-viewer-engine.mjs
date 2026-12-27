@@ -345,6 +345,7 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
       linkService,
       pdfViewer: null,
       ready: false,
+      initializing: true,
       destroyed: false,
       isActive: false,
       suspended: false,
@@ -460,6 +461,7 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
       if (isCurrent(tab)) onActivePage?.(tab.pdfViewer.currentPageNumber, tab);
     }, { signal: abortController.signal });
     eventBus._on('pagechanging', ({ pageNumber }) => {
+      if (tab.initializing) return;
       tab.savedPage = pageNumber;
       if (isCurrent(tab)) onActivePage?.(pageNumber, tab);
       markActivity(tab);
@@ -489,44 +491,85 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
     );
   }
 
-  async function openLoaded(paper, pdfDoc, openReqId, { initialPage = 1, scaleMode = 'page-width' } = {}) {
+  async function openLoaded(
+    paper,
+    pdfDoc,
+    openReqId,
+    { initialPage = 1, scaleMode = 'page-width', onPagesReady = null } = {}
+  ) {
     const existing = tabs.get(paper.id);
     if (existing && existing.pdfPath === paper.pdfPath && existing.ready && !existing.destroyed) {
       existing.paper = { ...paper };
       existing.savedPage = Math.min(existing.pdfDoc.numPages, Math.max(1, Number(existing.savedPage) || initialPage));
       existing.scaleMode = existing.savedScaleMode || scaleMode;
       activate(existing, { countCacheHit: true });
+      onPagesReady?.(existing);
       return existing;
     }
     if (existing) await destroyTab(paper.id);
+    const targetPage = Math.min(pdfDoc.numPages, Math.max(1, Number(initialPage) || 1));
     const tab = makeTab(paper, pdfDoc, openReqId, scaleMode);
+    tab.savedPage = targetPage;
     tabs.set(paper.id, tab);
     activate(tab);
     await tab.pagesInit.promise;
-    tab.savedPage = Math.min(pdfDoc.numPages, Math.max(1, Number(initialPage) || 1));
+    if (tab.destroyed) return tab;
+
+    tab.savedPage = targetPage;
     tab.savedScaleMode = scaleMode || 'page-width';
     tab.scaleMode = tab.savedScaleMode;
     if (tab.pdfViewer.currentScaleValue !== tab.savedScaleMode) {
       tab.pdfViewer.currentScaleValue = tab.savedScaleMode;
     }
-    tab.pdfViewer._setCurrentPageNumber(tab.savedPage, false);
+
     let targetScrollTop = 0;
-    if (tab.savedPage > 1) {
-      const slot = tab.pdfViewer.getPageView(tab.savedPage - 1)?.div;
+    if (targetPage > 1) {
+      const slot = tab.pdfViewer.getPageView(targetPage - 1)?.div;
       if (slot) targetScrollTop = Math.max(0, slot.offsetTop - 16);
+      for (const pv of tab.pdfViewer._pages || []) {
+        if (
+          pv &&
+          pv.id !== targetPage &&
+          (pv.renderingState === RenderingStates.RUNNING || pv.renderingState === RenderingStates.PAUSED)
+        ) {
+          resetPageView(tab, pv);
+        }
+      }
     }
-    tab.pdfViewer.update();
+
+    // Position scroll container BEFORE releasing initializing or calling update()
+    // so PDFViewer never sees scrollTop=0 and overwrites savedPage back to 1.
+    tab.programmaticScrollUntil = performance.now() + 260;
+    tab.fastScrolling = false;
     el.pdfScrollContainer.scrollTop = targetScrollTop;
-    await waitUntilPageRendered(tab, tab.savedPage);
-    // PDFPageView dispatches pagerendered before its asynchronous text layer
-    // finishes. Wait for that layer once on initial open so callers can safely
-    // enable selection and the standalone packaging smoke test can inspect it.
-    await waitForEvent(
-      tab.eventBus,
-      'textlayerrendered',
-      (event) => Number(event.pageNumber) === Number(tab.savedPage),
-      10000
-    );
+    el.pdfScrollContainer.scrollLeft = 0;
+    tab.lastScrollTop = el.pdfScrollContainer.scrollTop;
+    tab.savedScrollTop = el.pdfScrollContainer.scrollTop;
+    tab.savedPage = targetPage;
+    tab.pdfViewer._setCurrentPageNumber(targetPage, false);
+    tab.initializing = false;
+
+    const targetView = tab.pdfViewer.getPageView(targetPage - 1);
+    const hasRenderedTextLayer = () => {
+      const tl = targetView?.div?.querySelector('.textLayer');
+      return Boolean(tl && (tl.childNodes.length > 0 || targetView?.textLayer?.renderingDone));
+    };
+    const textLayerWait = hasRenderedTextLayer()
+      ? Promise.resolve(true)
+      : waitForEvent(
+          tab.eventBus,
+          'textlayerrendered',
+          (event) => Number(event.pageNumber) === Number(targetPage),
+          2500
+        );
+
+    tab.pdfViewer.update();
+    onPagesReady?.(tab);
+
+    await waitUntilPageRendered(tab, targetPage);
+    if (!hasRenderedTextLayer()) {
+      await textLayerWait;
+    }
     decoratePages(tab);
     tab.ready = true;
     tab.cold = false;

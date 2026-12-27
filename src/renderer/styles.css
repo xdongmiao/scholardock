@@ -398,9 +398,28 @@ body {
   max-width: 260px;
 }
 .reader-tab-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 226px;
+}
+.reader-tab-name {
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 210px;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.reader-tab-variant-pill {
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border: 1px solid var(--accent-border);
 }
 .reader-tab-close {
   border: 0;
