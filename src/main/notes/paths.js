@@ -254,6 +254,7 @@ class NotePaths {
    * so unrelated files sharing a suffix (`OtherTopic_UNIQUE01.md`) are NEVER falsely claimed.
    */
   migrateLegacyZoteroBindings(zoteroItems = []) {
+    const bindings = { ...this.bindings };
     const byKey = new Map();
     for (const item of zoteroItems) {
       if (!item || item.source !== 'zotero' || !item.key) continue;
@@ -273,7 +274,7 @@ class NotePaths {
     };
 
     // Pass 1: Migrate explicit `zotero:<KEY>` legacy binding records
-    for (const bindingKey of Object.keys(this.bindings)) {
+    for (const bindingKey of Object.keys(bindings)) {
       const m = bindingKey.match(/^zotero:([^:]+)$/);
       if (!m) continue;
       const itemKey = m[1];
@@ -284,8 +285,8 @@ class NotePaths {
       const targetId = matchedItem.id;
       if (!targetId || targetId === bindingKey) continue;
 
-      const legacyBinding = this.bindings[bindingKey] || {};
-      const existingTarget = this.bindings[targetId] || {};
+      const legacyBinding = bindings[bindingKey] || {};
+      const existingTarget = bindings[targetId] || {};
 
       // Carry over non-file metadata (sessions, lastPage, scale), but ONLY carry over `noteFile` / `noteFilesByDir`
       // after verifying the file does not have a conflicting or indeterminate front-matter identity!
@@ -344,8 +345,8 @@ class NotePaths {
         }
       }
 
-      this.bindings[targetId] = merged;
-      delete this.bindings[bindingKey];
+      bindings[targetId] = merged;
+      delete bindings[bindingKey];
       changed = true;
     }
 
@@ -359,7 +360,7 @@ class NotePaths {
         if (!rawKey || !idx.unscopedByLowerKey.has(rawKey.toLowerCase())) continue;
 
         const item = matches[0];
-        const b = this.bindings[item.id];
+        const b = bindings[item.id];
         const mapped = b && b.noteFilesByDir && b.noteFilesByDir[activeDirKey];
         const mappedBase = mapped ? path.basename(mapped) : '';
         if (mappedBase && idx.filesByLower.has(mappedBase.toLowerCase())) continue;
@@ -371,8 +372,8 @@ class NotePaths {
         });
         if (verifiedLegacyPath) {
           const baseName = path.basename(verifiedLegacyPath);
-          const prev = this.getBinding(item.id);
-          this.bindings[item.id] = {
+          const prev = bindings[item.id] || this.getBinding(item.id);
+          bindings[item.id] = {
             ...prev,
             unambiguousLegacyKey: true,
             noteFile: baseName,
@@ -387,7 +388,7 @@ class NotePaths {
     }
 
     if (changed) {
-      this.store.persistBindings();
+      this.store.persistBindings(bindings);
     }
     return changed;
   }

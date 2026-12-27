@@ -33,7 +33,6 @@ const state = {
 
   // Monotonic request / generation tokens to isolate overlapping async opens & renders
   paperOpenSeq: 0,
-  pdfRenderGen: 0,
   activeLoadingTask: null,
   readyPdfPaperId: null,
   currentRenderState: null,
@@ -43,17 +42,6 @@ const state = {
   currentPage: 1,
   scaleMode: 'page-width', // 'page-width' or number string
   numericScale: 1.25,
-  pageObserver: null,
-  activePageObserver: null,
-
-  // Track last persisted reading progress separately from current UI state
-  lastPersistedProgress: {
-    paperId: null,
-    page: null,
-    scale: null,
-  },
-  pendingProgressPromise: Promise.resolve(),
-
   // User's preferred side-pane widths (preserved across temporary small-window clamping)
   desiredLeftWidth: 280,
   desiredRightWidth: 480,
@@ -216,10 +204,13 @@ function showToast(msg, durationMs = 2800) {
 
 const ui = { state, api, el, showToast };
 const renderNotePreview = createNotePreview({ ...ui, scrollToPage: (...args) => reader.scrollToPage(...args) });
-const notes = createNoteSessions({ ...ui, renderNotePreview });
+const notes = createNoteSessions({
+  ...ui, renderNotePreview,
+  flushProgress: () => reader.flushPendingProgress(),
+  flushAnnotations: () => annotations.flushPendingSaves(),
+});
 const { flushAllDirtyNoteDrafts } = notes;
 const dispatchScreenshotForPaper = setupScreenshots({ ...ui, notes });
-let annotations;
 function renderTopTabs() {
   if (!el.readerTabsList) return;
   el.tabWorkspace.textContent = `📁 ${el.paperListTitle?.textContent || '工作空间'}`;
@@ -300,12 +291,19 @@ function openPaperFromUi(paper) {
 }
 
 async function closePaperTab(paperId) {
-  const index = state.openPaperTabs.findIndex((tab) => tab.paper.id === paperId);
-  if (index < 0) return;
-  await flushPendingProgress();
-  await notes.flushPaperNoteDraft(paperId);
+  if (!state.openPaperTabs.some(tab => tab.paper.id === paperId)) return;
+  try {
+    await flushPendingProgress();
+    const result = await notes.flushPaperNoteDraft(paperId);
+    if (!result.ok) return;
+  } catch (error) {
+    showToast('保存失败，已保留标签页。' + error.message);
+    return;
+  }
   const wasActive = state.activePaper?.id === paperId;
   await reader.closePaperTab(paperId);
+  const index = state.openPaperTabs.findIndex(tab => tab.paper.id === paperId);
+  if (index < 0) return;
   state.openPaperTabs.splice(index, 1);
   if (!wasActive) {
     renderTopTabs();
@@ -341,19 +339,24 @@ el.readerTabsList.addEventListener('wheel', (event) => {
   }
 }, { passive: false });
 
-window.__scholarDockRenderTopTabs = renderTopTabs;
-window.__scholarDockOpenPaperVariant = openPaperFromUi;
-window.__scholarDockSetViewMode = setViewMode;
-const library = setupLibrary({ ...ui, selectAndOpenPaper: openPaperFromUi });
+const navigation = {
+  selectAndOpenPaper: openPaperFromUi,
+  scrollToPage: (...args) => reader.scrollToPage(...args),
+};
+const annotations = createAnnotationsController({
+  ...ui, ...navigation, notes, renderPaperList: () => library.renderPaperList(),
+});
+const library = setupLibrary({ ...ui, ...navigation, annotations, renderTopTabs });
 const { renderCollections, renderPaperList, updateZoteroStatusBadge, refreshLibrary } = library;
-window.__scholarDockRenderPaperList = renderPaperList;
 const { updateSessionBindUi, updateProviderTabsUi } = setupAiPanel({
   ...ui, renderPaperList, syncAiSendControlsEnabled: () => reader.syncAiSendControlsEnabled(),
 });
-const reader = setupReader({ ...ui, notes, dispatchScreenshotForPaper, renderPaperList, updateSessionBindUi });
-annotations = createAnnotationsController({ ...ui, notes, scrollToPage: (...args) => reader.scrollToPage(...args), selectAndOpenPaper: openPaperFromUi });
-state.annotationsController = annotations;
-window.__scholarDockAnnotations = annotations;
+const reader = setupReader({
+  ...ui, notes, annotations, dispatchScreenshotForPaper, renderPaperList, updateSessionBindUi,
+  openPaperFromUi, setViewMode, renderTopTabs,
+  clampLayout: () => clampLayoutToWindow(),
+  syncAiBounds: () => syncAiBounds(),
+});
 const { selectAndOpenPaper, scrollToPage, flushPendingProgress, setCropMode, syncAiSendControlsEnabled, isNoteOperationReadyForActivePaper } = reader;
 const { setupSplitters, syncAiBounds, applySavedLayout, clampLayoutToWindow } = setupLayout({
   ...ui,
@@ -361,10 +364,7 @@ const { setupSplitters, syncAiBounds, applySavedLayout, clampLayoutToWindow } = 
   rerenderAllPdfPages: reader.rerenderAllPdfPages,
   toggleReaderNav: reader.toggleReaderNav,
 });
-window.__scholarDockClampLayout = clampLayoutToWindow;
-window.__scholarDockSyncAiBounds = syncAiBounds;
 const theme = setupTheme(ui);
-window.__scholarDockTheme = theme;
 setupSettings({ ...ui, notes, syncAiBounds, syncAiSendControlsEnabled, setCropMode, refreshLibrary, theme });
 
 // ==================== NOTES DRAWER & BIDIRECTIONAL PAGE LINKS ====================
@@ -421,25 +421,35 @@ async function initApp() {
   renderTopTabs();
   syncAiBounds();
 
+  if (boot.diagnostics) installTestHooks();
   window.__scholarDockReady = true;
 }
 
-// Expose read-only diagnostic & test trigger helpers on window for automated Electron integration tests
-window.__scholarDockDebug = {
-  getState: () => state,
-  selectAndOpenPaper,
-  dispatchScreenshotForPaper,
-  flushAllDirtyNoteDrafts,
-  scrollToPage,
-  closePaperTab,
-  refreshLibrary,
-  setViewMode,
-  setReadingTheme: theme.setTheme,
-  setPdfNightPaper: theme.setPdfNightPaper,
-  getOpenPaperTabs: () => state.openPaperTabs,
-  getPdfRenderStats: () => {
-    return reader.getPdfRenderStats();
-  },
-};
+// Only harnesses using an injected storage instance need access to the live state.
+function installTestHooks() {
+  window.__scholarDockAnnotations = annotations;
+  window.__scholarDockRenderPaperList = renderPaperList;
+  window.__scholarDockOpenPaperVariant = openPaperFromUi;
+  window.__scholarDockTheme = theme;
+  window.__scholarDockDebug = {
+    getState: () => state,
+    selectAndOpenPaper,
+    dispatchScreenshotForPaper,
+    flushAllDirtyNoteDrafts,
+    scrollToPage,
+    closePaperTab,
+    refreshLibrary,
+    setViewMode,
+    setReadingTheme: theme.setTheme,
+    setPdfNightPaper: theme.setPdfNightPaper,
+    getOpenPaperTabs: () => state.openPaperTabs,
+    getPdfRenderStats: () => {
+      return reader.getPdfRenderStats();
+    },
+  };
+}
 
-initApp();
+initApp().catch(error => {
+  console.error(error);
+  showToast('启动失败。' + error.message, 15000);
+});

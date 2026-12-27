@@ -357,8 +357,6 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
       scaleMode: initialScaleMode || 'page-width',
       outlineCache: null,
       previewCache: new Map(),
-      previewOrder: [],
-      thumbnailRefs: new Map(),
       stats: {
         liveCanvases: 0,
         renderedPages: 0,
@@ -631,6 +629,8 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
     detachPdfViewerScroll(tab);
     if (tab.idleTimer) clearTimeout(tab.idleTimer);
     if (tab.fastScrollTimer) clearTimeout(tab.fastScrollTimer);
+    tab.thumbnailObserver?.disconnect();
+    tab.thumbnailQueue = [];
     tab.outlineAbortController.abort();
     tab.abortController.abort();
     try { tab.pdfViewer.setDocument(null); } catch (_) {}

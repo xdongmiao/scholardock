@@ -140,6 +140,7 @@ function registerIpcHandlers(deps = {}) {
             contextReady: false,
           };
     return {
+      diagnostics: Boolean(deps.getStorage),
       config: curStore.getConfig(),
       ...libs,
       aiState,
@@ -477,6 +478,7 @@ function registerIpcHandlers(deps = {}) {
     return curAi.pasteTextToAi(prompt, {
       expectedPaperId: getCanonicalPaperId(payload.paperId || payload.paper),
       expectedProvider: payload.expectedProvider,
+      expectedEpoch: payload.expectedEpoch,
     });
   });
 
@@ -670,7 +672,13 @@ function createMainWindow() {
 
 if (!process.env.SCHOLARDOCK_SKIP_AUTO_BOOT) {
   app.whenReady().then(() => {
-    createServices();
+    try {
+      createServices();
+    } catch (error) {
+      dialog.showErrorBox('ScholarDock 无法加载本地数据', error.message);
+      app.quit();
+      return;
+    }
     registerIpcHandlers();
     createMainWindow();
 

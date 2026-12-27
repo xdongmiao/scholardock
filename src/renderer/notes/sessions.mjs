@@ -13,7 +13,9 @@ function canAdvanceAfterAppend(baseVersion, result) {
   );
 }
 
-export function createNoteSessions({ state, api, el, showToast, renderNotePreview }) {
+export function createNoteSessions({
+  state, api, el, showToast, renderNotePreview, flushProgress, flushAnnotations,
+}) {
   const status = createNoteStatus(state, el);
   const { updateNoteSaveStatusUi } = status;
 
@@ -271,6 +273,7 @@ export function createNoteSessions({ state, api, el, showToast, renderNotePrevie
     initialContent,
     initialDiskVersion = ''
   ) {
+    paperId = getCanonicalPaperId(paperId);
     const queued = state.pendingReconcileBlocks.get(paperId);
     if (!queued || queued.length === 0) {
       return {
@@ -345,7 +348,7 @@ export function createNoteSessions({ state, api, el, showToast, renderNotePrevie
       return;
     }
 
-    const originPaperId = originPaper.id;
+    const originPaperId = getCanonicalPaperId(originPaper);
     const block = String(noteRes.appendedBlock || '').trim();
     const writtenNotePath = noteRes.notePath || originNotePath || '';
     const writtenNotesDir =
@@ -383,7 +386,7 @@ export function createNoteSessions({ state, api, el, showToast, renderNotePrevie
         draft.editRev += 1;
         draft.dirty = true;
       }
-      if (state.activePaper?.id === originPaperId && state.notePath === draft.notePath) {
+      if (getCanonicalPaperId(state.activePaper) === originPaperId && state.notePath === draft.notePath) {
         el.noteEditor.value = draft.content;
         if (state.notePreviewMode) renderNotePreview();
         updateNoteSaveStatusUi(draft);
@@ -422,7 +425,7 @@ export function createNoteSessions({ state, api, el, showToast, renderNotePrevie
       return;
     }
 
-    const isSamePaperSelected = Boolean(state.activePaper && state.activePaper.id === originPaperId);
+    const isSamePaperSelected = getCanonicalPaperId(state.activePaper) === originPaperId;
 
     // Guard 2: User is viewing a DIFFERENT paper in the same directory
     if (!isSamePaperSelected) {
@@ -586,12 +589,11 @@ export function createNoteSessions({ state, api, el, showToast, renderNotePrevie
   // Flush all dirty notes, in-flight appends, & pending progress before window close!
   api.onFlushBeforeClose(async () => {
     try {
+      // An annotation may itself enqueue a Markdown append. Drain producers first.
+      await flushAnnotations?.();
       await waitForPendingNoteMutations();
-      const [noteRes] = await Promise.all([
-        flushAllDirtyNoteDrafts(),
-        state.pendingProgressPromise.catch(() => {}),
-        state.annotationsController?.flushPendingSaves?.() || Promise.resolve(),
-      ]);
+      const noteRes = await flushAllDirtyNoteDrafts();
+      await flushProgress?.();
       api.notifyCloseFlushDone(noteRes);
     } catch (err) {
       api.notifyCloseFlushDone({ ok: false, error: err.message || String(err) });
@@ -614,15 +616,11 @@ export function createNoteSessions({ state, api, el, showToast, renderNotePrevie
     );
     state.notePath = note.notePath;
 
-    let resolvedContent = hasUnsavedErrorDraft
-      ? existingDraft.content
-      : keepConflictSession
-        ? note.content
-        : note.content;
+    let resolvedContent = hasUnsavedErrorDraft ? existingDraft.content : note.content;
     const initialBaseVer = hasUnsavedErrorDraft
       ? existingDraft.baseDiskVersion || note.conflictCopyVersion || note.diskVersion || ''
       : keepConflictSession
-        ? note.conflictCopyVersion || existingDraft.conflictCopyVersion || note.diskVersion || ''
+        ? note.conflictCopyVersion || existingDraft?.conflictCopyVersion || note.diskVersion || ''
         : note.diskVersion || '';
     const drained = drainQueuedBlocksForNotePath(
       paper.id,
@@ -677,7 +675,7 @@ export function createNoteSessions({ state, api, el, showToast, renderNotePrevie
 
   function restoreAfterSettings(snap) {
     const activeDirNorm = normalizePathForCompare(state.config.notesDir || '');
-    const activePaperId = state.activePaper && state.activePaper.id;
+    const activePaperId = getCanonicalPaperId(state.activePaper);
 
     // 1. Reconcile any queued blocks for background drafts belonging to the active directory
     for (const queuedPaperId of [...state.pendingReconcileBlocks.keys()]) {

@@ -60,7 +60,7 @@ class PasteService {
     const context = {
       expectedPaperId: options.expectedPaperId || manager.currentPaperId,
       expectedProvider: provider,
-      expectedEpoch: manager.paperContextEpoch,
+      expectedEpoch: options.expectedEpoch ?? manager.paperContextEpoch,
     };
     const run = this.tail.then(() => this.deliver(kind, payload, context));
     this.tail = run.catch(() => {});

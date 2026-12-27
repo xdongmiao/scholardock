@@ -1,5 +1,9 @@
 import { getCanonicalPaperId, getPaperVariants } from './paper-variants.mjs';
-export function setupLibrary({ state, api, el, showToast, selectAndOpenPaper }) {
+import { refreshSnapshot } from './annotation-store.mjs';
+
+export function setupLibrary({
+  state, api, el, showToast, selectAndOpenPaper, annotations, scrollToPage, renderTopTabs,
+}) {
   function getAllPapersCombined() {
     const zItems = (state.zoteroLibrary && state.zoteroLibrary.items) || [];
     const lItems = (state.localLibrary && state.localLibrary.items) || [];
@@ -92,7 +96,7 @@ export function setupLibrary({ state, api, el, showToast, selectAndOpenPaper }) 
         el.paperListTitle.textContent = entry.label.replace(/^[^\s]+\s/, '');
         renderCollections();
         renderPaperList();
-        window.__scholarDockRenderTopTabs?.();
+        renderTopTabs?.();
       });
       el.collectionTree.appendChild(li);
     }
@@ -287,11 +291,6 @@ export function setupLibrary({ state, api, el, showToast, selectAndOpenPaper }) 
       }
       return allVariants.find((v) => v.id === ann.paperId && !String(v.id).includes('::att:')) || null;
     };
-    const recordAnnotationDelete = (id) => {
-      state.annotationMutationSeq = (state.annotationMutationSeq || 0) + 1;
-      state.annotationMutationLog = state.annotationMutationLog || [];
-      state.annotationMutationLog.push({ seq: state.annotationMutationSeq, operation: 'delete', annotationId: id, record: null });
-    };
     for (const ann of list) {
       const card = document.createElement('article');
       card.className = 'annotation-global-card';
@@ -333,9 +332,7 @@ export function setupLibrary({ state, api, el, showToast, selectAndOpenPaper }) 
           return;
         }
         await selectAndOpenPaper(paper);
-        setTimeout(() => {
-          window.__scholarDockDebug?.scrollToPage(ann.page, false, { persist: false });
-        }, 90);
+        if (state.activePaper?.id === paper.id) scrollToPage(ann.page, false, { persist: false });
       });
 
       foot.append(tagsWrap, jump);
@@ -346,10 +343,7 @@ export function setupLibrary({ state, api, el, showToast, selectAndOpenPaper }) 
         cleanup.textContent = '\u6e05\u7406';
         cleanup.addEventListener('click', async (event) => {
           event.stopPropagation();
-          await api.deleteAnnotation(ann.id);
-          recordAnnotationDelete(ann.id);
-          state.annotations = (state.annotations || []).filter((item) => item.id !== ann.id);
-          renderPaperList();
+          await annotations.removeAnnotation(ann.id);
         });
         foot.appendChild(cleanup);
       }
@@ -359,24 +353,12 @@ export function setupLibrary({ state, api, el, showToast, selectAndOpenPaper }) 
     }
   }
   async function refreshLibrary() {
-    const refreshSeq = ++state.libraryRefreshSeq;
-    const libs = await api.refreshLibrary();
-    if (refreshSeq !== state.libraryRefreshSeq) return;
+    const libs = await refreshSnapshot(state, api);
+    if (!libs) return;
     state.zoteroLibrary = libs.zoteroLibrary;
     state.localLibrary = libs.localLibrary;
     state.zoteroPing = libs.zoteroPing;
     state.bindings = libs.bindings;
-    let refreshedAnnotations = [...(libs.annotations || state.annotations || [])];
-    for (const mutation of state.annotationMutationLog || []) {
-      if (mutation.operation === 'delete') {
-        refreshedAnnotations = refreshedAnnotations.filter((ann) => ann.id !== mutation.annotationId);
-      } else if (mutation.operation === 'upsert' && mutation.record) {
-        const index = refreshedAnnotations.findIndex((ann) => ann.id === mutation.annotationId);
-        if (index >= 0) refreshedAnnotations[index] = { ...refreshedAnnotations[index], ...mutation.record };
-        else refreshedAnnotations.push({ ...mutation.record });
-      }
-    }
-    state.annotations = refreshedAnnotations;
     const refreshedItems = getAllPapersCombined();
     const refreshedVariants = refreshedItems.flatMap((item) => getPaperVariants(item));
     state.openPaperTabs = (state.openPaperTabs || []).map((tab) => {
@@ -390,8 +372,8 @@ export function setupLibrary({ state, api, el, showToast, selectAndOpenPaper }) 
     updateZoteroStatusBadge();
     renderCollections();
     renderPaperList();
-    window.__scholarDockAnnotations?.renderAll();
-    if (state.readerNavView === 'annotations') window.__scholarDockAnnotations?.renderPanel();
+    annotations?.renderAll();
+    if (state.readerNavView === 'annotations') annotations?.renderPanel();
   }
 
   // ==================== IMPORT, SEARCH & DRAG-DROP PDF INTO LIBRARY ====================
@@ -401,8 +383,12 @@ export function setupLibrary({ state, api, el, showToast, selectAndOpenPaper }) 
   });
 
   el.btnRefreshLib.addEventListener('click', async () => {
-    await refreshLibrary();
-    showToast('文献库已刷新');
+    try {
+      await refreshLibrary();
+      showToast('文献库已刷新');
+    } catch (error) {
+      showToast('文献库刷新失败。' + error.message);
+    }
   });
 
   el.btnImportPdf.addEventListener('click', async () => {

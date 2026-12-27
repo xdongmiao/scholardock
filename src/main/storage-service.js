@@ -15,7 +15,8 @@ const {
   imageFormat,
 } = require('./local-files');
 const { NoteRepository } = require('./notes/repository');
-const { getCanonicalPaperId, toCanonicalPaper } = require('./paper-variants');
+const annotations = require('./annotations');
+const { toCanonicalPaper } = require('./paper-variants');
 const {
   computeNoteContentVersion,
   readMarkdownFrontMatterIdentity,
@@ -29,111 +30,18 @@ function ensureDir(dirPath) {
   }
 }
 
-const MAX_ANNOTATION_TEXT = 200000;
-const MAX_ANNOTATION_TAGS = 64;
-const MAX_ANNOTATION_TAG_LENGTH = 128;
-const MAX_ANNOTATION_RECTS = 512;
-const MAX_ANNOTATION_SEGMENTS = 128;
-
-function annotationText(value, field, max = MAX_ANNOTATION_TEXT) {
-  const text = String(value ?? '');
-  if (text.length > max || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text)) {
-    throw new Error(`批注字段无效: ${field}`);
-  }
-  return text;
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function normalizeAnnotationRects(value, field) {
-  if (value == null) return [];
-  if (!Array.isArray(value) || value.length > MAX_ANNOTATION_RECTS) {
-    throw new Error(`批注矩形无效: ${field}`);
-  }
-  return value.map((rect) => {
-    if (!Array.isArray(rect) || rect.length !== 4 || rect.some((n) => !Number.isFinite(Number(n)))) {
-      throw new Error(`批注矩形无效: ${field}`);
-    }
-    return rect.map((n) => Number(n));
-  });
+function validAnnotations(value) {
+  return isRecord(value.items) && Object.values(value.items).every(isRecord) &&
+    (value.tombstones === undefined || isRecord(value.tombstones));
 }
 
-function normalizeAnnotationSegments(value) {
-  if (value == null) return [];
-  if (!Array.isArray(value) || value.length > MAX_ANNOTATION_SEGMENTS) {
-    throw new Error('批注跨页分段无效');
-  }
-  const segments = value.map((segment) => {
-    if (!segment || !Number.isSafeInteger(Number(segment.page)) || Number(segment.page) < 1) {
-      throw new Error('批注跨页页码无效');
-    }
-    return { page: Number(segment.page), rects: normalizeAnnotationRects(segment.rects, 'pageSegments') };
-  }).filter((segment) => segment.rects.length);
-  segments.sort((a, b) => a.page - b.page);
-  for (let i = 1; i < segments.length; i++) {
-    if (segments[i - 1].page === segments[i].page) throw new Error('批注跨页分段重复');
-  }
-  return segments;
-}
-
-function normalizeAnnotationTags(value) {
-  if (value == null) return [];
-  if (!Array.isArray(value) || value.length > MAX_ANNOTATION_TAGS) throw new Error('批注标签无效');
-  return [...new Set(value.map((tag) => annotationText(tag, 'tag', MAX_ANNOTATION_TAG_LENGTH)
-    .trim().replace(/^#+/, '').replace(/\s+/g, '_').replace(/[^\p{L}\p{N}_-]/gu, '_')
-    .replace(/^_+|_+$/g, '')).filter(Boolean))];
-}
-
-function normalizeAnnotationRecord(record, previous = {}) {
-  const safeRecord = {};
-  for (const [key, value] of Object.entries(record || {})) {
-    if (!['__proto__', 'prototype', 'constructor', 'allowRestore'].includes(key)) safeRecord[key] = value;
-  }
-  const id = String(safeRecord.id || `ann:${crypto.randomUUID()}`);
-  if (!id || id.length > 256 || /[\u0000-\u001f\u007f]/.test(id)) throw new Error('批注 ID 无效');
-  const paperId = annotationText(safeRecord.paperId ?? previous.paperId, 'paperId', 512).trim();
-  if (!paperId) throw new Error('批注必须绑定文献');
-  const canonicalPaperId = annotationText(
-    safeRecord.canonicalPaperId || getCanonicalPaperId(paperId),
-    'canonicalPaperId',
-    512
-  ).trim();
-  const page = safeRecord.page == null ? Number(previous.page) || 1 : Number(safeRecord.page);
-  if (!Number.isSafeInteger(page) || page < 1) throw new Error('批注页码无效');
-  const rects = normalizeAnnotationRects(safeRecord.rects ?? previous.rects, 'rects');
-  const nextPageRects = normalizeAnnotationRects(
-    safeRecord.nextPageRects ?? previous.nextPageRects,
-    'nextPageRects'
-  );
-  const pageSegments = normalizeAnnotationSegments(safeRecord.pageSegments ?? previous.pageSegments);
-  const color = /^#[0-9a-f]{6}$/i.test(String(safeRecord.color ?? previous.color ?? ''))
-    ? String(safeRecord.color).toLowerCase()
-    : (previous.color && /^#[0-9a-f]{6}$/i.test(previous.color) ? previous.color : '#ffd400');
-  const tags = safeRecord.tags === undefined ? normalizeAnnotationTags(previous.tags) : normalizeAnnotationTags(safeRecord.tags);
-  return {
-    ...previous,
-    ...safeRecord,
-    id,
-    paperId,
-    canonicalPaperId,
-    page,
-    rects,
-    nextPageRects,
-    pageSegments,
-    tags,
-    color,
-    paperTitle: annotationText(safeRecord.paperTitle ?? previous.paperTitle, 'paperTitle', 2000),
-    text: annotationText(safeRecord.text ?? previous.text, 'text'),
-    comment: annotationText(safeRecord.comment ?? previous.comment, 'comment'),
-    contextSnippet: annotationText(safeRecord.contextSnippet ?? previous.contextSnippet, 'contextSnippet'),
-    attachmentKey: safeRecord.attachmentKey == null
-      ? (previous.attachmentKey || null)
-      : annotationText(safeRecord.attachmentKey, 'attachmentKey', 256),
-    attachmentLabel: safeRecord.attachmentLabel == null
-      ? (previous.attachmentLabel || '')
-      : annotationText(safeRecord.attachmentLabel, 'attachmentLabel', 256),
-    attachmentVariant: safeRecord.attachmentVariant == null
-      ? (previous.attachmentVariant || '')
-      : annotationText(safeRecord.attachmentVariant, 'attachmentVariant', 64),
-  };
+function validLibrary(value) {
+  return Array.isArray(value.items) && value.items.every(isRecord) &&
+    (value.collections === undefined || Array.isArray(value.collections));
 }
 
 class StorageService {
@@ -178,24 +86,28 @@ class StorageService {
     this.config = { ...this.defaultConfig, ...loadedCfg };
     ensureDir(this.config.notesDir);
 
-    this.bindings = this._readJson(this.bindingsPath, {});
-    this.annotations = this._readJson(this.annotationsPath, { items: {}, tombstones: {} });
-    if (!this.annotations || typeof this.annotations !== 'object') this.annotations = { items: {}, tombstones: {} };
-    this.annotations.items ||= {};
-    this.annotations.tombstones ||= {};
-    this.localLibrary = this._readJson(this.localLibraryPath, { collections: [], items: [] });
+    this.bindings = this._readJson(this.bindingsPath, {}, data => Object.values(data).every(isRecord));
+    this.annotations = this._readJson(this.annotationsPath, { items: {}, tombstones: {} }, validAnnotations);
+    this.annotations.tombstones ??= {};
+    this.localLibrary = this._readJson(this.localLibraryPath, { collections: [], items: [] }, validLibrary);
 
     this.notePaths = new NotePaths(this);
     this.notes = new NoteRepository(this.notePaths);
   }
 
-  _readJson(filePath, fallback) {
+  _readJson(filePath, fallback, validate = () => true) {
+    // A bad snapshot must never be mistaken for a first launch.
     try {
-      if (fs.existsSync(filePath)) {
-        return JSON.parse(fs.readFileSync(filePath, 'utf8'));
-      }
-    } catch (_) {}
-    return fallback;
+      const data = JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
+      if (!isRecord(data) || !validate(data)) throw new Error('数据结构不正确');
+      return data;
+    } catch (cause) {
+      if (cause.code === 'ENOENT') return fallback;
+      throw new Error(
+        '无法读取 ' + filePath + '。已停止加载，原文件保留。请检查权限或从备份恢复后重试。',
+        { cause }
+      );
+    }
   }
 
   _writeJson(filePath, data) {
@@ -215,8 +127,15 @@ class StorageService {
     return this.notes.flush();
   }
 
-  persistBindings() {
-    this._writeJson(this.bindingsPath, this.bindings);
+  persistBindings(next) {
+    this._writeJson(this.bindingsPath, next);
+    this.bindings = next;
+  }
+
+  _commitLocalItems(items) {
+    const next = { ...this.localLibrary, items };
+    this._writeJson(this.localLibraryPath, next);
+    this.localLibrary = next;
   }
 
   migrateLegacyZoteroBindings(items) {
@@ -378,83 +297,21 @@ class StorageService {
   }
 
   upsertAnnotation(record = {}) {
-    const now = new Date().toISOString();
-    const id = String(record.id || `ann:${crypto.randomUUID()}`);
-    const previous = this.annotations.items[id] || {};
-    if (record.id && this.annotations.tombstones[id] && record.allowRestore !== true) {
-      throw new Error('已删除的 Zotero 批注拒绝迟到更新');
-    }
-    const saved = {
-      ...normalizeAnnotationRecord({ ...record, id }, previous),
-      createdAt: previous.createdAt || record.createdAt || now,
-      updatedAt: now,
-    };
-    delete this.annotations.tombstones[id];
-    this.annotations.items[id] = saved;
-    this._writeJson(this.annotationsPath, this.annotations);
+    const { next, saved } = annotations.upsert(this.annotations, record);
+    this._writeJson(this.annotationsPath, next);
+    this.annotations = next;
     return saved;
   }
 
   deleteAnnotation(id) {
-    const key = String(id || '').trim();
-    if (!key || key.length > 256 || /[\u0000-\u001f\u007f]/.test(key)) throw new Error('批注 ID 无效');
-    delete this.annotations.items[key];
-    if (key.startsWith('zotero-ann:')) this.annotations.tombstones[key] = true;
-    this._writeJson(this.annotationsPath, this.annotations);
-    return { ok: true, id: key };
+    const next = annotations.remove(this.annotations, id);
+    this._writeJson(this.annotationsPath, next);
+    this.annotations = next;
+    return { ok: true, id: String(id).trim() };
   }
 
-  mergeAnnotations(zoteroAnnotations = []) {
-    const merged = new Map();
-    for (const annotation of Array.isArray(zoteroAnnotations) ? zoteroAnnotations : []) {
-      const ids = [annotation.id, annotation.legacyId].filter(Boolean).map(String);
-      const localEntry = Object.entries(this.annotations.items).find(([localId, local]) =>
-        ids.includes(String(localId)) || ids.includes(String(local.id || '')) || ids.includes(String(local.legacyId || ''))
-      );
-      const local = localEntry ? localEntry[1] : null;
-      const tombstoned = ids.some((id) => this.annotations.tombstones[id]) ||
-        (local && this.annotations.tombstones[local.id]);
-      if (tombstoned) continue;
-      const record = local ? { ...annotation, ...local } : { ...annotation };
-      if (annotation.source === 'zotero') {
-        for (const key of ['id', 'legacyId', 'canonicalPaperId', 'paperId', 'paperTitle', 'attachmentKey',
-          'attachmentLabel', 'attachmentVariant', 'page', 'rects', 'nextPageRects', 'pageSegments', 'type',
-          'text', 'createdAt']) {
-          if (annotation[key] !== undefined) record[key] = annotation[key];
-        }
-        if (local?.updatedAt || annotation.updatedAt) {
-          const localTime = Date.parse(local?.updatedAt || '');
-          const remoteTime = Date.parse(annotation.updatedAt || '');
-          if (Number.isFinite(localTime) && Number.isFinite(remoteTime)) {
-            record.updatedAt = localTime >= remoteTime ? local.updatedAt : annotation.updatedAt;
-          } else if (local?.updatedAt && annotation.updatedAt) {
-            record.updatedAt = String(local.updatedAt) >= String(annotation.updatedAt)
-              ? local.updatedAt
-              : annotation.updatedAt;
-          } else {
-            record.updatedAt = local?.updatedAt || annotation.updatedAt;
-          }
-        }
-      }
-      merged.set(String(annotation.id), record);
-    }
-    for (const [id, annotation] of Object.entries(this.annotations.items)) {
-      if (this.annotations.tombstones[id]) continue;
-      const alreadyMerged = [...merged.values()].some((item) =>
-        item.id === id || item.legacyId === id || item.id === annotation.legacyId || item.legacyId === annotation.id
-      );
-      if (alreadyMerged) continue;
-      const previous = merged.get(id) || {};
-      merged.set(id, {
-        ...previous,
-        ...annotation,
-        rects: annotation.rects || previous.rects || [],
-        nextPageRects: annotation.nextPageRects || previous.nextPageRects || [],
-        page: annotation.page || previous.page || 1,
-        paperId: annotation.paperId || previous.paperId,
-      });
-    }
-    return [...merged.values()];
+  mergeAnnotations(sources) {
+    return annotations.merge(this.annotations, sources);
   }
 
   getAllBindings() {
@@ -478,8 +335,7 @@ class StorageService {
     for (const [k, v] of Object.entries(next.sessions)) {
       if (!v) delete next.sessions[k];
     }
-    this.bindings[paperId] = next;
-    this._writeJson(this.bindingsPath, this.bindings);
+    this.persistBindings({ ...this.bindings, [paperId]: next });
     return next;
   }
 
@@ -502,6 +358,7 @@ class StorageService {
 
   importLocalPdfs(filePaths, { copyFile = false, collectionId = null } = {}) {
     const imported = [];
+    const items = [...this.localLibrary.items];
     const normalizePdfPath = (value) => {
       try {
         const resolved = fs.realpathSync.native(value);
@@ -519,7 +376,7 @@ class StorageService {
         continue;
       }
       if (!copyFile) {
-        const existing = (this.localLibrary.items || []).find(
+        const existing = items.find(
           (item) => item.pdfPath && normalizePdfPath(item.pdfPath) === normalizePdfPath(validPdf)
         );
         if (existing) {
@@ -555,28 +412,24 @@ class StorageService {
         dateAdded: now,
         dateModified: now,
       };
-      this.localLibrary.items.unshift(item);
+      items.unshift(item);
       imported.push(item);
     }
-    this._writeJson(this.localLibraryPath, this.localLibrary);
+    if (items.length !== this.localLibrary.items.length) this._commitLocalItems(items);
     return imported;
   }
 
   updateLocalItemMeta(paperId, patch) {
     const idx = (this.localLibrary.items || []).findIndex((x) => x.id === paperId);
     if (idx === -1) return null;
-    this.localLibrary.items[idx] = {
-      ...this.localLibrary.items[idx],
-      ...patch,
-      dateModified: new Date().toISOString(),
-    };
-    this._writeJson(this.localLibraryPath, this.localLibrary);
-    return this.localLibrary.items[idx];
+    const items = [...this.localLibrary.items];
+    items[idx] = { ...items[idx], ...patch, dateModified: new Date().toISOString() };
+    this._commitLocalItems(items);
+    return items[idx];
   }
 
   removeLocalItem(paperId) {
-    this.localLibrary.items = (this.localLibrary.items || []).filter((x) => x.id !== paperId);
-    this._writeJson(this.localLibraryPath, this.localLibrary);
+    this._commitLocalItems(this.localLibrary.items.filter(item => item.id !== paperId));
     return true;
   }
 
