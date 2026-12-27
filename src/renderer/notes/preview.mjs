@@ -81,6 +81,7 @@ export function createNotePreview({ el, api, showToast, scrollToPage }) {
       return;
     }
     const fragment = window.DOMPurify.sanitize(window.marked.parse(raw), policy);
+    /** @type {Array<[Element, string]>} */
     const images = [];
     // No file or network URL is mounted into the live page. Only the main
     // process converts local images to bytes, relative to its active vault.
@@ -90,7 +91,7 @@ export function createNotePreview({ el, api, showToast, scrollToPage }) {
       const src = node.getAttribute('src') || '';
       node.removeAttribute('src');
       if (node.tagName !== 'IMG' || !src) continue;
-      if (inlineImage.test(src)) node.src = src;
+      if (inlineImage.test(src)) node.setAttribute('src', src);
       else if (!/^(?:[a-z][\w+.-]*:|[/\\])/i.test(src)) images.push([node, src]);
     }
     preview.replaceChildren(fragment);
@@ -98,10 +99,10 @@ export function createNotePreview({ el, api, showToast, scrollToPage }) {
       api
         .readNoteImage(src)
         .then((data) => {
-          if (preview.contains(image) && inlineImage.test(data)) image.src = data;
+          if (preview.contains(image) && inlineImage.test(data)) image.setAttribute('src', data);
         })
         .catch(() => {
-          image.title = '本地图片不可用或不在笔记目录内';
+          image.setAttribute('title', '本地图片不可用或不在笔记目录内');
         });
     }
   };

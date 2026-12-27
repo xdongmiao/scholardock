@@ -95,7 +95,7 @@ class StorageService {
     this.notes = new NoteRepository(this.notePaths);
   }
 
-  _readJson(filePath, fallback, validate = () => true) {
+  _readJson(filePath, fallback, validate = isRecord) {
     // A bad snapshot must never be mistaken for a first launch.
     try {
       const data = JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
@@ -465,7 +465,7 @@ class StorageService {
       } catch (err) {
         // A sync/readback failure can occur *after* writing the link. Never
         // delete an image that is referenced, or whose state is unknown.
-        let referenced = false;
+        let referenced;
         try {
           const current = await fsp.readFile(target.file, 'utf8');
           referenced = current.includes(asset.relMarkdownPath);

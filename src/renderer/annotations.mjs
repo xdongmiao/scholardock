@@ -2,10 +2,10 @@ import { getCanonicalPaperId, indexPaperVariants } from './paper-variants.mjs';
 import { createAnnotationStore } from './annotation-store.mjs';
 
 export const ANNOTATION_COLORS = [
-  { color: '#ffd400', key: 'yellow', label: '\u8def\u6807', desc: '\u5e38\u89c4\u91cd\u70b9 / \u4f34\u8bfb\u8def\u6807' },
-  { color: '#5fb236', key: 'green', label: '\u77e5\u8bc6', desc: '\u6838\u5fc3\u65b9\u6cd5 / \u72ec\u7acb\u77e5\u8bc6' },
-  { color: '#2ea8e5', key: 'blue', label: '\u6570\u636e', desc: '\u5173\u952e\u6570\u636e / \u5b9e\u9a8c\u6307\u6807' },
-  { color: '#ff6666', key: 'red', label: '\u5b58\u7591', desc: '\u5b58\u7591\u5c40\u9650 / \u6539\u8fdb\u7075\u611f' },
+  { color: '#ffd400', key: 'yellow', label: '路标', desc: '常规重点 / 伴读路标' },
+  { color: '#5fb236', key: 'green', label: '知识', desc: '核心方法 / 独立知识' },
+  { color: '#2ea8e5', key: 'blue', label: '数据', desc: '关键数据 / 实验指标' },
+  { color: '#ff6666', key: 'red', label: '存疑', desc: '存疑局限 / 改进灵感' },
 ];
 
 function rgba(hex, alpha = 0.36) {
@@ -160,12 +160,12 @@ export function createAnnotationsController({
           rect.style.backgroundColor = rgba(ann.color);
           rect.style.borderBottomColor = ann.comment || ann.promoted ? (ann.color || '#ffd400') : 'transparent';
           rect.title = ann.comment
-            ? `\ud83d\udcac ${ann.comment}`
-            : '\u70b9\u51fb\u6dfb\u52a0\u8bc4\u8bba\u3001\u6807\u7b7e\u6216\u63d0\u70bc\u77e5\u8bc6\u5361';
+            ? `💬 ${ann.comment}`
+            : '点击添加评论、标签或提炼知识卡';
           if (isLastSegment && index === usableRects.length - 1 && (ann.comment || ann.promoted)) {
             const badge = document.createElement('span');
             badge.className = 'sd-highlight-badge';
-            badge.textContent = ann.promoted ? '\u2b50' : '\ud83d\udcac';
+            badge.textContent = ann.promoted ? '⭐' : '💬';
             rect.appendChild(badge);
           }
           rect.addEventListener('click', (event) => {
@@ -189,7 +189,7 @@ export function createAnnotationsController({
           dot.type = 'button';
           dot.className = 'ann-color-dot';
           dot.dataset.color = item.color;
-          dot.title = `${item.label}\uff1a${item.desc}`;
+          dot.title = `${item.label}：${item.desc}`;
           dot.style.backgroundColor = item.color;
           dot.addEventListener('click', () => {
             if (!activeAnnotation) return;
@@ -208,7 +208,7 @@ export function createAnnotationsController({
     }
     if (el.btnAnnStar) {
       el.btnAnnStar.classList.toggle('active', Boolean(annotation.promoted));
-      el.btnAnnStar.textContent = annotation.promoted ? '\u2b50 \u5df2\u6807\u77e5\u8bc6' : '\u2606 \u6838\u5fc3\u77e5\u8bc6';
+      el.btnAnnStar.textContent = annotation.promoted ? '⭐ 已标知识' : '☆ 核心知识';
     }
   }
 
@@ -219,7 +219,7 @@ export function createAnnotationsController({
     if (!el.annotationPopover || !annotation) return;
     el.annotationPopover.classList.remove('hidden');
     const variantSuffix = annotation.attachmentLabel ? ` \u00b7 ${annotation.attachmentLabel}` : '';
-    el.annPopoverPage.textContent = `\u9875 ${annotation.page}${variantSuffix}`;
+    el.annPopoverPage.textContent = `页 ${annotation.page}${variantSuffix}`;
     syncPopoverSwatchesAndStar(annotation);
     el.annCommentInput.value = failedComments.get(annotation.id)?.comment ?? annotation.comment ?? '';
     renderTags(annotation.tags || []);
@@ -261,7 +261,7 @@ export function createAnnotationsController({
       rm.type = 'button';
       rm.className = 'ann-tag-remove';
       rm.textContent = '\u00d7';
-      rm.title = '\u79fb\u9664\u6807\u7b7e';
+      rm.title = '移除标签';
       rm.addEventListener('click', (ev) => {
         ev.stopPropagation();
         if (!activeAnnotation) return;
@@ -359,8 +359,8 @@ export function createAnnotationsController({
     const selection = window.getSelection();
     if (!selection || selection.rangeCount === 0 || !state.activePaper) return null;
     const range = selection.getRangeAt(0);
-    const anchorEl = selection.anchorNode?.nodeType === 1 ? selection.anchorNode : selection.anchorNode?.parentElement;
-    const focusEl = selection.focusNode?.nodeType === 1 ? selection.focusNode : selection.focusNode?.parentElement;
+    const anchorEl = selection.anchorNode instanceof Element ? selection.anchorNode : selection.anchorNode?.parentElement;
+    const focusEl = selection.focusNode instanceof Element ? selection.focusNode : selection.focusNode?.parentElement;
     const slot = anchorEl?.closest?.('.pdf-page-slot') || focusEl?.closest?.('.pdf-page-slot');
     if (!slot) return null;
     const text = selection.toString().replace(/\s+\n/g, '\n').trim();
@@ -424,7 +424,7 @@ export function createAnnotationsController({
       el.annCommentInput?.focus();
     } else {
       const colorInfo = ANNOTATION_COLORS.find((c) => c.color.toLowerCase() === String(color).toLowerCase());
-      showToast(`\ud83d\udd8d \u5df2\u9ad8\u4eae\uff08${colorInfo?.label || '\u91cd\u70b9'}\uff09\u00b7 \u70b9\u51fb\u9ad8\u4eae\u53ef\u968f\u65f6\u6dfb\u52a0\u8bc4\u8bba`, 2100);
+      showToast(`🖍 已高亮（${colorInfo?.label || '重点'}）\u00b7 点击高亮可随时添加评论`, 2100);
     }
     return record;
   }
@@ -452,7 +452,7 @@ export function createAnnotationsController({
       .map((line) => `> ${line}`)
       .join('\n');
     const lines = [
-      `#### \u2b50 ${color?.label || '\u6279\u6ce8'}\u77e5\u8bc6\u70b9 ([P.${ann.page}](#page=${ann.page})${variantBadge})`,
+      `#### ⭐ ${color?.label || '批注'}知识点 ([P.${ann.page}](#page=${ann.page})${variantBadge})`,
     ];
     if (quoted) lines.push(quoted);
     if (ann.comment && ann.comment.trim()) lines.push('', escapeMarkdownPlainText(ann.comment.trim()));
@@ -468,10 +468,10 @@ export function createAnnotationsController({
       if (!ok) showToast('笔记尚未就绪或未保存，请重新收录批注');
       if (ok) {
         renderPanel();
-        showToast('\ud83d\udccc \u5df2\u5c06\u6b64\u6761\u6279\u6ce8\u6c89\u6dc0\u5230\u5e95\u90e8 Markdown \u7b14\u8bb0\u5e76\u6807\u4e3a\u6838\u5fc3\u77e5\u8bc6');
+        showToast('📌 已将此条批注沉淀到底部 Markdown 笔记并标为核心知识');
       }
     } catch (err) {
-      showToast(`\u5199\u5165\u7b14\u8bb0\u5931\u8d25: ${err.message || err}`);
+      showToast(`写入笔记失败: ${err.message || err}`);
     }
   }
 
@@ -497,14 +497,14 @@ export function createAnnotationsController({
       if (res && res.confirmed) {
         showToast(
           mode === 'knowledge-card'
-            ? '\u2728 \u5df2\u5c06\u9ad8\u4eae\u3001\u4e0a\u4e0b\u6587\u4e0e\u6279\u6ce8\u53d1\u5f80\u53f3\u4fa7 AI \u63d0\u70bc\u72ec\u7acb\u77e5\u8bc6\u5361\uff0c\u6309\u56de\u8f66\u5373\u53ef\u751f\u6210'
-            : '\ud83d\udcac \u5df2\u5c06\u9ad8\u4eae\u4e0e\u6279\u6ce8\u586b\u5165\u53f3\u4fa7 AI \u8f93\u5165\u6846\uff0c\u6309\u56de\u8f66\u5373\u53ef\u63d0\u95ee'
+            ? '✨ 已将高亮、上下文与批注发往右侧 AI 提炼独立知识卡，按回车即可生成'
+            : '💬 已将高亮与批注填入右侧 AI 输入框，按回车即可提问'
         );
       } else {
-        showToast('\ud83d\udcac \u5df2\u5c1d\u8bd5\u5411\u53f3\u4fa7 AI \u8f93\u5165\u6846\u7c98\u8d34\u6279\u6ce8\u5185\u5bb9');
+        showToast('💬 已尝试向右侧 AI 输入框粘贴批注内容');
       }
     } catch (err) {
-      showToast(`\u53d1\u9001\u6279\u6ce8\u5230 AI \u5931\u8d25: ${err.message || err}`);
+      showToast(`发送批注到 AI 失败: ${err.message || err}`);
     }
   }
 
@@ -551,15 +551,15 @@ export function createAnnotationsController({
     const filterBar = document.createElement('div');
     filterBar.className = 'annotation-filter-bar';
     const filters = [
-      { key: 'all', label: '\u5168\u90e8' },
-      { key: 'star', label: '\u2b50\u77e5\u8bc6' },
+      { key: 'all', label: '全部' },
+      { key: 'star', label: '⭐知识' },
       ...ANNOTATION_COLORS.map((item) => ({ key: item.color, label: item.label, color: item.color })),
     ];
     for (const filter of filters) {
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'annotation-filter-btn' + (activeFilterKey === filter.key ? ' active' : '');
-      if (filter.color) {
+      if ('color' in filter && filter.color) {
         button.style.borderLeft = `3px solid ${filter.color}`;
       }
       button.textContent = filter.label;
@@ -592,13 +592,13 @@ export function createAnnotationsController({
       const head = document.createElement('span');
       head.className = 'annotation-card-head';
       const pageBold = document.createElement('b');
-      pageBold.textContent = `${ann.promoted ? '\u2b50' : '\ud83d\udd8d'} P.${ann.page}`;
+      pageBold.textContent = `${ann.promoted ? '⭐' : '🖍'} P.${ann.page}`;
       const variantSpan = document.createElement('span');
       variantSpan.textContent = (ann.attachmentLabel || '') + (missing ? ' · 源附件缺失' : '');
       head.append(pageBold, variantSpan);
 
       const mainText = document.createElement('strong');
-      mainText.textContent = ann.comment || ann.text || '\u6279\u6ce8';
+      mainText.textContent = ann.comment || ann.text || '批注';
 
       card.append(head, mainText);
       if (ann.comment && ann.text) {
@@ -628,11 +628,11 @@ export function createAnnotationsController({
         if (node) await openPopover(ann, node);
       };
       card.addEventListener('click', (event) => {
-        if (event.target?.closest?.('button')) return;
+        if (event.target instanceof Element && event.target.closest('button')) return;
         run(activateCard());
       });
       card.addEventListener('keydown', (event) => {
-        if ((event.key === 'Enter' || event.key === ' ') && !event.target?.closest?.('button')) {
+        if ((event.key === 'Enter' || event.key === ' ') && !(event.target instanceof Element && event.target.closest('button'))) {
           event.preventDefault();
           run(activateCard());
         }
@@ -655,8 +655,8 @@ export function createAnnotationsController({
     empty.className = 'outline-empty annotation-panel-empty' + (list.length > 0 ? ' hidden' : '');
     empty.textContent =
       list.length === 0
-        ? '\u672c\u7bc7\u6682\u65e0\u9ad8\u4eae\u6216\u6279\u6ce8\u3002\u5728 PDF \u4e0a\u5212\u9009\u6587\u5b57\u5373\u53ef\u9ad8\u4eae\u6216\u6dfb\u52a0\u8bc4\u8bba\u3002'
-        : '\u6682\u65e0\u7b26\u5408\u7b5b\u9009\u6761\u4ef6\u7684\u6279\u6ce8';
+        ? '本篇暂无高亮或批注。在 PDF 上划选文字即可高亮或添加评论。'
+        : '暂无符合筛选条件的批注';
     el.readerAnnotationsPanel.appendChild(empty);
 
     applyCardVisibility();
@@ -679,7 +679,7 @@ export function createAnnotationsController({
     if (event.key !== 'Enter' || !activeAnnotation) return;
     event.preventDefault();
     const rawParts = el.annTagsInput.value
-      .split(/[,;\uff0c\uff1b\s]+/)
+      .split(/[,;，；\s]+/)
       .map((t) => t.trim().replace(/^#+/, ''))
       .filter(Boolean);
     if (!rawParts.length) return;
@@ -692,7 +692,7 @@ export function createAnnotationsController({
   el.btnAnnDelete?.addEventListener('click', async () => {
     if (!activeAnnotation) return;
     if (!await removeAnnotation(activeAnnotation.id)) return;
-    showToast('\ud83d\uddd1 \u5df2\u5220\u9664\u8be5\u6761\u9ad8\u4eae\u6279\u6ce8', 2000);
+    showToast('🗑 已删除该条高亮批注', 2000);
   });
 
   el.btnAnnStar?.addEventListener('click', () => {
@@ -703,8 +703,8 @@ export function createAnnotationsController({
       if (!saved) return;
       showToast(
         nextPromoted
-          ? '\u2b50 \u5df2\u6807\u8bb0\u4e3a\u6838\u5fc3\u77e5\u8bc6\uff08\u53ef\u5728\u5de6\u4fa7\u300c\u2b50 \u6838\u5fc3\u77e5\u8bc6\u5361\u7247\u300d\u8de8\u8bba\u6587\u67e5\u770b\uff09'
-          : '\u5df2\u53d6\u6d88\u6838\u5fc3\u77e5\u8bc6\u6807\u8bb0\uff08\u4ecd\u4fdd\u7559\u5728\u672c\u9875\u539f\u6587\u6279\u6ce8\u4e2d\uff09',
+          ? '⭐ 已标记为核心知识（可在左侧「⭐ 核心知识卡片」跨论文查看）'
+          : '已取消核心知识标记（仍保留在本页原文批注中）',
         2300
       );
     }));
@@ -717,7 +717,7 @@ export function createAnnotationsController({
   document.addEventListener('mousedown', (event) => {
     if (!activeAnnotation || !el.annotationPopover || el.annotationPopover.classList.contains('hidden')) return;
     if (el.annotationPopover.contains(event.target)) return;
-    if (event.target?.closest?.('.sd-highlight-rect')) return;
+    if (event.target instanceof Element && event.target.closest('.sd-highlight-rect')) return;
     if (el.selectionToolbar?.contains(event.target)) return;
     run(closePopover());
   });
@@ -737,7 +737,7 @@ export function createAnnotationsController({
   const observer = new MutationObserver((mutations) => {
     if (rendering || renderTimer) return;
     const hasRelevantMutation = mutations.some(
-      (m) => !(m.target && m.target.closest && m.target.closest('.sd-annotation-layer'))
+      (m) => !(m.target instanceof Element && m.target.closest('.sd-annotation-layer'))
     );
     if (!hasRelevantMutation) return;
     renderTimer = setTimeout(() => {

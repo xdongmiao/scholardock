@@ -213,7 +213,6 @@ function mergeSqliteWalSnapshot(dbBuf, walBuf) {
  */
 function readConsistentSqliteSnapshot(sqlitePath) {
   const walPath = `${sqlitePath}-wal`;
-  let walWarning = null;
 
   for (let attempt = 0; attempt < 2; attempt++) {
     let statBefore = null;
@@ -231,11 +230,11 @@ function readConsistentSqliteSnapshot(sqlitePath) {
       return { bytes: copy, walWarning: null, walReplayedTransactions: 0 };
     }
 
-    let walBuf = null;
+    let walBuf;
     try {
       walBuf = readFileBytesWithShareFallback(walPath);
     } catch (err) {
-      walWarning = `无法读取 Zotero WAL 实时日志 (${err.message || err})，当前仅显示最近一次检查点数据。`;
+      const walWarning = `无法读取 Zotero WAL 实时日志 (${err.message || err})，当前仅显示最近一次检查点数据。`;
       return { bytes: downgradeWalHeaderBytes(dbBuf), walWarning, walReplayedTransactions: 0 };
     }
 

@@ -74,8 +74,8 @@ export function setupLibrary({
       { id: 'all', label: '🗂 全部文献', depth: 0 },
       { id: 'bound', label: '🔗 已绑定 AI 会话', depth: 0 },
       { id: 'local', label: '📥 本地独立导入', depth: 0 },
-      { id: 'knowledge', label: '\u2b50 \u6838\u5fc3\u77e5\u8bc6\u5361\u7247', depth: 0 },
-      { id: 'annotations', label: '\ud83d\udd8d \u5168\u90e8\u539f\u6587\u6279\u6ce8', depth: 0 },
+      { id: 'knowledge', label: '⭐ 核心知识卡片', depth: 0 },
+      { id: 'annotations', label: '🖍 全部原文批注', depth: 0 },
     ];
 
     const zCols = buildCollectionHierarchy(
@@ -275,8 +275,8 @@ export function setupLibrary({
       empty.style.textAlign = 'center';
       empty.style.lineHeight = '1.7';
       empty.textContent = knowledgeOnly
-        ? '\u6682\u65e0\u6838\u5fc3\u77e5\u8bc6\u5361\u7247\u3002\u5728 PDF \u4e2d\u70b9\u51fb\u9ad8\u4eae\u6279\u6ce8\u7684\u300c\u2606 \u6838\u5fc3\u77e5\u8bc6 / \ud83d\udccc \u6536\u5165\u7b14\u8bb0 / \u2728 AI \u63d0\u70bc\u77e5\u8bc6\u5361\u300d\u5373\u53ef\u6c89\u6dc0\u81f3\u6b64\u3002'
-        : '\u6682\u65e0\u5339\u914d\u7684\u539f\u6587\u9ad8\u4eae\u6216\u6279\u6ce8\u3002\u5728 PDF \u9875\u9762\u4e0a\u5212\u9009\u6587\u5b57\u5373\u53ef\u4e00\u952e\u9ad8\u4eae\u6216\u6dfb\u52a0\u8bc4\u8bba\u3002';
+        ? '暂无核心知识卡片。在 PDF 中点击高亮批注的「☆ 核心知识 / 📌 收入笔记 / ✨ AI 提炼知识卡」即可沉淀至此。'
+        : '暂无匹配的原文高亮或批注。在 PDF 页面上划选文字即可一键高亮或添加评论。';
       el.paperList.appendChild(empty);
       return;
     }
@@ -292,10 +292,10 @@ export function setupLibrary({
       const variantPart = ann.attachmentLabel ? ' \u00b7 ' + ann.attachmentLabel : '';
       const paper = resolveAnnotationPaper(ann);
       const missing = !paper || !paper.pdfExists;
-      head.textContent = (ann.promoted ? '\u2b50 ' : '\ud83d\udd8d ') + (ann.paperTitle || '\u6587\u732e') + ' \u00b7 P.' + ann.page + variantPart + (missing ? ' \u00b7 \u6e90\u9644\u4ef6\u7f3a\u5931' : '');
+      head.textContent = (ann.promoted ? '⭐ ' : '🖍 ') + (ann.paperTitle || '文献') + ' \u00b7 P.' + ann.page + variantPart + (missing ? ' \u00b7 源附件缺失' : '');
 
       const comment = document.createElement('strong');
-      comment.textContent = ann.comment || '\uff08\u4ec5\u9ad8\u4eae\u539f\u6587\uff0c\u672a\u6dfb\u52a0\u8bc4\u8bba\uff09';
+      comment.textContent = ann.comment || '（仅高亮原文，未添加评论）';
 
       const quote = document.createElement('blockquote');
       quote.style.borderLeftColor = ann.color || '#ffd400';
@@ -315,7 +315,7 @@ export function setupLibrary({
       const jump = document.createElement('button');
       jump.type = 'button';
       jump.className = 'link-btn';
-      jump.textContent = '\u8df3\u8f6c\u539f\u6587 P.' + ann.page + ' \u2192';
+      jump.textContent = '跳转原文 P.' + ann.page + ' →';
       jump.addEventListener('click', async (event) => {
         event.stopPropagation();
         if (missing) {
@@ -331,7 +331,7 @@ export function setupLibrary({
         const cleanup = document.createElement('button');
         cleanup.type = 'button';
         cleanup.className = 'link-btn';
-        cleanup.textContent = '\u6e05\u7406';
+        cleanup.textContent = '清理';
         cleanup.addEventListener('click', async (event) => {
           event.stopPropagation();
           await annotations.removeAnnotation(ann.id);

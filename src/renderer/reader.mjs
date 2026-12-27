@@ -342,7 +342,7 @@ export function setupReader({
     });
     state.activeLoadingTask = loadingTask;
 
-    let pdfDoc = null;
+    let pdfDoc;
     try {
       pdfDoc = await loadingTask.promise;
     } catch (err) {
@@ -417,7 +417,7 @@ export function setupReader({
     scrollToPage(keepPage, false, { persist: false });
   }
 
-  function scrollToPage(pageNum, smooth = false, { persist = true } = {}) {
+  function scrollToPage(pageNum, _smooth = false, { persist = true } = {}) {
     const tab = state.currentRenderState;
     if (!state.pdfDoc || !tab?.pdfViewer) return;
     const clamped = Math.min(state.totalPages, Math.max(1, Number(pageNum) || 1));

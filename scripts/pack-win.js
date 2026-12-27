@@ -6,8 +6,9 @@ const { execFileSync } = require('child_process');
 const { packager } = require('@electron/packager');
 
 const windowsIgnore = [
+  /^\/(?:eslint\.config\.mjs|tsconfig\.json|\.prettierrc\.json|package-lock\.json)$/,
   /^\/\.git(?:ignore|attributes)?($|\/)/,
-  /^\/(?:test|scripts|dist|dist-debug)($|\/)/,
+  /^\/(?:test|scripts|types|dist|dist-debug)($|\/)/,
   /^\/check-.*\.cjs$/i,
   /\.(?:map|d\.ts|d\.mts|d\.cts|lib)$/i,
   /\/node_modules\/(?:@napi-rs|@types|@electron|@malept|@sindresorhus|@szmarczak|@xmldom|\.cache|\.bin|\.package-lock\.json)($|\/)/i,
@@ -23,7 +24,7 @@ const windowsIgnore = [
 
 async function buildWindowsPortable() {
   const rootDir = path.resolve(__dirname, '..');
-  const outDir = path.join(rootDir, 'dist');
+  const outDir = path.join(rootDir, 'dist', require('../package.json').version);
   fs.mkdirSync(outDir, { recursive: true });
 
   console.log('[1/3] Packaging ScholarDock for Windows x64 (win32-x64)...');

@@ -20,12 +20,14 @@ export function createReadingProgress({ state, api, showToast }) {
       if (!running) running = writePending().finally(() => { running = null; });
       await running;
     } while (pending.size);
+    clearTimeout(timer);
   }
 
   function remember(id, page, scale) {
     positions.set(id, { page, scale });
   }
 
+  /** @param {{ paperId?: string, page?: number, scale?: string }} [position] */
   function schedule({ paperId = state.activePaper?.id, page, scale = state.scaleMode } = {}) {
     if (!paperId || state.readyPdfPaperId !== paperId) return;
     const previous = positions.get(paperId);

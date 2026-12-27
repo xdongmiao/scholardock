@@ -22,13 +22,11 @@ function validateText(paper, content) {
         ? 'YAML 文件头尚未闭合（缺少结束 ---），已保留上次有效版本'
         : 'YAML 文件头超过 64 KB 或未闭合，已保留上次有效版本'
     );
-    error.code = 'INCOMPLETE_FRONT_MATTER';
-    throw error;
+    throw Object.assign(error, { code: 'INCOMPLETE_FRONT_MATTER' });
   }
   if (classifyFrontMatterOwnership(header, paper.id, legacy) === 'conflict') {
     const error = new Error('拟保存内容的 YAML paper_id 与当前文献不一致，已拒绝写入');
-    error.code = 'FRONT_MATTER_CONFLICT';
-    throw error;
+    throw Object.assign(error, { code: 'FRONT_MATTER_CONFLICT' });
   }
 }
 

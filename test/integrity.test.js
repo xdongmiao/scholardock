@@ -90,3 +90,19 @@ test('unrelated Local API annotations without numeric ids remain distinct', asyn
   });
   assert.deepEqual(result.annotations.map(x => x.id).sort(), ['zotero-ann:1:X', 'zotero-ann:1:Y', 'zotero-ann:2:X']);
 });
+
+test('local PDF updates and removals are not published after failed commits', t => {
+  const reopen = fixture(t);
+  const store = reopen();
+  const pdf = path.join(store.userDataDir, 'sample.pdf');
+  fs.writeFileSync(pdf, '%PDF-1.4');
+  const [item] = store.importLocalPdfs([pdf]);
+  const write = store._writeJson;
+  store._writeJson = () => { throw Error('disk full'); };
+  assert.throws(() => store.updateLocalItemMeta(item.id, { title: 'uncommitted' }), /disk full/);
+  assert.throws(() => store.removeLocalItem(item.id), /disk full/);
+  assert.deepEqual(store.getLocalLibrary(), reopen().getLocalLibrary());
+  store._writeJson = write;
+  store.updateLocalItemMeta(item.id, { year: '2026' });
+  assert.equal(reopen().getLocalLibrary().items[0].title, item.title);
+});

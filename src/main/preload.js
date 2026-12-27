@@ -2,7 +2,7 @@
 
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
-contextBridge.exposeInMainWorld('scholarDock', {
+const scholarDock = {
   bootstrap: () => ipcRenderer.invoke('app:bootstrap'),
   notifyCloseFlushDone: (result) => ipcRenderer.send('app:close-flush-done', result),
   refreshLibrary: () => ipcRenderer.invoke('library:refresh'),
@@ -81,4 +81,7 @@ contextBridge.exposeInMainWorld('scholarDock', {
     ipcRenderer.on('app:flush-before-close', listener);
     return () => ipcRenderer.removeListener('app:flush-before-close', listener);
   },
-});
+};
+
+/** @typedef {typeof scholarDock} ScholarDockBridge */
+contextBridge.exposeInMainWorld('scholarDock', scholarDock);

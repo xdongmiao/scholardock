@@ -33,6 +33,9 @@ function verify(built, temp) {
   const modules = path.join(pkg, 'node_modules');
   assert.equal(fs.existsSync(path.join(modules, '@napi-rs')), false, 'Unused Node canvas was packaged');
   for (const extra of [
+    'eslint',
+    'prettier',
+    'typescript',
     'koffi/src',
     'koffi/vendor',
     'koffi/doc',
@@ -76,7 +79,7 @@ function verify(built, temp) {
 if (!process.versions.electron) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-portable-smoke-'));
   try {
-    let built = path.resolve(process.argv[2] || path.join(root, 'dist', builtName));
+    let built = path.resolve(process.argv[2] || path.join(root, 'dist', require('../package.json').version, builtName));
     if (built.toLowerCase().endsWith('.zip')) {
       execFileSync('tar.exe', ['-x', '-f', built, '-C', temp], { windowsHide: true, timeout: 90000 });
       built = path.join(temp, builtName);

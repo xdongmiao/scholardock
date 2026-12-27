@@ -1,14 +1,19 @@
 {
   "name": "scholardock",
   "productName": "ScholarDock",
-  "version": "1.7.1",
+  "version": "1.7.2",
   "description": "Zotero 文献库、PDF 划词与截图、Markdown 笔记和 Gemini / ChatGPT / Claude 网页工作台",
   "main": "src/main/main.js",
   "scripts": {
     "start": "electron .",
     "test": "node --test test/*.test.js",
     "pack:win": "node scripts/pack-win.js",
-    "verify:win": "node scripts/verify-win.js"
+    "verify:win": "node scripts/verify-win.js",
+    "lint": "eslint src scripts test --max-warnings 0",
+    "typecheck": "tsc -p tsconfig.json",
+    "format": "prettier \"src/**/*.{js,mjs}\" \"scripts/*.js\" \"test/{integrity,navigation-state,renderer-consistency}.test.js\" eslint.config.mjs --write",
+    "format:check": "prettier \"src/**/*.{js,mjs}\" \"scripts/*.js\" \"test/{integrity,navigation-state,renderer-consistency}.test.js\" eslint.config.mjs --check",
+    "check": "npm run lint && npm run typecheck && npm run format:check && npm test"
   },
   "author": "ScholarDock",
   "license": "MIT",
@@ -22,6 +27,11 @@
   },
   "devDependencies": {
     "@electron/packager": "^18.3.5",
-    "electron": "^33.3.1"
+    "@eslint/js": "10.0.1",
+    "electron": "^33.3.1",
+    "eslint": "10.17.0",
+    "globals": "17.15.1",
+    "prettier": "3.10.3",
+    "typescript": "5.9.3"
   }
 }

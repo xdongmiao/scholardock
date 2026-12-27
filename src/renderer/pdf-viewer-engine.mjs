@@ -17,18 +17,18 @@ function isRenderingCancelled(error) {
   );
 }
 
-function waitForEvent(eventBus, name, predicate = () => true, timeout = 30000) {
+function waitForEvent(eventBus, name, predicate = (_event) => true, timeout = 30000) {
   return new Promise((resolve) => {
     let timer = null;
     const done = (value) => {
-      eventBus._off(name, onEvent);
+      eventBus.off(name, onEvent);
       if (timer) clearTimeout(timer);
       resolve(value);
     };
     const onEvent = (event) => {
       if (predicate(event)) done(event);
     };
-    eventBus._on(name, onEvent);
+    eventBus.on(name, onEvent);
     timer = setTimeout(() => done(null), timeout);
   });
 }
@@ -387,7 +387,8 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
     tab._trimPageBuffer = (keepRecent = PAGE_BUFFER_KEEP_RECENT) =>
       trimPageBuffer(tab, keepRecent);
 
-    tab.pdfViewer = new PDFViewer({
+    // PDF.js 4.10 uses abortSignal for its resize/scroll listeners at runtime.
+    const viewerOptions = {
       container: el.pdfScrollContainer,
       viewer: viewerEl,
       eventBus,
@@ -398,7 +399,8 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
       annotationEditorMode: -1,
       textLayerMode: 1,
       abortSignal: abortController.signal,
-    });
+    };
+    tab.pdfViewer = new PDFViewer(viewerOptions);
     const nativeUpdate = tab.pdfViewer.update.bind(tab.pdfViewer);
     tab.pdfViewer.update = (...args) => {
       if (tab.suspended || (tab.isActive && tab.fastScrolling)) return;
@@ -425,14 +427,14 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
     };
     linkService.setViewer(tab.pdfViewer);
 
-    eventBus._on('pagesinit', () => {
+    eventBus.on('pagesinit', () => {
       decoratePages(tab);
       tab.pagesInit?.resolve(tab);
     }, { signal: abortController.signal });
-    eventBus._on('pagesloaded', () => {
+    eventBus.on('pagesloaded', () => {
       decoratePages(tab);
     }, { signal: abortController.signal });
-    eventBus._on('pagerender', ({ source }) => {
+    eventBus.on('pagerender', ({ source }) => {
       if (source !== tab.pdfViewer.getPageView(source.id - 1)) return;
       tab.activeRenderPages.add(source.id);
       tab.activeRenders = (tab.pdfViewer._pages || []).filter(
@@ -442,7 +444,7 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
       if (source.renderingState === RenderingStates.PAUSED) tab.stats.pausedPages += 1;
       markActivity(tab);
     }, { signal: abortController.signal });
-    eventBus._on('pagerendered', ({ source, pageNumber, error }) => {
+    eventBus.on('pagerendered', ({ source, pageNumber, error }) => {
       tab.activeRenderPages.delete(source?.id || pageNumber);
       tab.activeRenders = (tab.pdfViewer._pages || []).filter(
         (pageView) => pageView.renderingState === RenderingStates.RUNNING && pageView.renderTask
@@ -458,13 +460,13 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
       trimPageBuffer(tab);
       if (isCurrent(tab)) onActivePage?.(tab.pdfViewer.currentPageNumber, tab);
     }, { signal: abortController.signal });
-    eventBus._on('pagechanging', ({ pageNumber }) => {
+    eventBus.on('pagechanging', ({ pageNumber }) => {
       if (tab.initializing) return;
       tab.savedPage = pageNumber;
       if (isCurrent(tab)) onActivePage?.(pageNumber, tab);
       markActivity(tab);
     }, { signal: abortController.signal });
-    eventBus._on('updateviewarea', () => {
+    eventBus.on('updateviewarea', () => {
       if (tab.isActive) {
         markActivity(tab);
         trimPageBuffer(tab);

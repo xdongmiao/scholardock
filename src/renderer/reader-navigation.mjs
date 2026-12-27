@@ -64,14 +64,6 @@ export function setupReaderNavigation({ state, el, scrollToPage, annotations }) 
     }
   }
 
-  function flattenOutline(items, output = []) {
-    for (const item of items || []) {
-      output.push(item);
-      flattenOutline(item.items, output);
-    }
-    return output;
-  }
-
   async function renderOutline(targetTab = state.currentRenderState) {
     const tab = targetTab;
     const doc = tab?.pdfDoc;
@@ -96,7 +88,7 @@ export function setupReaderNavigation({ state, el, scrollToPage, annotations }) 
         const toggle = document.createElement('button');
         toggle.type = 'button';
         toggle.className = 'outline-toggle';
-        toggle.textContent = hasChildren ? '\u25B8' : '';
+        toggle.textContent = hasChildren ? '▸' : '';
         toggle.disabled = !hasChildren;
         row.appendChild(toggle);
 
@@ -131,7 +123,7 @@ export function setupReaderNavigation({ state, el, scrollToPage, annotations }) 
           toggle.addEventListener('click', (event) => {
             event.stopPropagation();
             const collapsed = children.classList.toggle('collapsed');
-            toggle.textContent = collapsed ? '\u25B8' : '\u25BE';
+            toggle.textContent = collapsed ? '▸' : '▾';
           });
         }
       }
@@ -290,10 +282,11 @@ export function setupReaderNavigation({ state, el, scrollToPage, annotations }) 
     lastActiveThumbnailNode = null;
     tab.thumbnailObserver = typeof IntersectionObserver === 'function'
       ? new IntersectionObserver((entries) => {
+          if (thumbnailTab !== tab || tab.destroyed) return;
           for (const entry of entries) {
             if (!entry.isIntersecting) continue;
             const button = entry.target;
-            const page = Number(button.dataset.page);
+            const page = Number(button.getAttribute('data-page'));
             const preview = button.querySelector('.thumbnail-preview');
             if (!tab.previewCache.has(page) && preview) tab.thumbnailQueue.push({ page, preview });
             tab.thumbnailObserver.unobserve(button);
@@ -370,7 +363,7 @@ export function setupReaderNavigation({ state, el, scrollToPage, annotations }) 
     if (!filterList(list)) {
       const empty = document.createElement('div');
       empty.className = 'outline-empty outline-no-match';
-      empty.textContent = '\u76ee\u5f55\u6682\u65e0\u5339\u914d\u9879';
+      empty.textContent = '目录暂无匹配项';
       el.readerOutlinePanel.appendChild(empty);
     }
   }

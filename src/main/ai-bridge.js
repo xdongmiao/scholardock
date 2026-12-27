@@ -218,6 +218,9 @@ class AiWebViewManager {
     });
   }
 
+  /** @param {string} provider
+   * @param {{initialUrl?: string, paperId?: string, epoch?: number, kind?: string}} [options]
+   */
   _getOrCreateView(provider, { initialUrl, paperId, epoch, kind } = {}) {
     if (this.views.has(provider)) {
       return this.views.get(provider);
@@ -483,7 +486,7 @@ class AiWebViewManager {
 
     // Let the paper context select the very first URL, including bound threads.
     if (this.currentPaperId) {
-      this.setActivePaper(this.currentPaperId, { reason: 'provider-switch' });
+      this.setActivePaper(this.currentPaperId);
     }
 
     const activeView = this._getOrCreateView(targetProvider);
@@ -540,7 +543,7 @@ class AiWebViewManager {
    * - Always reloads a clean `homeUrl` when switching between different papers into an unbound paper
    *   so unsent input drafts, pasted attachments, and uncommitted navigations never leak across papers.
    */
-  setActivePaper(paperId, { reason = 'paper-switch' } = {}) {
+  setActivePaper(paperId) {
     const prevPaperId = this.currentPaperId;
     this.paperContextEpoch += 1;
     const epoch = this.paperContextEpoch;
@@ -843,6 +846,7 @@ class AiWebViewManager {
     return view ? view.webContents.getURL() : this._getMeta(this.activeProvider).homeUrl;
   }
 
+  /** @param {{expectedPaperId?: string, expectedProvider?: string, expectedEpoch?: number}} [target] */
   _assertTargetContextMatches({ expectedPaperId, expectedProvider, expectedEpoch } = {}) {
     if (expectedEpoch !== undefined && expectedEpoch !== this.paperContextEpoch) {
       throw new Error('当前阅读文献或会话上下文已切换，已取消向旧页面粘贴');

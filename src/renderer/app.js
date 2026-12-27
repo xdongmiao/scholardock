@@ -34,6 +34,8 @@ const state = {
   // Monotonic request / generation tokens to isolate overlapping async opens & renders
   paperOpenSeq: 0,
   activeLoadingTask: null,
+  pdfViewerEngine: null,
+  desiredReaderNavWidth: 240,
   readyPdfPaperId: null,
   currentRenderState: null,
 
@@ -227,7 +229,7 @@ function renderTopTabs() {
     title.className = 'reader-tab-title';
     const nameSpan = document.createElement('span');
     nameSpan.className = 'reader-tab-name';
-    nameSpan.textContent = `\ud83d\udcc4 ${tab.paper.title}`;
+    nameSpan.textContent = `📄 ${tab.paper.title}`;
     title.appendChild(nameSpan);
     if (hasMultiVariant) {
       const badgeSpan = document.createElement('span');
@@ -362,7 +364,6 @@ const { setupSplitters, syncAiBounds, applySavedLayout, clampLayoutToWindow } = 
   ...ui,
   hideSelectionToolbar: reader.hideSelectionToolbar,
   rerenderAllPdfPages: reader.rerenderAllPdfPages,
-  toggleReaderNav: reader.toggleReaderNav,
 });
 const theme = setupTheme(ui);
 setupSettings({ ...ui, notes, syncAiBounds, syncAiSendControlsEnabled, setCropMode, refreshLibrary, theme });

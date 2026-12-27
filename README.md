@@ -1,6 +1,13 @@
-# ScholarDock 1.7.1
+# ScholarDock 1.7.2
 
 Windows x64 便携版。左栏管理 Zotero 和本地文献，中间阅读 PDF、摘录和编辑 Markdown，右栏可登录 Gemini、ChatGPT 或 Claude 网页版。
+
+## 1.7.2 更新
+
+- 收录批注会记住点击时的文献。若保存期间切换文献或 AI 会话，尚未发出的 AI 操作会取消。
+- 评论、星标和删除按同一条批注的操作顺序保存。刷新文献库时保留正在提交的修改，使用 Zotero 提供的最新原文与位置。
+- 关闭窗口会等待阅读进度、批注和笔记写入。遇到写入错误可在修复磁盘或权限问题后重试。
+- 若启动时无法解析本地配置、文献绑定、批注或独立文献库，程序会显示文件路径并停止加载。请先复制该文件留存，检查权限或用可靠备份恢复后再启动。不要直接删除原文件。
 
 ## 首次启动与升级
 
@@ -37,11 +44,13 @@ Windows x64 便携版。左栏管理 Zotero 和本地文献，中间阅读 PDF�
 ```powershell
 npm ci
 npm start
-npm test
+npm run check
 npm run pack:win
 npm run verify:win
-npm run verify:win -- .\dist\ScholarDock-win32-x64-portable.zip
+npm run verify:win -- .\dist\1.7.2\ScholarDock-win32-x64-portable.zip
 ```
+
+`npm run check` 依次运行 ESLint、TypeScript 的 JavaScript 类型检查、格式检查及测试。`npm run format` 统一格式。打包产物位于 `dist/<版本号>/`，不会覆盖旧版本目录。新版本请在新的目录中解压。
 
 `npm test` 包含隐藏窗口、合成 PDF、临时 SQLite 库和本地模拟网页测试。验证脚本比对源码，使用便携版的运行时加载原生依赖，再用项目的 Electron 和打包资源测试临时 SQLite 数据库、PDF 正文、本地目录联接下的 Markdown 预览与截图、含百分号的图片名、笔记写入和替换前的备份正文。测试不需要真实 AI 账号，所有 AI 回归页面只访问 127.0.0.1 本地模拟服务。实际网页更新可能改变输入框和登录流程。
 
@@ -49,6 +58,9 @@ npm run verify:win -- .\dist\ScholarDock-win32-x64-portable.zip
 
 - `src/renderer/app.js` 组装阅读器、布局、文献库、AI 面板及设置。笔记会话、草稿版本、状态提示及截图重试位于 `src/renderer/notes/`。
 - `src/main/notes/` 负责笔记归属检查、文件映射、按文献排队、冲突副本与文件替换。通过 `StorageService` 调用，避免在 IPC 内直接改写 Markdown。
-- `src/main/ai/providers/` 分别维护服务地址、会话标识和消息输入框选择器。页面交互与剪贴板投递位于 `src/main/ai/`，窗口和导航状态仍由 `ai-bridge.js` 管理。
+- `src/main/ai/providers/` 分别维护服务地址、会话标识和消息输入框选择器。页面交互与剪贴板投递位于 `src/main/ai/`，`ai-bridge.js` 管理窗口，`ai/navigation-state.js` 负责识别导航完成、过期请求和会话归属。
 - `src/main/settings.js` 统一处理设置提交与代理失败恢复。
-ScholarDock 1.7.1 includes 5 eye-care reading themes (晨光素白 / 羊皮淡黄 / 豆沙淡绿 / 远山雾蓝 / 静谧夜读 + PDF dark paper inversion), refined editorial UI, semantic PDF highlights, in-page comments, read-only Zotero annotation import, promoted knowledge cards, and keyboard toggles Ctrl+Shift+S, Ctrl+J, and Alt+T.
+- `src/main/zotero-service.js` 负责查询 SQLite 文献库。`zotero/` 中的模块分别处理数据库快照、元数据与本地 API 补充读取。
+- `src/main/annotations.js` 管理批注格式与来源合并。渲染进程用 `annotation-store.mjs` 按批注排队，只将成功提交的修改合并到刷新结果中。
+- 阅读器在 `src/renderer/reader.mjs` 中协调文献打开与交互。`reading-progress.mjs` 管理进度写入，`reader-navigation.mjs` 维护目录和缩略图，`region-crop.mjs` 处理框选与坐标换算。
+- 同一文献的不同 PDF 共享 Markdown 与 AI 会话，阅读进度和高亮位置按附件隔离。涉及异步回调时，在用户点击时记录来源及打开序号，提交前检查目标是否仍然有效。

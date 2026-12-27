@@ -105,7 +105,7 @@ test('refresh keeps Zotero geometry and text when earlier local edits are alread
   events.annCommentInput();
   await ctl.flushPendingSaves();
   const node = { addEventListener() {}, appendChild() {}, style: {}, classList: { add() {}, remove() {} } };
-  document.createElement = () => node;
+  global.document.createElement = () => node;
   api.refreshLibrary = async () => ({
     zoteroLibrary: { items: [], collections: [] }, localLibrary: { items: [] }, bindings: {},
     annotations: [{ ...state.annotations[0], source: 'zotero', text: 'updated', page: 3 }],
@@ -160,4 +160,44 @@ test('progress flush drains a newer position queued before acknowledgement', asy
   gate.resolve();
   await flush;
   assert.deepEqual(writes, [4, 8]);
+});
+
+test('a delayed refresh replays successful edits, creations and deletes once', async () => {
+  const { createAnnotationStore, refreshSnapshot } = await import('../src/renderer/annotation-store.mjs');
+  const gate = Promise.withResolvers();
+  const removed = { ...original, id: 'ann:removed' };
+  const state = { annotations: [original, removed], libraryRefreshSeq: 0 };
+  const api = {
+    refreshLibrary: () => gate.promise,
+    upsertAnnotation: async record => ({ ...record, id: record.id || 'ann:new' }),
+    deleteAnnotation: async () => {},
+  };
+  const store = createAnnotationStore(state, api);
+  const refresh = refreshSnapshot(state, api);
+  await store.update(original.id, { comment: 'pending edit' });
+  await store.create({ paperId: 'A', text: 'created' });
+  await store.remove(removed.id);
+  gate.resolve({ annotations: [{ ...original, text: 'new source text' }, removed] });
+  await refresh;
+  assert.deepEqual(state.annotations.map(a => a.id), [original.id, 'ann:new']);
+  assert.equal(state.annotations[0].text, 'new source text');
+  assert.equal(state.annotations[0].comment, 'pending edit');
+  assert.deepEqual(state.annotationMutationLog, []);
+});
+
+test('a failed comment persists on retry without another keystroke', async t => {
+  let fail = true;
+  const { ctl, events, el, state } = await setup(t, {
+    upsertAnnotation: async record => {
+      if (fail) throw Error('disk full');
+      return record;
+    },
+  });
+  el.annCommentInput.value = 'unsaved text';
+  events.annCommentInput();
+  await assert.rejects(ctl.flushPendingSaves(), /disk full/);
+  assert.equal(state.annotations[0].comment, '');
+  fail = false;
+  await ctl.flushPendingSaves();
+  assert.equal(state.annotations[0].comment, 'unsaved text');
 });

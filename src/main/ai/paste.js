@@ -63,7 +63,7 @@ class PasteService {
       expectedEpoch: options.expectedEpoch ?? manager.paperContextEpoch,
     };
     const run = this.tail.then(() => this.deliver(kind, payload, context));
-    this.tail = run.catch(() => {});
+    this.tail = run.then(() => {}, () => {});
     return run;
   }
 

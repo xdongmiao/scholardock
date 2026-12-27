@@ -390,7 +390,7 @@ function registerIpcHandlers(deps = {}) {
     'ai:send-quote',
     async (_event, { paper, page, selectedText, mode, expectedProvider }) => {
       const curAi = getAi();
-      if (!curAi) throw new Error('AI \u89c6\u56fe\u5c1a\u672a\u5c31\u7eea');
+      if (!curAi) throw new Error('AI 视图尚未就绪');
       const formatted = buildQuotePrompt({ paper, page, selectedText, mode });
       return curAi.pasteTextToAi(formatted, {
         expectedPaperId: getCanonicalPaperId(paper),
@@ -402,7 +402,7 @@ function registerIpcHandlers(deps = {}) {
   ipcMain.handle('ai:send-screenshot', async (_event, payload) => {
     const { paper, page, dataUrl, alsoSaveToNote, caption, expectedProvider } = payload;
     const curAi = getAi();
-    if (!curAi) throw new Error('AI \u89c6\u56fe\u5c1a\u672a\u5c31\u7eea');
+    if (!curAi) throw new Error('AI 视图尚未就绪');
 
     const title = (paper && paper.title) || '当前文献';
     const textHint =
@@ -456,7 +456,7 @@ function registerIpcHandlers(deps = {}) {
 
   ipcMain.handle('ai:send-full-pdf', async (_event, { pdfPath, paperId, expectedProvider }) => {
     const curAi = getAi();
-    if (!curAi) throw new Error('AI \u89c6\u56fe\u5c1a\u672a\u5c31\u7eea');
+    if (!curAi) throw new Error('AI 视图尚未就绪');
     return curAi.pastePdfFileToAi(requirePdf(pdfPath), {
       expectedPaperId: getCanonicalPaperId(paperId),
       expectedProvider,
@@ -465,7 +465,7 @@ function registerIpcHandlers(deps = {}) {
 
   ipcMain.handle('ai:send-annotation', async (_event, payload = {}) => {
     const curAi = getAi();
-    if (!curAi) throw new Error('AI \u89c6\u56fe\u5c1a\u672a\u5c31\u7eea');
+    if (!curAi) throw new Error('AI 视图尚未就绪');
     const page = Number(payload.page) || 1;
     const variant = payload.attachmentVariant === 'zh' ? ' · 中译版' : '';
     const quote = String(payload.text || '').trim();
@@ -556,6 +556,7 @@ function attachWindowCloseFlushGuard(
     (async () => {
       try {
         while (true) {
+          /** @type {{ok: boolean, timedOut?: boolean, error?: string}} */
           let flushResult = { ok: true };
           if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
             flushResult = await new Promise((resolve) => {
@@ -588,10 +589,10 @@ function attachWindowCloseFlushGuard(
             buttons: ['重试保存并关闭', '留在软件中处理', '强制退出（放弃未落盘草稿）'],
             defaultId: 0,
             cancelId: 1,
-            title: '笔记尚未确认保存到磁盘',
+            title: '数据尚未确认保存到磁盘',
             message: flushResult.timedOut
               ? `等待编辑器提交未保存草稿超时：${flushResult.error}`
-              : `有未保存的文献笔记写入失败：${flushResult.error || '磁盘写入错误'}`,
+              : `笔记、批注或阅读进度保存失败：${flushResult.error || '磁盘写入错误'}`,
           });
 
           if (choice.response === 0) {

@@ -94,7 +94,7 @@ export function setupTheme({ state, el, api, showToast }) {
     document.body.classList.toggle('pdf-night-paper', activeId === 'night' && nightPaper);
 
     for (const btn of document.querySelectorAll('[data-theme-option]')) {
-      const matched = btn.dataset.themeOption === activeId;
+      const matched = btn.getAttribute('data-theme-option') === activeId;
       btn.classList.toggle('active', matched);
       btn.setAttribute('aria-pressed', String(matched));
     }
@@ -169,7 +169,7 @@ export function setupTheme({ state, el, api, showToast }) {
   window.addEventListener('keydown', (event) => {
     if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.code === 'KeyT') {
       const tag = String(document.activeElement?.tagName || '').toUpperCase();
-      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag) || document.activeElement?.isContentEditable) {
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag) || (document.activeElement instanceof HTMLElement && document.activeElement.isContentEditable)) {
         return;
       }
       event.preventDefault();
