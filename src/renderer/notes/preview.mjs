@@ -1,3 +1,4 @@
+import { parsePageLink } from '../../shared/attachments.mjs';
 const policy = {
   ALLOWED_TAGS: [
     '#text',
@@ -43,7 +44,6 @@ const policy = {
 };
 
 const inlineImage = /^data:image\/(?:png|jpeg|gif|webp);base64,[0-9a-z+/]+=*$/i;
-const pageLink = /^#page=(\d+)$/i;
 
 function webLink(value) {
   if (!/^https?:\/\/[^/\\\s]/i.test(value) || /[\\\x00-\x1f\x7f]/.test(value)) return false;
@@ -55,18 +55,16 @@ function webLink(value) {
   }
 }
 
-export function createNotePreview({ el, api, showToast, scrollToPage }) {
+export function createNotePreview({ el, api, showToast, openPage }) {
   const preview = el.notePreview;
   function openLink(event) {
     const link = event.target.closest('a');
     if (!link) return;
     event.preventDefault();
     const href = link.getAttribute('href') || '';
-    const page = href.match(pageLink);
-    if (page) {
-      const target = Number(page[1]);
-      scrollToPage(target, true, { persist: true });
-      showToast('📖 已跳转到 PDF 第 ' + target + ' 页');
+    const target = parsePageLink(href);
+    if (target) {
+      openPage(target).catch((err) => showToast('跳转失败。' + err.message));
     } else if (webLink(href)) {
       api.openNoteLink(href).catch(() => showToast('无法打开外部链接'));
     }
@@ -87,7 +85,7 @@ export function createNotePreview({ el, api, showToast, scrollToPage }) {
     // process converts local images to bytes, relative to its active vault.
     for (const node of fragment.querySelectorAll('[href], [src]')) {
       const href = node.getAttribute('href') || '';
-      if (node.tagName !== 'A' || (!pageLink.test(href) && !webLink(href))) node.removeAttribute('href');
+      if (node.tagName !== 'A' || (!parsePageLink(href) && !webLink(href))) node.removeAttribute('href');
       const src = node.getAttribute('src') || '';
       node.removeAttribute('src');
       if (node.tagName !== 'IMG' || !src) continue;

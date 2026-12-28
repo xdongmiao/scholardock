@@ -41,7 +41,6 @@ export function createReadingProgress({ state, api, showToast }) {
     if (previous?.page === next.page && previous.scale === next.scale) return;
     positions.set(paperId, next);
     pending.set(paperId, next);
-    state.bindings[paperId] = { ...state.bindings[paperId], lastPage: next.page, scale: next.scale };
     clearTimeout(timer);
     timer = setTimeout(() => {
       flush().catch((error) => showToast('阅读进度尚未保存。' + error.message));

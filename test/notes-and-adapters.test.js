@@ -276,7 +276,7 @@ test('1.5.0 multi-PDF classification and canonical paper variants', async () => 
   };
   const variants = getPaperVariants(paper);
   assert.equal(variants.length, 2);
-  assert.equal(variants[0].id, 'zotero:1:ABC123');
+  assert.equal(variants[0].id, 'zotero:1:ABC123::att:AAA');
   assert.equal(variants[1].id, 'zotero:1:ABC123::att:BBB');
   assert.equal(getCanonicalPaperId(variants[1]), 'zotero:1:ABC123');
   assert.equal(toCanonicalPaper(variants[1]).id, 'zotero:1:ABC123');

@@ -1,4 +1,6 @@
-import { getCanonicalPaperId, indexPaperVariants, resolvePaperVariant } from './paper-variants.mjs';
+import { pageLink } from '../shared/attachments.mjs';
+import { displayedPaper } from './reading-session.mjs';
+import { getCanonicalPaperId, indexPaperVariants } from './paper-variants.mjs';
 import { createAnnotationStore } from './annotation-store.mjs';
 
 export const ANNOTATION_COLORS = [
@@ -104,18 +106,8 @@ export function createAnnotationsController({
 
   function forActiveVariant(paper = state.activePaper) {
     if (!paper) return [];
-    const resolved = resolvePaperVariant(paper);
-    const canonicalPaperId = getCanonicalPaperId(resolved);
-    return (state.annotations || []).filter((ann) => {
-      if (ann.attachmentKey && (resolved.attachmentKey || Array.isArray(resolved.attachments))) {
-        return (
-          Boolean(resolved.attachmentKey) &&
-          getCanonicalPaperId(ann.canonicalPaperId || ann.paperId) === canonicalPaperId &&
-          ann.attachmentKey === resolved.attachmentKey
-        );
-      }
-      return ann.paperId === resolved.id;
-    });
+    const { resolveAnnotationPaper } = indexPaperVariants([paper]);
+    return forPaper(paper).filter((ann) => resolveAnnotationPaper(ann)?.id === paper.id);
   }
 
   function updateCount() {
@@ -147,7 +139,8 @@ export function createAnnotationsController({
         });
       }
     }
-    for (const pageView of tab.pdfViewer._pages || []) {
+    for (let i = 0; i < tab.pdfViewer.pagesCount; i++) {
+      const pageView = tab.pdfViewer.getPageView(i);
       if (!pageView?.div || !pageView?.viewport) continue;
       const page = pageView.id;
       let layer = pageView.div.querySelector('.sd-annotation-layer');
@@ -366,7 +359,7 @@ export function createAnnotationsController({
 
   async function createFromSelection(color = '#ffd400', { openEditor = false } = {}) {
     const selection = window.getSelection();
-    if (!selection || selection.rangeCount === 0 || !state.activePaper) return null;
+    if (!selection || selection.rangeCount === 0 || !displayedPaper(state)) return null;
     const range = selection.getRangeAt(0);
     const anchorEl =
       selection.anchorNode instanceof Element
@@ -477,7 +470,7 @@ export function createAnnotationsController({
       .map((line) => `> ${line}`)
       .join('\n');
     const lines = [
-      `#### ⭐ ${color?.label || '批注'}知识点 ([P.${ann.page}](#page=${ann.page})${variantBadge})`,
+      `#### ⭐ ${color?.label || '批注'}知识点 (${pageLink(ann.page, ann.attachmentKey)}${variantBadge})`,
     ];
     if (quoted) lines.push(quoted);
     if (ann.comment && ann.comment.trim()) lines.push('', escapeMarkdownPlainText(ann.comment.trim()));
@@ -616,10 +609,8 @@ export function createAnnotationsController({
     el.readerAnnotationsPanel.appendChild(filterBar);
 
     const list = forPaper();
-    const { resolveAnnotationPaper } = indexPaperVariants([
-      ...(state.localLibrary?.items || []),
-      ...(state.zoteroLibrary?.items || []),
-    ]);
+    // The sidebar only shows the current paper. Avoid indexing the entire library on every edit.
+    const { resolveAnnotationPaper } = indexPaperVariants(state.activePaper ? [state.activePaper] : []);
     for (const ann of list) {
       const card = document.createElement('div');
       card.className = 'annotation-card';

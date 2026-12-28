@@ -15,7 +15,8 @@ const {
   imageFormat,
 } = require('./local-files');
 const { NoteRepository } = require('./notes/repository');
-const annotations = require('./annotations');
+const { AnnotationRepository, validAnnotations } = require('./annotation-repository');
+const { startAnnotationWorker } = require('./annotation-worker');
 const { toCanonicalPaper } = require('./paper-variants');
 const {
   computeNoteContentVersion,
@@ -24,40 +25,7 @@ const {
   classifyFrontMatterOwnership,
 } = require('./notes/identity');
 
-const RENAME_RETRYABLE_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
-const retryWaitBuffer = new Int32Array(new SharedArrayBuffer(4));
-
-function renameWithWin32Retry(staged, target) {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      fs.renameSync(staged, target);
-      return;
-    } catch (err) {
-      if (process.platform !== 'win32' || attempt >= 3 || !RENAME_RETRYABLE_CODES.has(err && err.code)) {
-        throw err;
-      }
-      Atomics.wait(retryWaitBuffer, 0, 0, 15 * (attempt + 1));
-    }
-  }
-}
-
-function ensureDir(dirPath) {
-  if (!fs.existsSync(dirPath)) {
-    fs.mkdirSync(dirPath, { recursive: true });
-  }
-}
-
-function isRecord(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function validAnnotations(value) {
-  return (
-    isRecord(value.items) &&
-    Object.values(value.items).every(isRecord) &&
-    (value.tombstones === undefined || isRecord(value.tombstones))
-  );
-}
+const { JsonFiles, ensureDir, isRecord } = require('./json-files');
 
 function validLibrary(value) {
   return (
@@ -68,7 +36,8 @@ function validLibrary(value) {
 }
 
 class StorageService {
-  constructor({ userDataDir, defaultZoteroInfo, defaultDocumentsDir }) {
+  constructor({ userDataDir, defaultZoteroInfo, defaultDocumentsDir, backgroundAnnotations = false }) {
+    this.files = new JsonFiles();
     this.userDataDir = userDataDir;
     ensureDir(this.userDataDir);
 
@@ -101,7 +70,7 @@ class StorageService {
       authSessionResetV121: false,
     };
 
-    const loadedCfg = this._readJson(this.configPath, {});
+    const loadedCfg = this.files.read(this.configPath, {});
     delete loadedCfg.autoWatchClipboard;
     if (
       'notesDir' in loadedCfg &&
@@ -117,57 +86,47 @@ class StorageService {
     this.config = { ...this.defaultConfig, ...loadedCfg };
     ensureDir(this.config.notesDir);
 
-    this.bindings = this._readJson(this.bindingsPath, {}, (data) => Object.values(data).every(isRecord));
-    this.annotations = this._readJson(
+    this.bindings = this.files.read(this.bindingsPath, {}, (data) =>
+      Object.values(data).every(isRecord)
+    );
+    const annotations = this.files.read(
       this.annotationsPath,
       { items: {}, tombstones: {} },
       validAnnotations
     );
-    this.annotations.tombstones ??= {};
-    this.localLibrary = this._readJson(
+    annotations.tombstones ??= {};
+    this.localLibrary = this.files.read(
       this.localLibraryPath,
       { collections: [], items: [] },
       validLibrary
     );
 
+    this.annotationWorker = backgroundAnnotations
+      ? startAnnotationWorker(
+          this.annotationsPath,
+          this.files.versions.get(this.annotationsPath),
+          annotations
+        )
+      : null;
+    this.annotationRepository =
+      this.annotationWorker ??
+      new AnnotationRepository(annotations, (next) => this._writeJson(this.annotationsPath, next));
     this.notePaths = new NotePaths(this);
     this.notes = new NoteRepository(this.notePaths);
   }
 
-  _readJson(filePath, fallback, validate = isRecord) {
-    // A bad snapshot must never be mistaken for a first launch.
-    try {
-      const data = JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
-      if (!isRecord(data) || !validate(data)) throw new Error('数据结构不正确');
-      return data;
-    } catch (cause) {
-      if (cause.code === 'ENOENT') return fallback;
-      throw new Error(
-        '无法读取 ' + filePath + '。已停止加载，原文件保留。请检查权限或从备份恢复后重试。',
-        { cause }
-      );
-    }
-  }
-
   _writeJson(filePath, data) {
-    ensureDir(path.dirname(filePath));
-    const staged = filePath + '.' + crypto.randomUUID() + '.tmp';
-    let committed = false;
-    try {
-      fs.writeFileSync(staged, JSON.stringify(data, null, 2), { flag: 'wx', flush: true });
-      renameWithWin32Retry(staged, filePath);
-      committed = true;
-    } finally {
-      if (!committed) {
-        try {
-          fs.unlinkSync(staged);
-        } catch {}
-      }
-    }
+    this.files.write(filePath, data);
   }
 
-  flushAllNoteQueues() {
-    return this.notes.flush();
+  async flushAllNoteQueues() {
+    await this.notes.flush();
+    await this.annotationWorker?.flush();
+  }
+
+  async close() {
+    await this.flushAllNoteQueues();
+    await this.annotationWorker?.close();
   }
 
   persistBindings(next) {
@@ -322,6 +281,10 @@ class StorageService {
     }
   }
 
+  findBinding(paperId) {
+    return this.bindings[paperId];
+  }
+
   getBinding(paperId) {
     return (
       this.bindings[paperId] || {
@@ -336,25 +299,16 @@ class StorageService {
   }
 
   getAnnotationsStore() {
-    return { items: { ...this.annotations.items }, tombstones: { ...this.annotations.tombstones } };
+    return this.annotationRepository.read();
   }
-
   upsertAnnotation(record = {}) {
-    const { next, saved } = annotations.upsert(this.annotations, record);
-    this._writeJson(this.annotationsPath, next);
-    this.annotations = next;
-    return saved;
+    return this.annotationRepository.upsert(record);
   }
-
   deleteAnnotation(id) {
-    const next = annotations.remove(this.annotations, id);
-    this._writeJson(this.annotationsPath, next);
-    this.annotations = next;
-    return { ok: true, id: String(id).trim() };
+    return this.annotationRepository.remove(id);
   }
-
   mergeAnnotations(sources) {
-    return annotations.merge(this.annotations, sources);
+    return this.annotationRepository.merge(sources);
   }
 
   getAllBindings() {
@@ -401,7 +355,7 @@ class StorageService {
 
   importLocalPdfs(filePaths, { copyFile = false, collectionId = null } = {}) {
     const imported = [];
-    const items = [...this.localLibrary.items];
+    const additions = [];
     const normalizePdfPath = (value) => {
       try {
         const resolved = fs.realpathSync.native(value);
@@ -411,6 +365,13 @@ class StorageService {
         return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
       }
     };
+    const byPath = new Map();
+    if (!copyFile)
+      for (const item of this.localLibrary.items) {
+        if (!item.pdfPath) continue;
+        const key = normalizePdfPath(item.pdfPath);
+        if (!byPath.has(key)) byPath.set(key, item);
+      }
     for (const srcPath of filePaths) {
       let validPdf;
       try {
@@ -418,14 +379,12 @@ class StorageService {
       } catch {
         continue;
       }
-      if (!copyFile) {
-        const existing = items.find(
-          (item) => item.pdfPath && normalizePdfPath(item.pdfPath) === normalizePdfPath(validPdf)
-        );
-        if (existing) {
-          imported.push(existing);
-          continue;
-        }
+      // requirePdf has already resolved and validated the physical local path.
+      const normalized = process.platform === 'win32' ? validPdf.toLowerCase() : validPdf;
+      const existing = byPath.get(normalized);
+      if (existing) {
+        imported.push(existing);
+        continue;
       }
       const key = crypto.randomBytes(5).toString('hex').toUpperCase();
       let finalPdfPath = validPdf;
@@ -455,10 +414,11 @@ class StorageService {
         dateAdded: now,
         dateModified: now,
       };
-      items.unshift(item);
+      if (!copyFile) byPath.set(normalized, item);
+      additions.push(item);
       imported.push(item);
     }
-    if (items.length !== this.localLibrary.items.length) this._commitLocalItems(items);
+    if (additions.length) this._commitLocalItems([...additions.reverse(), ...this.localLibrary.items]);
     return imported;
   }
 
@@ -492,12 +452,11 @@ class StorageService {
       const asset = await this.saveCroppedImageAsset(paper, dataUrl, page, {
         expectedNotesDir: target.notesDir,
       });
+      const { pageLink } = await import('../shared/attachments.mjs');
       const block =
-        '#### 📸 截图摘录 ([P.' +
-        page +
-        '](#page=' +
-        page +
-        '))\n![P.' +
+        '#### 📸 截图摘录 (' +
+        pageLink(page, paper.attachmentKey) +
+        ')\n![P.' +
         page +
         ' 截图](' +
         asset.relMarkdownPath +

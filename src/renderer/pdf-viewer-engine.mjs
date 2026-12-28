@@ -17,17 +17,25 @@ function isRenderingCancelled(error) {
   );
 }
 
-function waitForEvent(eventBus, name, predicate = (_event) => true, timeout = 30000) {
+function waitForEvent(tab, name, predicate = (_event) => true, timeout = 30000) {
+  const {
+    eventBus,
+    abortController: { signal },
+  } = tab;
+  if (signal.aborted) return Promise.resolve(null);
   return new Promise((resolve) => {
     let timer = null;
     const done = (value) => {
       eventBus.off(name, onEvent);
+      signal.removeEventListener('abort', onAbort);
       if (timer) clearTimeout(timer);
       resolve(value);
     };
     const onEvent = (event) => {
       if (predicate(event)) done(event);
     };
+    const onAbort = () => done(null);
+    signal.addEventListener('abort', onAbort, { once: true });
     eventBus.on(name, onEvent);
     timer = setTimeout(() => done(null), timeout);
   });
@@ -526,7 +534,7 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
     if (pageView?.renderingState === RenderingStates.FINISHED && pageHasCanvas(pageView)) return;
     tab.pdfViewer.update();
     await waitForEvent(
-      tab.eventBus,
+      tab,
       'pagerendered',
       (event) => Number(event.pageNumber) === Number(pageNumber),
       30000
@@ -551,14 +559,18 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
       onPagesReady?.(existing);
       return existing;
     }
-    if (existing) await destroyTab(paper.id);
+    if (existing) await destroyTab(paper.id, existing);
+    if (openReqId !== state.paperOpenSeq) {
+      await pdfDoc.destroy();
+      return null;
+    }
     const targetPage = Math.min(pdfDoc.numPages, Math.max(1, Number(initialPage) || 1));
     const tab = makeTab(paper, pdfDoc, openReqId, scaleMode);
     tab.savedPage = targetPage;
     tabs.set(paper.id, tab);
     activate(tab);
     await tab.pagesInit.promise;
-    if (tab.destroyed) return tab;
+    if (tab.destroyed || openReqId !== state.paperOpenSeq) return tab;
 
     tab.savedPage = targetPage;
     tab.savedScaleMode = scaleMode || 'page-width';
@@ -602,7 +614,7 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
     const textLayerWait = hasRenderedTextLayer()
       ? Promise.resolve(true)
       : waitForEvent(
-          tab.eventBus,
+          tab,
           'textlayerrendered',
           (event) => Number(event.pageNumber) === Number(targetPage),
           2500
@@ -615,6 +627,7 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
     if (!hasRenderedTextLayer()) {
       await textLayerWait;
     }
+    if (tab.destroyed || openReqId !== state.paperOpenSeq) return tab;
     decoratePages(tab);
     tab.ready = true;
     tab.cold = false;
@@ -632,7 +645,7 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
       pageView.renderingState === RenderingStates.PAUSED
     ) {
       await waitForEvent(
-        tab.eventBus,
+        tab,
         'pagerendered',
         (event) => Number(event.pageNumber) === Number(pageNumber),
         30000
@@ -642,7 +655,7 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
     if (pageView.renderingState === RenderingStates.FINISHED) pageView.reset();
     try {
       const rendered = waitForEvent(
-        tab.eventBus,
+        tab,
         'pagerendered',
         (event) => Number(event.pageNumber) === Number(pageNumber),
         30000
@@ -667,14 +680,18 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
     return tabs.get(paperId) || null;
   }
 
-  async function destroyTab(paperId) {
+  async function destroyTab(paperId, expected = null) {
     const tab = tabs.get(paperId);
-    if (!tab) return;
+    if (!tab || (expected && expected !== tab)) return;
+    // Detach synchronously. A new session for this ID can start during pdfDoc.destroy().
+    tabs.delete(paperId);
+    tab.pagesInit?.resolve(null);
     if (activeTab === tab) {
       saveTabView(tab);
       activeTab = null;
       el.pdfPagesList.replaceChildren();
     }
+    tab.destroyed = true;
     detachScrollListener(tab);
     detachPdfViewerScroll(tab);
     if (tab.idleTimer) clearTimeout(tab.idleTimer);
@@ -694,16 +711,12 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
       await tab.pdfDoc?.destroy?.();
     } catch (_) {}
     tab.viewerEl.replaceChildren();
-    tab.destroyed = true;
-    tabs.delete(paperId);
     const i = backgroundLru.indexOf(tab);
     if (i >= 0) backgroundLru.splice(i, 1);
   }
 
   async function destroyAll() {
-    for (const paperId of [...tabs.keys()]) await destroyTab(paperId);
-    activeTab = null;
-    el.pdfPagesList.replaceChildren();
+    await Promise.all([...tabs.keys()].map((id) => destroyTab(id)));
   }
 
   function getStats(tab = activeTab) {
@@ -725,6 +738,7 @@ export function createPdfViewerEngine({ state, el, attachRegionCropListeners, on
 
   return {
     tabs,
+    setPage: (tab, page) => tab.pdfViewer._setCurrentPageNumber(page, false),
     get activeTab() {
       return activeTab;
     },

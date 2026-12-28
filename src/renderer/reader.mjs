@@ -1,3 +1,5 @@
+import { setupReaderActions } from './reader-actions.mjs';
+import { createReadingSession, displayedPaper } from './reading-session.mjs';
 import { PDF_CMAP_URL, PDF_STANDARD_FONT_URL, pdfjsLib } from './pdfjs-init.mjs';
 import { createPdfViewerEngine } from './pdf-viewer-engine.mjs';
 import { getCanonicalPaperId, getPaperVariants, resolvePaperVariant } from './paper-variants.mjs';
@@ -14,15 +16,14 @@ export function setupReader({
   showToast,
   notes,
   dispatchScreenshotForPaper,
-  renderPaperList,
   updateSessionBindUi,
   annotations,
-  openPaperFromUi,
   setViewMode,
   renderTopTabs,
   clampLayout,
   syncAiBounds,
 }) {
+  const session = createReadingSession(state);
   const progress = createReadingProgress({ state, api, showToast });
   const { flush: flushPendingProgress, schedule: persistReadingProgress } = progress;
   const {
@@ -51,6 +52,16 @@ export function setupReader({
     },
   });
   state.pdfViewerEngine = pdfEngine;
+  const { hideSelectionToolbar } = setupReaderActions({
+    state,
+    el,
+    api,
+    showToast,
+    notes,
+    annotations,
+    isAiSendReadyForActivePaper,
+    isNoteOperationReadyForActivePaper,
+  });
   const { setCropMode, attachRegionCropListeners } = setupRegionCrop({
     state,
     el,
@@ -89,7 +100,7 @@ export function setupReader({
   }
 
   function isAiSendReadyForActivePaper() {
-    if (!state.activePaper || state.readyPdfPaperId !== state.activePaper.id) {
+    if (!displayedPaper(state)) {
       return false;
     }
     if (state.isSwitchingNotesDir) {
@@ -106,9 +117,8 @@ export function setupReader({
 
   function syncAiSendControlsEnabled() {
     const aiSendReady = isAiSendReadyForActivePaper();
-    const noteReady = Boolean(
-      isNoteOperationReadyForActivePaper() && state.readyPdfPaperId === state.activePaper.id
-    );
+    const pdfReady = Boolean(displayedPaper(state) && !state.isSwitchingNotesDir);
+    const noteReady = Boolean(isNoteOperationReadyForActivePaper() && pdfReady);
     el.btnSendFullPdf.disabled = !aiSendReady;
     el.btnCropMode.disabled = !aiSendReady;
     if (!aiSendReady && state.cropMode) {
@@ -117,9 +127,14 @@ export function setupReader({
     for (const btn of el.selectionToolbar.querySelectorAll('button[data-action]')) {
       if (btn.dataset.action === 'note') {
         btn.disabled = !noteReady;
+      } else if (btn.dataset.action === 'annotate') {
+        btn.disabled = !pdfReady;
       } else {
         btn.disabled = !aiSendReady;
       }
+    }
+    for (const btn of el.selectionToolbar.querySelectorAll('button[data-highlight-color]')) {
+      btn.disabled = !pdfReady;
     }
   }
 
@@ -151,20 +166,27 @@ export function setupReader({
       btn.title = v.pdfPath || v.attachmentLabel || '';
       btn.disabled = !v.pdfExists;
       btn.addEventListener('click', () => {
-        if (paper && paper.id === v.id) return;
-        openPaperFromUi(v);
+        if (displayedPaper(state)?.id === v.id) return;
+        selectAndOpenPaper(v);
       });
       el.paperVariantsBar.appendChild(btn);
     }
   }
 
   function clearPdfViewer({ destroyAll = false, loadingText = '' } = {}) {
+    el.btnLegacyPosition.classList.add('hidden');
+    el.btnLegacyPosition.onclick = null;
+    el.contextStrip.classList.add('hidden');
     renderPaperVariantsBar(null);
     clearNavigationPanels({ loadingText });
     state.readyPdfPaperId = null;
 
     if (destroyAll) void pdfEngine.destroyAll();
-    else pdfEngine.deactivateActive();
+    else {
+      const active = pdfEngine.activeTab;
+      if (active && !active.ready) void pdfEngine.destroyTab(active.paper.id, active);
+      else pdfEngine.deactivateActive();
+    }
     state.currentRenderState = null;
 
     if (state.activeLoadingTask) {
@@ -186,39 +208,73 @@ export function setupReader({
     setReaderControlsEnabled(false);
   }
 
+  function updatePaperHeader(paper) {
+    el.activePaperTitle.textContent =
+      paper.attachmentLabel && paper.attachments?.length > 1
+        ? paper.title + ' [' + paper.attachmentLabel + ']'
+        : paper.title;
+    el.activePaperTitle.title = paper.title;
+    renderPaperVariantsBar(paper);
+  }
+
+  function refreshOpenPapers(papers, previousIds) {
+    const invalid = session.refresh(papers, previousIds);
+    if (invalid) {
+      hideSelectionToolbar();
+      clearPdfViewer();
+      el.contextStrip.classList.add('hidden');
+      el.emptyGuide.classList.remove('hidden');
+      void pdfEngine.destroyTab(state.activePaper.id);
+      showToast('当前附件已变更或移除，请重新打开文献。');
+    }
+    if (state.activePaper) updatePaperHeader(state.activePaper);
+    renderTopTabs();
+    syncAiSendControlsEnabled();
+  }
+
+  async function closePaperTab(paperId) {
+    const original = state.openPaperTabs.find((tab) => tab.paper.id === paperId);
+    if (!original || state.isSwitchingNotesDir) return;
+    try {
+      await annotations.flushPendingSaves();
+      await flushPendingProgress();
+      const result = await notes.flushPaperNoteDraft(paperId);
+      if (!result.ok || !state.openPaperTabs.includes(original)) return;
+    } catch (error) {
+      showToast('保存失败，已保留标签页。' + error.message);
+      return;
+    }
+    const closed = session.remove(paperId);
+    if (!closed) return;
+    if (closed.active) {
+      state.notePath = '';
+      clearPdfViewer();
+      hideSelectionToolbar();
+      el.noteEditor.disabled = el.btnCaptureAiReply.disabled = true;
+    }
+    progress.forget(paperId);
+    const disposed = pdfEngine.destroyTab(paperId);
+    if (!closed.active) renderTopTabs();
+    else if (closed.next) await selectAndOpenPaper(closed.next);
+    else setViewMode('workspace');
+    await disposed;
+  }
+
   async function selectAndOpenPaper(rawPaper) {
     const paper = resolvePaperVariant(rawPaper);
     if (!paper || !paper.id || state.isSwitchingNotesDir) return;
-    if (!state.activePaper || state.activePaper.id !== paper.id) {
-      clearNavigationPanels({ loadingText: paper.pdfExists ? '正在加载文献目录...' : '' });
-    }
-    try {
-      await flushPendingProgress();
-    } catch (error) {
-      showToast('阅读进度尚未保存，稍后会重试。' + error.message);
-    }
+    const { previous: prevPaper, sequence: openReqId } = session.activate(paper);
     setViewMode('reader');
-    const prevPaper = state.activePaper;
     const isSamePaper = Boolean(prevPaper && prevPaper.id === paper.id);
     const isSameCanonicalPaper = Boolean(
       prevPaper && getCanonicalPaperId(prevPaper) === getCanonicalPaperId(paper)
     );
-    const openReqId = ++state.paperOpenSeq;
 
     // Immediately reflect target paper selection and lock reader/send controls until ready
     state.noteReloadError = '';
     if (!isSamePaper) {
       state.notePath = '';
     }
-    state.activePaper = paper;
-    if (
-      Array.isArray(state.openPaperTabs) &&
-      !state.openPaperTabs.some((tab) => tab.paper.id === paper.id)
-    ) {
-      state.openPaperTabs.push({ paper: { ...paper } });
-    }
-    renderTopTabs();
-    state.readyPdfPaperId = null;
     state.aiState = {
       ...state.aiState,
       contextReady: isSameCanonicalPaper ? state.aiState.contextReady : false,
@@ -228,20 +284,20 @@ export function setupReader({
     if (!isSameCanonicalPaper && state.readerNavView !== 'annotations' && el.outlineSearchInput) {
       el.outlineSearchInput.value = '';
     }
-    renderPaperList();
     hideSelectionToolbar();
     clearPdfViewer({ loadingText: paper.pdfExists ? '正在加载文献目录...' : '' });
     annotations.renderPanel();
 
-    el.activePaperTitle.textContent =
-      paper.attachmentLabel && (paper.attachments?.length || 0) > 1
-        ? `${paper.title} [${paper.attachmentLabel}]`
-        : paper.title;
-    renderPaperVariantsBar(paper);
-    el.activePaperTitle.title = paper.title;
+    updatePaperHeader(paper);
     el.noteEditor.disabled = true;
     el.btnCaptureAiReply.disabled = true;
 
+    try {
+      await flushPendingProgress();
+    } catch (error) {
+      showToast('阅读进度尚未保存，稍后会重试。' + error.message);
+    }
+    if (openReqId !== state.paperOpenSeq) return;
     // 1. Flush any uncommitted note edits on the previous paper BEFORE loading the new paper
     if (prevPaper && prevPaper.id) {
       await notes.flushPaperNoteDraft(prevPaper.id);
@@ -262,8 +318,6 @@ export function setupReader({
           : {};
       const openRes = await api.openPaper(paper, openReqId, noteSession);
       if (openReqId !== state.paperOpenSeq) return;
-
-      state.bindings = openRes.allBindings || state.bindings;
 
       if (openingEpoch === state.notesDirEpoch) notes.showLoadedNote(paper, openRes.note);
 
@@ -319,16 +373,40 @@ export function setupReader({
       progress.remember(paper.id, savedPage, savedScale);
 
       await loadPdfFromPath(paper, savedPage, openReqId);
+      if (openReqId === state.paperOpenSeq && openRes.legacyPosition && displayedPaper(state)) {
+        offerLegacyPosition(paper, openRes.legacyPosition);
+      }
     } catch (err) {
       if (openReqId !== state.paperOpenSeq) return;
       showToast(`打开文献失败: ${err.message || err}`);
     }
   }
 
+  function offerLegacyPosition(paper, { page, scale }) {
+    if (page > state.totalPages) return;
+    const button = el.btnLegacyPosition;
+    button.textContent = '恢复旧版位置 · 第 ' + page + ' 页';
+    button.classList.remove('hidden');
+    button.onclick = async () => {
+      if (displayedPaper(state)?.id !== paper.id) return;
+      button.classList.add('hidden');
+      state.scaleMode = String(scale);
+      syncZoomSelectUi(state.scaleMode);
+      pdfEngine.setScale(state.currentRenderState, state.scaleMode);
+      scrollToPage(page, false, { persist: true });
+      try {
+        await flushPendingProgress();
+      } catch (error) {
+        showToast(error.message);
+      }
+    };
+  }
+
   async function loadPdfFromPath(paper, initialPage = 1, openReqId = state.paperOpenSeq) {
     const cached = pdfEngine.hasReady(paper.id, paper.pdfPath);
     if (cached) {
       const tab = pdfEngine.getSession(paper.id);
+      tab.paper = { ...paper };
       pdfEngine.activate(tab, { countCacheHit: true });
       state.pdfDoc = tab.pdfDoc;
       state.currentRenderState = tab;
@@ -407,8 +485,9 @@ export function setupReader({
         if (state.readerNavView === 'thumbnails') renderThumbnails(readyTab);
       },
     });
-    if (openReqId !== state.paperOpenSeq) {
-      await pdfEngine.destroyTab(paper.id);
+    if (!tab) return;
+    if (openReqId !== state.paperOpenSeq || tab.destroyed) {
+      await pdfEngine.destroyTab(paper.id, tab);
       return;
     }
     state.pdfDoc = tab.pdfDoc;
@@ -432,6 +511,28 @@ export function setupReader({
     annotations.renderPanel();
   }
 
+  async function openNotePage({ page, key }) {
+    const paper = state.activePaper;
+    if (!paper || state.isSwitchingNotesDir) return;
+    const target = key ? getPaperVariants(paper).find((p) => p.attachmentKey === key) : paper;
+    if (!target?.pdfExists) {
+      showToast('找不到摘录对应的 PDF 附件，请检查文献库。');
+      return;
+    }
+    if (displayedPaper(state)?.id !== target.id) {
+      const opening = selectAndOpenPaper(target);
+      const expected = state.paperOpenSeq;
+      await opening;
+      if (expected !== state.paperOpenSeq || displayedPaper(state)?.id !== target.id) return;
+    }
+    if (page > state.totalPages) {
+      showToast('该页码超出当前 PDF 的范围。');
+      return;
+    }
+    scrollToPage(page, true, { persist: true });
+    showToast('📖 已跳转到 PDF 第 ' + page + ' 页');
+  }
+
   async function rerenderAllPdfPages() {
     if (!state.pdfDoc || !state.activePaper || !state.currentRenderState) return;
     const keepPage = state.currentPage;
@@ -450,7 +551,7 @@ export function setupReader({
       tab.savedPage = clamped;
       tab.programmaticScrollUntil = performance.now() + 100;
       tab.fastScrolling = false;
-      tab.pdfViewer._setCurrentPageNumber?.(clamped, false);
+      pdfEngine.setPage(tab, clamped);
       el.pdfScrollContainer.scrollTop = Math.max(0, slot.offsetTop - 16);
       tab.pdfViewer.update();
       state.currentPage = clamped;
@@ -487,162 +588,6 @@ export function setupReader({
     if (state.pdfDoc && state.scaleMode === 'page-width') rerenderAllPdfPages();
   }
 
-  // ==================== TEXT SELECTION -> QUOTE / EXPLAIN / TRANSLATE / NOTE ====================
-  function hideSelectionToolbar() {
-    el.selectionToolbar.classList.add('hidden');
-    state.pendingSelection = null;
-  }
-
-  function detectSlotFromNode(node) {
-    let curr = node && (node.nodeType === 1 ? node : node.parentElement);
-    while (curr && curr !== document.body) {
-      if (curr.classList && curr.classList.contains('pdf-page-slot')) {
-        return curr;
-      }
-      curr = curr.parentElement;
-    }
-    return null;
-  }
-
-  document.addEventListener('mouseup', (e) => {
-    if (typeof e.button === 'number' && e.button !== 0) return;
-    if (el.selectionToolbar.contains(e.target)) return;
-    if (state.cropMode || e.altKey) return;
-    setTimeout(() => {
-      if (!state.activePaper || state.readyPdfPaperId !== state.activePaper.id) {
-        hideSelectionToolbar();
-        return;
-      }
-      const sel = window.getSelection();
-      const rawText = sel ? sel.toString().replace(/\s+\n/g, '\n').trim() : '';
-      if (!rawText || rawText.length < 2) {
-        hideSelectionToolbar();
-        return;
-      }
-      const selectionInsidePdf = [sel.anchorNode, sel.focusNode].some(
-        (node) => node && el.pdfPagesList.contains(node)
-      );
-      if (!selectionInsidePdf) {
-        return;
-      }
-      const slot = detectSlotFromNode(sel.anchorNode) || detectSlotFromNode(sel.focusNode);
-      if (!slot || slot.dataset.paperId !== state.activePaper.id) {
-        hideSelectionToolbar();
-        return;
-      }
-      const page = Number(slot.dataset.page) || state.currentPage;
-      const range = sel.getRangeAt(0);
-      const rect = range.getBoundingClientRect();
-
-      state.pendingSelection = {
-        text: rawText,
-        page,
-        paper: { ...state.activePaper },
-        openSeq: state.paperOpenSeq,
-      };
-      el.selectionToolbar.classList.remove('hidden');
-
-      const barRect = el.selectionToolbar.getBoundingClientRect();
-      let left = rect.left + rect.width / 2 - barRect.width / 2;
-      left = Math.max(12, Math.min(window.innerWidth - barRect.width - 12, left));
-      let top = rect.top - barRect.height - 10;
-      if (top < 54) top = rect.bottom + 10;
-
-      el.selectionToolbar.style.left = `${Math.round(left)}px`;
-      el.selectionToolbar.style.top = `${Math.round(top)}px`;
-    }, 15);
-  });
-
-  el.pdfScrollContainer.addEventListener('scroll', () => {
-    if (!el.selectionToolbar.classList.contains('hidden')) {
-      hideSelectionToolbar();
-    }
-  });
-
-  el.pdfScrollContainer.addEventListener('contextmenu', () => {
-    if (!el.selectionToolbar.classList.contains('hidden')) {
-      el.selectionToolbar.classList.add('hidden');
-    }
-  });
-
-  el.selectionToolbar.addEventListener('mousedown', (e) => {
-    e.preventDefault();
-  });
-
-  el.selectionToolbar.addEventListener('click', async (e) => {
-    const btn = e.target.closest('button[data-action]');
-    if (!btn || !state.pendingSelection || !state.activePaper) return;
-
-    const action = btn.dataset.action;
-    const { text, page, paper: originPaper, openSeq: originOpenSeq } = state.pendingSelection;
-
-    if (action === 'annotate') {
-      await annotations.createFromSelection('#ffd400', { openEditor: true });
-      hideSelectionToolbar();
-      window.getSelection()?.removeAllRanges();
-      return;
-    }
-
-    hideSelectionToolbar();
-    window.getSelection().removeAllRanges();
-
-    if (
-      !originPaper ||
-      originPaper.id !== state.activePaper.id ||
-      originOpenSeq !== state.paperOpenSeq
-    ) {
-      return;
-    }
-
-    if (action === 'note') {
-      if (!isNoteOperationReadyForActivePaper()) {
-        showToast('笔记目录正在切换或尚未就绪，请稍候重试');
-        return;
-      }
-      const quoted = text
-        .split(/\r?\n/)
-        .map((l) => `> ${l}`)
-        .join('\n');
-      const block = `#### 📌 原文摘录 ([P.${page}](#page=${page}))\n${quoted}\n`;
-      try {
-        const ok = await notes.appendToCurrent(originPaper, originOpenSeq, (options) =>
-          api.appendNote(originPaper, block, options)
-        );
-        if (!ok) return;
-        showToast(`📝 已摘录第 ${page} 页片段到底部 Markdown 笔记`);
-      } catch (err) {
-        showToast(`写入摘录失败: ${err.message || err}`);
-      }
-      return;
-    }
-
-    if (!isAiSendReadyForActivePaper()) {
-      showToast('右侧目标对话页面正在切换或尚未就绪，请稍候重试');
-      return;
-    }
-
-    try {
-      const res = await api.sendQuoteToAi({
-        paper: originPaper,
-        page,
-        selectedText: text,
-        mode: action,
-        expectedProvider: state.aiState.provider,
-      });
-      if (res && res.confirmed) {
-        showToast(
-          action === 'quote'
-            ? `💬 已将第 ${page} 页引用填入右侧输入框，输入你的问题按回车即可`
-            : `✨ 已将第 ${page} 页学术提示词填入右侧 AI 输入框，按回车即可发送`
-        );
-      } else {
-        showToast(`💬 已尝试向右侧输入框粘贴第 ${page} 页引用（请确认内容已填入后发送）`);
-      }
-    } catch (err) {
-      showToast(`发送引用失败: ${err.message || err}`);
-    }
-  });
-
   // ==================== TOOLBAR BUTTONS & FULL-PDF CONTEXT BRIDGE ====================
   el.btnPrevPage.addEventListener('click', () =>
     scrollToPage(state.currentPage - 1, false, { persist: true })
@@ -673,23 +618,16 @@ export function setupReader({
     return Number.isFinite(live) && live > 0 ? live : 1.0;
   }
 
-  el.btnZoomIn.addEventListener('click', async () => {
-    const base = resolveCurrentNumericScale();
-    state.numericScale = Math.min(3.0, Math.round((base + 0.2) * 100) / 100);
+  function adjustZoom(delta) {
+    const next = Math.round((resolveCurrentNumericScale() + delta) * 100) / 100;
+    state.numericScale = Math.min(3, Math.max(0.5, next));
     state.scaleMode = String(state.numericScale);
     syncZoomSelectUi(state.scaleMode);
     persistReadingProgress({ scale: state.scaleMode });
-    await rerenderAllPdfPages();
-  });
-
-  el.btnZoomOut.addEventListener('click', async () => {
-    const base = resolveCurrentNumericScale();
-    state.numericScale = Math.max(0.5, Math.round((base - 0.2) * 100) / 100);
-    state.scaleMode = String(state.numericScale);
-    syncZoomSelectUi(state.scaleMode);
-    persistReadingProgress({ scale: state.scaleMode });
-    await rerenderAllPdfPages();
-  });
+    return rerenderAllPdfPages();
+  }
+  el.btnZoomIn.addEventListener('click', () => adjustZoom(0.2));
+  el.btnZoomOut.addEventListener('click', () => adjustZoom(-0.2));
 
   el.btnCropMode.addEventListener('click', () => setCropMode(!state.cropMode));
   el.btnNavOutline.addEventListener('click', () => setReaderNavView('outline'));
@@ -699,14 +637,6 @@ export function setupReader({
     if (state.readerNavView === 'annotations') annotations.filterPanel(el.outlineSearchInput.value);
     else filterOutlineTree(el.outlineSearchInput.value);
   });
-  for (const button of el.selectionToolbar.querySelectorAll('button[data-highlight-color]')) {
-    button.addEventListener('click', async (ev) => {
-      ev.stopPropagation();
-      await annotations.createFromSelection(button.dataset.highlightColor, { openEditor: false });
-      hideSelectionToolbar();
-      window.getSelection()?.removeAllRanges();
-    });
-  }
   el.btnToggleNav.addEventListener('click', () => toggleReaderNav());
   el.btnCollapseNav?.addEventListener('click', () => toggleReaderNav(false));
   window.addEventListener('keydown', (event) => {
@@ -726,64 +656,14 @@ export function setupReader({
     }
   });
 
-  el.btnSendFullPdf.addEventListener('click', async () => {
-    const targetPaper = state.activePaper;
-    if (!targetPaper || !targetPaper.pdfPath || !isAiSendReadyForActivePaper()) return;
-    try {
-      const res = await api.sendFullPdfToAi({
-        pdfPath: targetPaper.pdfPath,
-        paperId: targetPaper.id,
-        expectedProvider: state.aiState.provider,
-      });
-      if (res && res.confirmed) {
-        showToast('📎 整篇 PDF 附件已在右侧 AI 输入框确认就绪！', 3400);
-      } else {
-        showToast(
-          '📎 已尝试将整篇 PDF 粘贴至右侧 AI（若网页未直接挂载附件，可按住此按钮直接拖入右侧网页）',
-          4000
-        );
-      }
-    } catch (err) {
-      showToast(`投喂 PDF 失败: ${err.message || err}`);
-    }
-  });
-
-  el.btnSendFullPdf.addEventListener('dragstart', (e) => {
-    e.preventDefault();
-    state.nativePdfDragActive = true;
-    const clearNativePdfDrag = () => {
-      state.nativePdfDragActive = false;
-    };
-    window.addEventListener('dragend', clearNativePdfDrag, { once: true });
-    setTimeout(clearNativePdfDrag, 3000);
-    if (state.activePaper && state.activePaper.pdfPath && isAiSendReadyForActivePaper()) {
-      api.startPdfNativeDrag(state.activePaper.pdfPath);
-    }
-  });
-
-  el.btnCopyPdfPath.addEventListener('click', async () => {
-    if (state.activePaper && state.activePaper.pdfPath) {
-      await api.copyFilePath(state.activePaper.pdfPath);
-      showToast('已复制 PDF 路径，点击右侧网页上传按钮后可直接 Ctrl+V 打开');
-    }
-  });
-
-  el.btnRevealPdf.addEventListener('click', () => {
-    if (state.activePaper && state.activePaper.pdfPath) {
-      api.revealFile(state.activePaper.pdfPath);
-    }
-  });
-
   return {
     selectAndOpenPaper,
+    openNotePage,
     rerenderAllPdfPages,
     hideSelectionToolbar,
     clearPdfViewer,
-    closePaperTab: async (paperId) => {
-      if (state.activePaper?.id === paperId) clearPdfViewer();
-      await pdfEngine.destroyTab(paperId);
-      progress.forget(paperId);
-    },
+    closePaperTab,
+    refreshOpenPapers,
     getPdfRenderStats: () => pdfEngine.getStats(),
     toggleReaderNav,
     flushPendingProgress,

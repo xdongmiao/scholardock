@@ -2,6 +2,7 @@
 
 module.exports = {
   id: 'claude',
+  label: '◈ Claude',
   name: 'Claude',
   homeUrl: 'https://claude.ai/new',
   selectors: [

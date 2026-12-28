@@ -1,6 +1,14 @@
-# ScholarDock 1.7.2
+# ScholarDock 1.8.0
 
 Windows x64 便携版。左栏管理 Zotero 和本地文献，中间阅读 PDF、摘录和编辑 Markdown，右栏可登录 Gemini、ChatGPT 或 Claude 网页版。
+
+## 1.8.0 更新与升级提示
+
+- 打开多份 PDF 时，每个附件都有稳定标识。在 Zotero 增加译版或原版后刷新，正在阅读的文件、进度、批注和整篇投喂仍指向同一个附件。如果当前文件被移除或路径改变，需要重新打开才能继续投喂。
+- 从 1.7.2 及更早版本升级时，请先完全退出旧版，备份笔记和配置，再从新目录启动。旧版的首份 PDF 可能只记录了文献级页码。无法确认所属附件时，新版保留原记录，请在正确的 PDF 路径栏点击「恢复旧版位置」取回页码和缩放。已有独立进度的附件不显示这个按钮。
+- 新增的摘录、截图和带附件标识的批注可从共享笔记跳回来源附件。旧的纯页码链接继续在当前 PDF 内跳转。
+- 再次启动会唤回已有窗口。应用运行期间请勿手工修改配置、批注或文献绑定 JSON。如检测到外部改写，应用会停止覆盖，请先另存未保存内容，再关闭并核对数据。Markdown 笔记仍支持外部编辑。
+- 优化多文件导入。批注在后台线程串行写入，成功落盘后界面才确认保存。关闭最后一个加载中的标签会取消该次打开请求。
 
 ## 1.7.2 更新
 
@@ -47,20 +55,23 @@ npm start
 npm run check
 npm run pack:win
 npm run verify:win
-npm run verify:win -- .\dist\1.7.2\ScholarDock-win32-x64-portable.zip
+npm run verify:win -- .\dist\1.8.0\ScholarDock-win32-x64-portable.zip
 ```
 
-`npm run check` 依次运行 ESLint、TypeScript 的 JavaScript 类型检查、格式检查及测试。`npm run format` 统一格式。打包产物位于 `dist/<版本号>/`，不会覆盖旧版本目录。新版本请在新的目录中解压。
+`npm run check` 依次运行 ESLint、TypeScript 的 JavaScript 类型检查、格式检查及测试。`npm run format` 统一格式。打包时在临时目录同时生成便携版、源码包和 `SHA256SUMS.txt`，逐项验证后保存到 `dist/<版本号>/`。同名版本目录已经存在时，请先移走旧构建或更新版本号。默认验证命令核对两份压缩包的摘要及源码内容，并从便携 ZIP 解压后执行离线测试。
 
 `npm test` 包含隐藏窗口、合成 PDF、临时 SQLite 库和本地模拟网页测试。验证脚本比对源码，使用便携版的运行时加载原生依赖，再用项目的 Electron 和打包资源测试临时 SQLite 数据库、PDF 正文、本地目录联接下的 Markdown 预览与截图、含百分号的图片名、笔记写入和替换前的备份正文。测试不需要真实 AI 账号，所有 AI 回归页面只访问 127.0.0.1 本地模拟服务。实际网页更新可能改变输入框和登录流程。
 
 ## 开发入口
 
+- `types/bridge.d.ts` 定义主窗口与 preload 的调用约定。阅读与 AI 相关的 IPC 注册在 `src/main/ipc/`，由主窗口统一检查来源。preload 和共享附件代码另行通过严格类型检查。
+- `src/renderer/reading-session.mjs` 负责活动文献、标签列表和打开序号。页面交互使用已加载的文档快照，附件身份与页码链接规则在 `src/shared/attachments.mjs`。
+- `src/renderer/notes/reconcile.mjs` 根据文献、目录、草稿版本和磁盘写入结果决定追加内容的归属，模块本身不操作界面或磁盘。
 - `src/renderer/app.js` 组装阅读器、布局、文献库、AI 面板及设置。笔记会话、草稿版本、状态提示及截图重试位于 `src/renderer/notes/`。
 - `src/main/notes/` 负责笔记归属检查、文件映射、按文献排队、冲突副本与文件替换。通过 `StorageService` 调用，避免在 IPC 内直接改写 Markdown。
 - `src/main/ai/providers/` 分别维护服务地址、会话标识和消息输入框选择器。页面交互与剪贴板投递位于 `src/main/ai/`，`ai-bridge.js` 管理窗口，`ai/navigation-state.js` 负责识别导航完成、过期请求和会话归属。
 - `src/main/settings.js` 统一处理设置提交与代理失败恢复。
 - `src/main/zotero-service.js` 负责查询 SQLite 文献库。`zotero/` 中的模块分别处理数据库快照、元数据与本地 API 补充读取。
-- `src/main/annotations.js` 管理批注格式与来源合并。渲染进程用 `annotation-store.mjs` 按批注排队，只将成功提交的修改合并到刷新结果中。
+- `src/main/annotations.js` 管理批注格式与来源合并。桌面应用通过 `annotation-worker.js` 调用同一套批注仓库，避免在主进程同步序列化整个文件。渲染进程用 `annotation-store.mjs` 按批注排队，只将成功提交的修改合并到刷新结果中。
 - 阅读器在 `src/renderer/reader.mjs` 中协调文献打开与交互。`reading-progress.mjs` 管理进度写入，`reader-navigation.mjs` 维护目录和缩略图，`region-crop.mjs` 处理框选与坐标换算。
 - 同一文献的不同 PDF 共享 Markdown 与 AI 会话，阅读进度和高亮位置按附件隔离。涉及异步回调时，在用户点击时记录来源及打开序号，提交前检查目标是否仍然有效。

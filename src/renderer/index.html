@@ -143,6 +143,7 @@
       <div id="context-bridge-bar" class="context-strip hidden">
         <span id="context-strip-text"></span>
         <div class="context-strip-actions">
+          <button id="btn-legacy-position" class="link-btn hidden" title="旧版没有记录附件标识。确认页码属于当前文件后，点击恢复阅读位置和缩放。"></button>
           <button id="btn-copy-pdf-path" class="link-btn" title="复制本地 PDF 绝对路径（点网页上传按钮时可直接 Ctrl+V 打开）">复制路径</button>
           <button id="btn-reveal-pdf" class="link-btn" title="在资源管理器中定位此 PDF">打开位置</button>
         </div>
@@ -240,11 +241,7 @@
     <aside id="right-pane" class="pane-right">
       <header class="ai-header">
         <div class="ai-tabs-row">
-          <div class="provider-tabs">
-            <button class="provider-tab active" data-provider="gemini">✦ Gemini 网页端</button>
-            <button class="provider-tab" data-provider="chatgpt">◎ ChatGPT 网页端</button>
-            <button class="provider-tab" data-provider="claude">◈ Claude</button>
-          </div>
+          <div id="provider-tabs" class="provider-tabs"></div>
           <div class="browser-nav-btns">
             <button id="btn-ai-back" class="icon-btn" title="后退">←</button>
             <button id="btn-ai-forward" class="icon-btn" title="前进">→</button>

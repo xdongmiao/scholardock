@@ -131,7 +131,7 @@ async function main() {
 
   // Open Original variant
   await run('document.querySelectorAll(".paper-card .paper-variant-btn")[0].click()');
-  for (let i = 0; i < 120 && !(await run('window.__scholarDockDebug.getState().readyPdfPaperId === "zotero:1:ANN160"')); i++) {
+  for (let i = 0; i < 120 && !(await run('window.__scholarDockDebug.getState().readyPdfPaperId === "zotero:1:ANN160::att:O1"')); i++) {
     await new Promise((r) => setTimeout(r, 25));
   }
   const before = await run('document.querySelector("#note-editor").value');
@@ -259,7 +259,7 @@ async function main() {
   await new Promise((resolve) => setTimeout(resolve, 180));
   const orphanAfter = await run("({ count: window.__scholarDockDebug.getState().annotations.filter((a) => a.id === 'ann:orphan').length, active: window.__scholarDockDebug.getState().activePaper.id })");
   assert.equal(orphanAfter.count, 0);
-  assert.equal(orphanAfter.active, paper.id);
+  assert.equal(orphanAfter.active, paper.id + '::att:O1');
 
   // 1.6.1 refresh merge keeps mutations recorded while a stale snapshot is pending.
   const refreshCheck = await run("(async () => { const st = window.__scholarDockDebug.getState(); const oldRefresh = window.scholarDock.refreshLibrary; const stale = [{ id: 'ann:refresh', paperId: 'local:WIDE160', canonicalPaperId: 'local:WIDE160', page: 1, rects: [], pageSegments: [], nextPageRects: [], text: 'old', comment: 'old', tags: [], color: '#ffd400', promoted: false }]; st.annotations = stale.slice(); window.scholarDock.refreshLibrary = () => new Promise((resolve) => setTimeout(() => resolve({ zoteroLibrary: st.zoteroLibrary, localLibrary: st.localLibrary, zoteroPing: st.zoteroPing, bindings: st.bindings, annotations: stale }), 80)); const pending = window.__scholarDockDebug.refreshLibrary(); st.annotationMutationSeq += 1; st.annotationMutationLog.push({ seq: st.annotationMutationSeq, operation: 'upsert', annotationId: 'ann:refresh', record: { ...stale[0], comment: 'during-refresh' } }); st.annotationMutationSeq += 1; st.annotationMutationLog.push({ seq: st.annotationMutationSeq, operation: 'delete', annotationId: 'ann:deleted-during-refresh', record: null }); await pending; window.scholarDock.refreshLibrary = oldRefresh; const current = st.annotations.find((a) => a.id === 'ann:refresh'); return { comment: current?.comment, deleted: st.annotations.some((a) => a.id === 'ann:deleted-during-refresh') }; })()");

@@ -1,12 +1,12 @@
 'use strict';
 
-const { WebContentsView, session, shell } = require('electron');
+const { session } = require('electron');
 const { createSystemClipboardAdapter } = require('./ai/clipboard');
 const { buildValidPdfDragIconBuffer, getPdfDragIcon } = require('./ai/drag-icon');
 const { loadErrorPage } = require('./ai/load-error');
 const { PasteService } = require('./ai/paste');
 const { NavigationState } = require('./ai/navigation-state');
-const { attachContextMenu } = require('./context-menu');
+const { createProviderView, wireProviderEvents } = require('./ai/view');
 const {
   AI_PROVIDERS,
   getProviderSpec,
@@ -232,51 +232,14 @@ class AiWebViewManager {
     const meta = this._getMeta(provider);
     const st = this.navigation.get(provider);
 
-    const view = new WebContentsView({
-      webPreferences: {
-        partition: this.partitionName,
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-        spellcheck: true,
-      },
-    });
-
-    view.webContents.setWindowOpenHandler(({ url }) => {
-      if (isAuthOrSameAppPopup(url, this.providers)) {
-        return {
-          action: 'allow',
-          overrideBrowserWindowOptions: {
-            width: 540,
-            height: 700,
-            parent: this.mainWindow,
-            autoHideMenuBar: true,
-            webPreferences: {
-              partition: this.partitionName,
-              contextIsolation: true,
-              nodeIntegration: false,
-              sandbox: true,
-            },
-          },
-        };
-      }
-      if (/^https?:\/\//i.test(url)) {
-        shell.openExternal(url);
-      }
-      return { action: 'deny' };
-    });
-
-    attachContextMenu(view.webContents, {
-      getWindow: () => this.mainWindow,
-      allowNavigation: true,
-      onReload: () => {
+    const view = createProviderView({
+      mainWindow: this.mainWindow,
+      providers: this.providers,
+      partitionName: this.partitionName,
+      onReload: (target) => {
         if (this.activeProvider === provider) this.navigate('reload');
-        else view.webContents.reload();
+        else target.webContents.reload();
       },
-    });
-
-    view.webContents.on('did-create-window', (childWindow) => {
-      attachContextMenu(childWindow.webContents, { getWindow: () => childWindow });
     });
 
     const handleViewEvent = (eventType, navigatedUrl = '') => {
@@ -292,45 +255,27 @@ class AiWebViewManager {
       const activeLoad = st.activeLoad;
       const isCommittedNavigation = eventType === 'did-navigate' || eventType === 'did-navigate-in-page';
 
-      // Guard 1: If a stale DIFFERENT thread navigation committed while transitioning, suppress & re-enforce with strict retry cap.
-      // Same-thread query-parameter redirects (`isSameConversationTarget`) are accepted without re-requesting;
-      // server redirects from a bound thread back to home/login (`!isSpecificConversationUrl`) settle once into `boundSessionInvalid`.
+      // Only retry a different thread. Login/home redirects must settle normally.
       if (
         isCommittedNavigation &&
         st.isTransitioning &&
-        activeLoad &&
-        activeLoad.epoch === this.paperContextEpoch
+        activeLoad?.epoch === this.paperContextEpoch &&
+        isSpecificConversationUrl(provider, currentUrl, this.providers) &&
+        (activeLoad.kind === 'blank' ||
+          (activeLoad.kind === 'bound' &&
+            !isSameConversationTarget(provider, currentUrl, activeLoad.targetUrl, this.providers)))
       ) {
-        if (
-          activeLoad.kind === 'blank' &&
-          isSpecificConversationUrl(provider, currentUrl, this.providers)
-        ) {
-          this.navigation.suppress(this.currentPaperId, provider, currentUrl);
-          if ((activeLoad.retryCount || 0) < MAX_NAV_ENFORCE_RETRIES) {
-            this._loadUrlTracked(provider, view, activeLoad.targetUrl, {
-              ...activeLoad,
-              retryCount: (activeLoad.retryCount || 0) + 1,
-            });
-            return;
-          }
-        }
-        if (
-          activeLoad.kind === 'bound' &&
-          !isSameConversationTarget(provider, currentUrl, activeLoad.targetUrl, this.providers) &&
-          isSpecificConversationUrl(provider, currentUrl, this.providers)
-        ) {
-          this.navigation.suppress(this.currentPaperId, provider, currentUrl);
-          if ((activeLoad.retryCount || 0) < MAX_NAV_ENFORCE_RETRIES) {
-            this._loadUrlTracked(provider, view, activeLoad.targetUrl, {
-              ...activeLoad,
-              retryCount: (activeLoad.retryCount || 0) + 1,
-            });
-            return;
-          }
+        this.navigation.suppress(this.currentPaperId, provider, currentUrl);
+        if (activeLoad.retryCount < MAX_NAV_ENFORCE_RETRIES) {
+          this._loadUrlTracked(provider, view, activeLoad.targetUrl, {
+            ...activeLoad,
+            retryCount: activeLoad.retryCount + 1,
+          });
+          return;
         }
       }
 
-      // Guard 2: Unified settlement when loading stops
+      // Unified settlement when loading stops
       if (eventType === 'did-stop-loading' && !view.webContents.isLoading()) {
         if (!activeLoad || activeLoad.epoch === this.paperContextEpoch) {
           this.navigation.complete(provider, activeLoad, currentUrl);
@@ -386,43 +331,13 @@ class AiWebViewManager {
       this.onStateChange(this._buildPublicState(provider, view, { autoBound }));
     };
 
-    view.webContents.on('did-navigate', (_ev, url) => handleViewEvent('did-navigate', url));
-    view.webContents.on('did-navigate-in-page', (_ev, url, isMainFrame) => {
-      if (isMainFrame === false) return;
-      handleViewEvent('did-navigate-in-page', url);
+    wireProviderEvents(view, {
+      provider,
+      navigation: this.navigation,
+      partitionName: this.partitionName,
+      meta,
+      handleViewEvent,
     });
-    view.webContents.on('did-start-loading', () => handleViewEvent('did-start-loading'));
-    view.webContents.on('did-stop-loading', () => handleViewEvent('did-stop-loading'));
-    view.webContents.on('page-title-updated', () => handleViewEvent('page-title-updated'));
-
-    view.webContents.on(
-      'did-fail-load',
-      async (_ev, errorCode, errorDescription, validatedURL, isMainFrame) => {
-        if (!isMainFrame || errorCode === -3) return;
-        if (st.activeLoad && !st.activeLoad.started) return;
-        const token = st.transitionToken;
-        if (!this.navigation.settle(provider, token)) return;
-        if (String(validatedURL || '').startsWith('data:')) return;
-        const targetUrl = validatedURL || meta.homeUrl;
-        let resolvedProxy = 'SYSTEM';
-        try {
-          resolvedProxy = await session.fromPartition(this.partitionName).resolveProxy(targetUrl);
-        } catch (_) {}
-
-        if (st.transitionToken === token && !view.webContents.isDestroyed()) {
-          st.failedUrl = targetUrl;
-          const page = loadErrorPage({
-            name: meta.name,
-            targetUrl,
-            errorDescription,
-            errorCode,
-            resolvedProxy,
-          });
-          await view.webContents.loadURL(page).catch(() => {});
-        }
-      }
-    );
-
     this.views.set(provider, view);
     const startUrl = initialUrl || meta.homeUrl;
     this._loadUrlTracked(provider, view, startUrl, {

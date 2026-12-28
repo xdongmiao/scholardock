@@ -1,7 +1,20 @@
 import { getCanonicalPaperId } from './paper-variants.mjs';
 export function setupAiPanel({ state, api, el, showToast, syncAiSendControlsEnabled, renderPaperList }) {
+  function mountProviders(list) {
+    el.providerTabs.replaceChildren(
+      ...list.map(({ id, label }) => {
+        const tab = document.createElement('button');
+        tab.type = 'button';
+        tab.className = 'provider-tab';
+        tab.dataset.provider = id;
+        tab.textContent = label;
+        return tab;
+      })
+    );
+    updateProviderTabsUi(state.aiState.provider);
+  }
   function updateProviderTabsUi(provider) {
-    for (const tab of el.providerTabs) {
+    for (const tab of el.providerTabs.children) {
       tab.classList.toggle('active', tab.dataset.provider === provider);
     }
   }
@@ -70,25 +83,24 @@ export function setupAiPanel({ state, api, el, showToast, syncAiSendControlsEnab
     }
   }
 
-  for (const tab of el.providerTabs) {
-    tab.addEventListener('click', async () => {
-      const provider = tab.dataset.provider;
-      state.aiState.provider = provider;
-      state.aiState.contextReady = false;
-      updateProviderTabsUi(provider);
+  el.providerTabs.addEventListener('click', async (event) => {
+    const provider = event.target.closest('.provider-tab')?.dataset.provider;
+    if (!provider) return;
+    state.aiState.provider = provider;
+    state.aiState.contextReady = false;
+    updateProviderTabsUi(provider);
+    updateSessionBindUi();
+    syncAiSendControlsEnabled();
+    const res = await api.switchAiProvider(provider);
+    if (res && res.provider === state.aiState.provider) {
+      state.aiState.url = res.url;
+      if (typeof res.contextReady === 'boolean') {
+        state.aiState.contextReady = res.contextReady;
+      }
       updateSessionBindUi();
       syncAiSendControlsEnabled();
-      const res = await api.switchAiProvider(provider);
-      if (res && res.provider === state.aiState.provider) {
-        state.aiState.url = res.url;
-        if (typeof res.contextReady === 'boolean') {
-          state.aiState.contextReady = res.contextReady;
-        }
-        updateSessionBindUi();
-        syncAiSendControlsEnabled();
-      }
-    });
-  }
+    }
+  });
 
   el.btnAiBack.addEventListener('click', () => api.navigateAi('back'));
   el.btnAiForward.addEventListener('click', () => api.navigateAi('forward'));
@@ -171,5 +183,5 @@ export function setupAiPanel({ state, api, el, showToast, syncAiSendControlsEnab
     syncAiSendControlsEnabled();
   });
 
-  return { updateSessionBindUi, updateProviderTabsUi };
+  return { updateSessionBindUi, mountProviders };
 }

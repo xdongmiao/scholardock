@@ -10,6 +10,7 @@ export function setupLibrary({
   annotations,
   scrollToPage,
   renderTopTabs,
+  refreshOpenPapers,
 }) {
   function getAllPapersCombined() {
     const zItems = (state.zoteroLibrary && state.zoteroLibrary.items) || [];
@@ -354,25 +355,22 @@ export function setupLibrary({
       el.paperList.appendChild(card);
     }
   }
-  async function refreshLibrary() {
-    const libs = await refreshSnapshot(state, api);
-    if (!libs) return;
+  function applySnapshot(libs) {
     state.zoteroLibrary = libs.zoteroLibrary;
     state.localLibrary = libs.localLibrary;
     state.zoteroPing = libs.zoteroPing;
     state.bindings = libs.bindings;
-    const { byId } = indexPaperVariants(getAllPapersCombined());
-    state.openPaperTabs = (state.openPaperTabs || []).map((tab) => {
-      const next = byId.get(tab.paper.id);
-      return next ? { ...tab, paper: { ...tab.paper, ...next } } : tab;
-    });
-    if (state.activePaper) {
-      const nextActive = byId.get(state.activePaper.id);
-      if (nextActive) state.activePaper = { ...state.activePaper, ...nextActive };
-    }
+  }
+
+  async function refreshLibrary() {
+    const libs = await refreshSnapshot(state, api);
+    if (!libs) return;
+    const previousIds = new Set(getAllPapersCombined().map((p) => p.id));
+    applySnapshot(libs);
+    refreshOpenPapers?.(getAllPapersCombined(), previousIds);
     updateZoteroStatusBadge();
     renderCollections();
-    renderPaperList();
+    if (state.viewMode !== 'reader') renderPaperList();
     annotations?.renderAll();
     if (state.readerNavView === 'annotations') annotations?.renderPanel();
   }
@@ -434,5 +432,5 @@ export function setupLibrary({
     });
   }
 
-  return { renderCollections, renderPaperList, updateZoteroStatusBadge, refreshLibrary };
+  return { applySnapshot, renderCollections, renderPaperList, updateZoteroStatusBadge, refreshLibrary };
 }

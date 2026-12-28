@@ -1,4 +1,5 @@
-import { getCanonicalPaperId, resolvePaperVariant } from './paper-variants.mjs';
+import { displayedPaper } from './reading-session.mjs';
+import { getCanonicalPaperId } from './paper-variants.mjs';
 import { createNotePreview } from './notes/preview.mjs';
 import { createNoteState } from './notes/state.mjs';
 import { createNoteSessions } from './notes/sessions.mjs';
@@ -131,6 +132,7 @@ const el = {
 
   contextStrip: document.getElementById('context-bridge-bar'),
   contextStripText: document.getElementById('context-strip-text'),
+  btnLegacyPosition: document.getElementById('btn-legacy-position'),
   btnCopyPdfPath: document.getElementById('btn-copy-pdf-path'),
   btnRevealPdf: document.getElementById('btn-reveal-pdf'),
 
@@ -160,7 +162,7 @@ const el = {
   btnAnnToNote: document.getElementById('btn-ann-to-note'),
   btnAnnAiCard: document.getElementById('btn-ann-ai-card'),
 
-  providerTabs: document.querySelectorAll('.provider-tab'),
+  providerTabs: document.getElementById('provider-tabs'),
   btnAiBack: document.getElementById('btn-ai-back'),
   btnAiForward: document.getElementById('btn-ai-forward'),
   btnAiReload: document.getElementById('btn-ai-reload'),
@@ -207,7 +209,7 @@ function showToast(msg, durationMs = 2800) {
 const ui = { state, api, el, showToast };
 const renderNotePreview = createNotePreview({
   ...ui,
-  scrollToPage: (...args) => reader.scrollToPage(...args),
+  openPage: (target) => reader.openNotePage(target),
 });
 const notes = createNoteSessions({
   ...ui,
@@ -254,13 +256,8 @@ function renderTopTabs() {
     });
     button.append(title, close);
     button.addEventListener('click', () => {
-      const alreadyReadyHere =
-        state.activePaper?.id === tab.paper.id &&
-        state.readyPdfPaperId === tab.paper.id &&
-        state.pdfViewerEngine?.activeTab?.paper?.id === tab.paper.id;
-      setViewMode('reader');
-      if (alreadyReadyHere) return;
-      reader.selectAndOpenPaper(tab.paper);
+      if (displayedPaper(state)?.id === tab.paper.id) setViewMode('reader');
+      else openPaperFromUi(tab.paper);
     });
     button.addEventListener('auxclick', (event) => {
       if (event.button === 1) {
@@ -273,7 +270,9 @@ function renderTopTabs() {
 }
 
 function setViewMode(mode) {
+  const wasReader = state.viewMode === 'reader';
   state.viewMode = mode === 'reader' ? 'reader' : 'workspace';
+  if (mode === 'workspace' && wasReader) renderPaperList();
   document.body.classList.toggle('reader-mode', state.viewMode === 'reader');
   document.body.classList.toggle('workspace-mode', state.viewMode === 'workspace');
   const navWidth =
@@ -297,50 +296,12 @@ function setViewMode(mode) {
   if (state.viewMode === 'reader') requestAnimationFrame(() => syncAiBounds());
 }
 
-function openPaperFromUi(rawPaper) {
-  const paper = resolvePaperVariant(rawPaper);
-  if (!paper || !paper.id) return;
-  const existing = state.openPaperTabs.find((tab) => tab.paper.id === paper.id);
-  if (existing) existing.paper = { ...existing.paper, ...paper };
-  else state.openPaperTabs.push({ paper: { ...paper } });
-  setViewMode('reader');
-  renderTopTabs();
+function openPaperFromUi(paper) {
   return reader.selectAndOpenPaper(paper);
 }
 
-async function closePaperTab(paperId) {
-  if (!state.openPaperTabs.some((tab) => tab.paper.id === paperId)) return;
-  try {
-    await annotations.flushPendingSaves();
-    await flushPendingProgress();
-    const result = await notes.flushPaperNoteDraft(paperId);
-    if (!result.ok) return;
-  } catch (error) {
-    showToast('保存失败，已保留标签页。' + error.message);
-    return;
-  }
-  const wasActive = state.activePaper?.id === paperId;
-  await reader.closePaperTab(paperId);
-  const index = state.openPaperTabs.findIndex((tab) => tab.paper.id === paperId);
-  if (index < 0) return;
-  state.openPaperTabs.splice(index, 1);
-  if (!wasActive) {
-    renderTopTabs();
-    return;
-  }
-  const next = state.openPaperTabs[index] || state.openPaperTabs[index - 1];
-  if (next) {
-    setViewMode('reader');
-    renderTopTabs();
-    await reader.selectAndOpenPaper(next.paper);
-  } else {
-    reader.clearPdfViewer({ destroyAll: true });
-    state.activePaper = null;
-    state.notePath = '';
-    setViewMode('workspace');
-    renderCollections();
-    renderPaperList();
-  }
+function closePaperTab(id) {
+  return reader.closePaperTab(id);
 }
 
 function activateWorkspace() {
@@ -376,11 +337,19 @@ const annotations = createAnnotationsController({
   notes,
   renderPaperList: () => library.renderPaperList(),
 });
-const library = setupLibrary({ ...ui, ...navigation, annotations, renderTopTabs });
-const { renderCollections, renderPaperList, updateZoteroStatusBadge, refreshLibrary } = library;
-const { updateSessionBindUi, updateProviderTabsUi } = setupAiPanel({
+const library = setupLibrary({
   ...ui,
-  renderPaperList,
+  ...navigation,
+  annotations,
+  renderTopTabs,
+  refreshOpenPapers: (items, previousIds) => reader.refreshOpenPapers(items, previousIds),
+});
+const { renderCollections, renderPaperList, updateZoteroStatusBadge, refreshLibrary } = library;
+const { updateSessionBindUi, mountProviders } = setupAiPanel({
+  ...ui,
+  renderPaperList: () => {
+    if (state.viewMode === 'workspace') renderPaperList();
+  },
   syncAiSendControlsEnabled: () => reader.syncAiSendControlsEnabled(),
 });
 const reader = setupReader({
@@ -388,9 +357,7 @@ const reader = setupReader({
   notes,
   annotations,
   dispatchScreenshotForPaper,
-  renderPaperList,
   updateSessionBindUi,
-  openPaperFromUi,
   setViewMode,
   renderTopTabs,
   clampLayout: () => clampLayoutToWindow(),
@@ -399,7 +366,6 @@ const reader = setupReader({
 const {
   selectAndOpenPaper,
   scrollToPage,
-  flushPendingProgress,
   setCropMode,
   syncAiSendControlsEnabled,
   isNoteOperationReadyForActivePaper,
@@ -457,10 +423,7 @@ async function initApp() {
   setupSplitters();
   const boot = await api.bootstrap();
   state.config = boot.config || {};
-  state.zoteroLibrary = boot.zoteroLibrary || { connected: false, collections: [], items: [] };
-  state.localLibrary = boot.localLibrary || { collections: [], items: [] };
-  state.bindings = boot.bindings || {};
-  state.zoteroPing = boot.zoteroPing || { running: false };
+  library.applySnapshot(boot);
   state.aiState = { ...state.aiState, ...(boot.aiState || {}) };
   state.annotations = boot.annotations || boot.zoteroLibrary?.annotations || [];
   state.readerNavOpen = state.config.readerNavOpen !== false;
@@ -468,12 +431,11 @@ async function initApp() {
 
   theme.applyFromConfig();
   applySavedLayout();
-  updateProviderTabsUi(state.aiState.provider);
+  mountProviders(boot.providers);
   updateZoteroStatusBadge();
   renderCollections();
   renderPaperList();
   setViewMode('workspace');
-  renderTopTabs();
   syncAiBounds();
 
   if (boot.diagnostics) installTestHooks();

@@ -153,7 +153,7 @@ test('resolvePaperVariant hydrates single-PDF attachment identity and config tol
       { attachmentKey: 'ATT_ZH', label: '中译版', variant: 'zh', pdfPath: 'zh.pdf', exists: true },
     ],
   });
-  assert.equal(singleZh.id, 'zotero:1:SINGLE');
+  assert.equal(singleZh.id, 'zotero:1:SINGLE::att:ATT_ZH');
   assert.equal(singleZh.attachmentKey, 'ATT_ZH');
   assert.equal(singleZh.attachmentVariant, 'zh');
   assert.equal(singleZh.attachmentLabel, '中译版');
@@ -278,4 +278,74 @@ test('context menu supports PDF selection copy, AI editable paste/spellcheck, sa
   detach();
   wc.emit('context-menu', {}, { selectionText: 'after detach' });
   assert.equal(popped.length, 1);
+});
+
+test('a stale writer cannot silently replace a newer annotation or configuration snapshot', (t) => {
+  const open = fixture(t);
+  const a = open(),
+    b = open();
+  a.upsertAnnotation({ id: 'a', paperId: 'local:A' });
+  assert.throws(() => b.upsertAnnotation({ id: 'b', paperId: 'local:B' }), /annotations\.json/);
+  assert.deepEqual(Object.keys(open().getAnnotationsStore().items), ['a']);
+  a.updateConfig({ leftPaneWidth: 300 });
+  const c = open();
+  a.updateConfig({ leftPaneWidth: 400 });
+  assert.throws(() => c.updateConfig({ leftPaneWidth: 500 }), /config\.json/);
+  assert.equal(open().getConfig().leftPaneWidth, 400);
+});
+
+test('bulk import resolves each new PDF once and shares duplicates within and across batches', (t) => {
+  const store = fixture(t)();
+  const files = Array.from({ length: 30 }, (_, i) => path.join(store.userDataDir, i + '.pdf'));
+  files.forEach((file) => fs.writeFileSync(file, '%PDF-1.4'));
+  const realpath = fs.realpathSync.native;
+  const spy = t.mock.method(fs.realpathSync, 'native', realpath);
+  const items = store.importLocalPdfs([...files, files[0]]);
+  assert.equal(items[0].id, items.at(-1).id);
+  assert.ok(spy.mock.callCount() <= files.length * 2);
+  assert.equal(store.importLocalPdfs([files[1]])[0].id, items[1].id);
+  assert.equal(store.localLibrary.items.length, files.length);
+});
+
+test('background annotation storage orders edits, rejects invalid input and drains before exit', async (t) => {
+  const open = fixture(t);
+  const store = new StorageService({ userDataDir: open().userDataDir, backgroundAnnotations: true });
+  t.after(() => store.annotationWorker.close());
+  const record = { id: 'first', paperId: 'local:demo' };
+  const a = store.upsertAnnotation({ ...record, comment: 'one' });
+  const b = store.upsertAnnotation({ ...record, comment: 'two' });
+  await Promise.all([a, b, store.flushAllNoteQueues()]);
+  assert.equal(open().getAnnotationsStore().items.first.comment, 'two');
+  await assert.rejects(store.upsertAnnotation({ ...record, page: 0 }), /页码/);
+  assert.equal((await store.mergeAnnotations([]))[0].comment, 'two');
+  await store.deleteAnnotation('first');
+  assert.deepEqual(open().getAnnotationsStore().items, {});
+  await store.close();
+  await store.flushAllNoteQueues();
+});
+
+test('JsonFiles self-heals metadata-only touches while still rejecting real external content edits', (t) => {
+  const open = fixture(t);
+  const store = open();
+  store.updateConfig({ leftPaneWidth: 320 });
+  store.updateBinding('zotero:1:DEMO', { lastPage: 4 });
+
+  // Simulate cloud sync / backup / antivirus touching mtime or rewriting identical bytes
+  const future = new Date(Date.now() + 60000);
+  fs.utimesSync(store.configPath, future, future);
+  const identicalBytes = fs.readFileSync(store.bindingsPath);
+  const swapped = store.bindingsPath + '.sync-swap';
+  fs.writeFileSync(swapped, identicalBytes);
+  fs.renameSync(swapped, store.bindingsPath);
+
+  assert.equal(store.updateConfig({ leftPaneWidth: 360 }).leftPaneWidth, 360);
+  assert.equal(store.updateBinding('zotero:1:DEMO', { lastPage: 7 }).lastPage, 7);
+
+  // Genuine external content edit must still fail closed, even on a same-value write attempt
+  fs.writeFileSync(
+    store.configPath,
+    JSON.stringify({ ...store.getConfig(), leftPaneWidth: 500 }, null, 2)
+  );
+  assert.throws(() => store.updateConfig({ leftPaneWidth: 360 }), /config\.json/);
+  assert.equal(open().getConfig().leftPaneWidth, 500);
 });

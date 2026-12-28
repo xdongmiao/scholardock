@@ -1,6 +1,5 @@
 'use strict';
 
-const fs = require('fs');
 const path = require('path');
 const { app, BrowserWindow, ipcMain: electronIpc, dialog, clipboard, shell } = require('electron');
 
@@ -10,13 +9,15 @@ const {
   overlayRecentItemsFromLocalApi,
   probeZoteroLocalApi,
 } = require('./zotero-service');
-const { protectMainWindow, mainWindowIpc, webLink } = require('./window-policy');
+const { protectMainWindow, mainWindowIpc } = require('./window-policy');
 const { attachContextMenu } = require('./context-menu');
-const { readNoteImage, requirePdf } = require('./local-files');
+const { registerReading } = require('./ipc/reading');
+const { registerAi, buildQuotePrompt } = require('./ipc/ai');
 const { StorageService } = require('./storage-service');
 const { commitSettings } = require('./settings');
-const { AiWebViewManager, getPdfDragIcon } = require('./ai-bridge');
-const { getCanonicalPaperId, toCanonicalPaper } = require('./paper-variants');
+const { providerList } = require('./ai/providers');
+const { AiWebViewManager } = require('./ai-bridge');
+const { toCanonicalPaper } = require('./paper-variants');
 
 // Keep conditional WebAuthn UI from opening a system passkey prompt while a
 // login page is merely probing available credentials. Manual WebAuthn remains enabled.
@@ -25,7 +26,6 @@ app.commandLine.appendSwitch('disable-features', 'WebAuthenticationConditionalUI
 let mainWindow = null;
 let storage = null;
 let aiManager = null;
-let latestOpenSeq = 0;
 let pendingCloseFlushResolver = null;
 
 function createServices() {
@@ -39,6 +39,7 @@ function createServices() {
     userDataDir: app.getPath('userData'),
     defaultZoteroInfo: detectedZotero,
     defaultDocumentsDir: docsDir,
+    backgroundAnnotations: true,
   });
 }
 
@@ -76,38 +77,11 @@ async function loadCombinedLibraries(activeStorage = storage, probeApi = probeZo
   const localLibrary = activeStorage.getLocalLibrary();
   return {
     zoteroLibrary,
-    annotations: activeStorage.mergeAnnotations(zoteroLibrary.annotations || []),
+    annotations: await activeStorage.mergeAnnotations(zoteroLibrary.annotations || []),
     localLibrary,
     zoteroPing,
     bindings: activeStorage.getAllBindings(),
   };
-}
-
-function formatQuotedBlock(text) {
-  return String(text || '')
-    .trim()
-    .split(/\r?\n/)
-    .map((line) => `> ${line}`)
-    .join('\n');
-}
-
-function buildQuotePrompt({ paper, page, selectedText, mode }) {
-  const title = (paper && paper.title) || '当前文献';
-  const pageTag = page
-    ? `第 ${page} 页${paper?.attachmentVariant === 'zh' ? ' · 中译版' : ''}`
-    : '原文片段';
-  const quoted = formatQuotedBlock(selectedText);
-
-  if (mode === 'explain') {
-    return `请结合论文《${title}》（${pageTag}）帮我深入解析下面这段内容（核心含义、论证逻辑或公式推导）：\n\n${quoted}\n`;
-  }
-  if (mode === 'translate') {
-    return `请将论文《${title}》（${pageTag}）中的这段学术文本精准翻译为流畅中文，并保留关键专业术语的英文对照：\n\n${quoted}\n`;
-  }
-  if (mode === 'summary') {
-    return `请提炼论文《${title}》（${pageTag}）这段内容的核心贡献、关键假设与方法要点：\n\n${quoted}\n`;
-  }
-  return `> 📄 **《${title}》 (${pageTag})**\n${quoted}\n\n`;
 }
 
 /**
@@ -144,6 +118,7 @@ function registerIpcHandlers(deps = {}) {
           };
     return {
       diagnostics: Boolean(deps.getStorage),
+      providers: providerList(curAi?.providers),
       config: curStore.getConfig(),
       ...libs,
       aiState,
@@ -206,301 +181,14 @@ function registerIpcHandlers(deps = {}) {
     return { updated, localLibrary: curStore.getLocalLibrary() };
   });
 
-  ipcMain.handle('annotations:upsert', async (_event, payload = {}) => {
-    return getStore().upsertAnnotation(payload);
-  });
-  ipcMain.handle('annotations:delete', async (_event, id) => {
-    return getStore().deleteAnnotation(id);
-  });
-
-  ipcMain.handle('pdf:read-bytes', async (_event, pdfPath) => {
-    if (onBeforeReadPdf) {
-      await onBeforeReadPdf(pdfPath);
-    }
-    const buf = await fs.promises.readFile(requirePdf(pdfPath));
-    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-  });
-
-  ipcMain.handle('note:read-image', (_event, src) =>
-    readNoteImage(getStore().getConfig().notesDir, src)
-  );
-  ipcMain.handle('note:open-link', async (_event, url) => {
-    await sh.openExternal(webLink(url));
-    return { ok: true };
-  });
-
-  ipcMain.handle('paper:open', async (_event, payload) => {
-    const curStore = getStore();
-    const curAi = getAi();
-    const paper = payload && payload.paper ? payload.paper : payload;
-    const openSeq = payload && typeof payload.openSeq === 'number' ? payload.openSeq : ++latestOpenSeq;
-    if (openSeq >= latestOpenSeq) {
-      latestOpenSeq = openSeq;
-    }
-    if (!paper || !paper.id) throw new Error('无效的文献对象');
-
-    const canonicalId = getCanonicalPaperId(paper);
-    const canonicalPaper = toCanonicalPaper(paper);
-    curStore.updateBinding(canonicalId, { lastOpenedAt: new Date().toISOString() });
-    const note = await curStore.loadOrInitNote(canonicalPaper, {
-      conflictCopyPath: payload && payload.conflictCopyPath,
-      conflictCopyVersion: payload && payload.conflictCopyVersion,
-    });
-    const canonicalBinding = curStore.getBinding(canonicalId);
-    const progressBinding = curStore.getBinding(paper.id);
-    const binding =
-      paper.id === canonicalId
-        ? canonicalBinding
-        : { ...canonicalBinding, lastPage: progressBinding.lastPage, scale: progressBinding.scale };
-    const aiSwitch =
-      curAi && openSeq === latestOpenSeq
-        ? curAi.setActivePaper(canonicalId)
-        : { switched: false, stale: true };
-
-    return {
-      note,
-      binding,
-      aiSwitch,
-      allBindings: curStore.getAllBindings(),
-    };
-  });
-
-  ipcMain.handle('paper:reload-note', async (_event, paper) => {
-    if (!paper || !paper.id) throw new Error('无效的文献对象');
-    return getStore().loadOrInitNote(toCanonicalPaper(paper));
-  });
-
-  ipcMain.handle('paper:update-progress', async (_event, { paperId, lastPage, scale }) => {
-    if (!paperId) return null;
-    const patch = {};
-    if (lastPage != null) patch.lastPage = Number(lastPage);
-    if (scale != null) patch.scale = String(scale);
-    return getStore().updateBinding(paperId, patch);
-  });
-
-  ipcMain.handle('paper:reveal-file', async (_event, filePath) => {
-    if (filePath && fs.existsSync(filePath)) {
-      sh.showItemInFolder(filePath);
-      return { ok: true };
-    }
-    return { ok: false, error: '文件不存在' };
-  });
-
-  ipcMain.handle('paper:copy-path', async (_event, filePath) => {
-    if (!filePath) return { ok: false };
-    clip.writeText(filePath);
-    return { ok: true };
-  });
-
-  // --- Notes IPC (all serialized per paper via StorageService FIFO queue) ---
-  ipcMain.handle('note:save', async (_event, { paper, content, options }) => {
-    return getStore().saveNote(toCanonicalPaper(paper), content, options || {});
-  });
-
-  ipcMain.handle('note:append', async (_event, { paper, markdownBlock, options }) => {
-    return getStore().appendToNote(toCanonicalPaper(paper), markdownBlock, options || {});
-  });
-
-  ipcMain.handle('note:capture-clipboard', async (_event, { paper, page, options }) => {
-    const curAi = getAi();
-    const clipText = String(clip.readText() || '').trim();
-    if (!clipText) {
-      throw new Error('当前系统剪贴板中没有文本内容（请先在右侧 AI 回复下方点击“复制”按钮）');
-    }
-    const providerName = curAi
-      ? curAi.activeProvider === 'gemini'
-        ? 'Gemini'
-        : curAi.activeProvider === 'chatgpt'
-          ? 'ChatGPT'
-          : 'Claude'
-      : 'AI';
-    const ts = new Date().toLocaleString('zh-CN', { hour12: false });
-    const pageAnchor = page ? ` · [P.${page}](#page=${page})` : '';
-    const block = `### 🤖 ${providerName} 解析${pageAnchor} (${ts})\n\n${clipText}\n`;
-    return getStore().appendToNote(toCanonicalPaper(paper), block, options || {});
-  });
-
-  // --- AI Right Pane & Native Context Bridge IPC ---
-  ipcMain.handle('ai:set-bounds', async (_event, rect) => {
-    const curAi = getAi();
-    if (curAi) curAi.setBounds(rect);
-    return { ok: true };
-  });
-
-  ipcMain.handle('ai:set-visible', async (_event, visible) => {
-    const curAi = getAi();
-    if (curAi) curAi.setVisible(visible);
-    return { ok: true };
-  });
-
-  ipcMain.handle('ai:switch-provider', async (_event, provider) => {
-    const curAi = getAi();
-    if (!curAi) return null;
-    return curAi.switchProvider(provider);
-  });
-
-  ipcMain.handle('ai:navigate', async (_event, actionOrUrl) => {
-    const curAi = getAi();
-    if (!curAi) return null;
-    return curAi.navigate(actionOrUrl);
-  });
-
-  ipcMain.handle('ai:open-external', async () => {
-    const curAi = getAi();
-    if (!curAi) return { ok: false };
-    const url = curAi.getCurrentUrl();
-    if (url && /^https?:\/\//i.test(url)) {
-      await sh.openExternal(webLink(url));
-      return { ok: true };
-    }
-    return { ok: false };
-  });
-
-  ipcMain.handle('ai:bind-current-url', async (_event, payload = {}) => {
-    const curAi = getAi();
-    const paperId = getCanonicalPaperId(typeof payload === 'string' ? payload : payload.paperId);
-    if (!curAi || !paperId) throw new Error('请先在左侧选择一篇文献');
-    return curAi.bindCurrentUrlToPaper(paperId, {
-      expectedProvider: payload && payload.expectedProvider,
-      expectedEpoch: payload && payload.expectedEpoch,
-    });
-  });
-
-  ipcMain.handle('ai:unbind-url', async (_event, payload = {}) => {
-    const curAi = getAi();
-    const paperId = getCanonicalPaperId(typeof payload === 'string' ? payload : payload.paperId);
-    if (!curAi || !paperId) return null;
-    return curAi.unbindPaperSession(paperId, {
-      startNewChat: Boolean(payload && payload.startNewChat),
-    });
-  });
-
-  ipcMain.handle('ai:retry-bound-url', async (_event, payload = {}) => {
-    const curAi = getAi();
-    const paperId = getCanonicalPaperId(typeof payload === 'string' ? payload : payload.paperId);
-    if (!curAi) return null;
-    return curAi.retryBoundSession(paperId);
-  });
-
   async function storeScreenshot(payload) {
     if (!payload?.paper?.id) throw new Error('无效的文献对象');
     if (onBeforeScreenshotNoteSave) await onBeforeScreenshotNoteSave(payload.paper);
     return getStore().storeScreenshot({ ...payload, paper: toCanonicalPaper(payload.paper) });
   }
 
-  ipcMain.handle('note:save-screenshot-only', (_event, payload) => storeScreenshot(payload));
-
-  ipcMain.handle(
-    'ai:send-quote',
-    async (_event, { paper, page, selectedText, mode, expectedProvider }) => {
-      const curAi = getAi();
-      if (!curAi) throw new Error('AI 视图尚未就绪');
-      const formatted = buildQuotePrompt({ paper, page, selectedText, mode });
-      return curAi.pasteTextToAi(formatted, {
-        expectedPaperId: getCanonicalPaperId(paper),
-        expectedProvider,
-      });
-    }
-  );
-
-  ipcMain.handle('ai:send-screenshot', async (_event, payload) => {
-    const { paper, page, dataUrl, alsoSaveToNote, caption, expectedProvider } = payload;
-    const curAi = getAi();
-    if (!curAi) throw new Error('AI 视图尚未就绪');
-
-    const title = (paper && paper.title) || '当前文献';
-    const textHint =
-      caption !== undefined
-        ? caption
-        : `请帮我解析论文《${title}》（第 ${page || 1} 页）中的这张截图（公式/图表/架构细节）：`;
-
-    let pasteRes = null;
-    let pasteError = null;
-    try {
-      pasteRes = await curAi.pasteImageToAi(dataUrl, textHint, {
-        expectedPaperId: getCanonicalPaperId(paper),
-        expectedProvider,
-      });
-    } catch (err) {
-      pasteError = err.message || String(err);
-    }
-
-    // Decoupled local note & asset persistence: ALWAYS save to origin paper's anchored directory
-    // when `alsoSaveToNote` is checked, even if the user switched papers mid-paste!
-    let noteRes = null;
-    let noteError = null;
-    if (alsoSaveToNote && paper) {
-      try {
-        noteRes = (await storeScreenshot(payload)).noteRes;
-      } catch (nErr) {
-        noteError = nErr.message || String(nErr);
-      }
-    }
-
-    if (pasteError && !alsoSaveToNote) {
-      throw new Error(pasteError);
-    }
-
-    return {
-      ok: !pasteError && !noteError,
-      pasteOk: !pasteError,
-      partial: Boolean(pasteRes && pasteRes.partial),
-      captionSkipped: Boolean(pasteRes && pasteRes.captionSkipped),
-      captionError: (pasteRes && pasteRes.captionError) || null,
-      provider: (pasteRes && pasteRes.provider) || curAi.activeProvider,
-      status: pasteRes ? pasteRes.status : 'aborted',
-      confirmed: Boolean(pasteRes && pasteRes.confirmed),
-      pasteConfirmed: Boolean(pasteRes && pasteRes.confirmed),
-      pasteError,
-      noteSaved: Boolean(noteRes),
-      noteRes,
-      noteError,
-    };
-  });
-
-  ipcMain.handle('ai:send-full-pdf', async (_event, { pdfPath, paperId, expectedProvider }) => {
-    const curAi = getAi();
-    if (!curAi) throw new Error('AI 视图尚未就绪');
-    return curAi.pastePdfFileToAi(requirePdf(pdfPath), {
-      expectedPaperId: getCanonicalPaperId(paperId),
-      expectedProvider,
-    });
-  });
-
-  ipcMain.handle('ai:send-annotation', async (_event, payload = {}) => {
-    const curAi = getAi();
-    if (!curAi) throw new Error('AI 视图尚未就绪');
-    const page = Number(payload.page) || 1;
-    const variant = payload.attachmentVariant === 'zh' ? ' · 中译版' : '';
-    const quote = String(payload.text || '').trim();
-    const comment = String(payload.comment || '').trim();
-    const contextSnippet = String(payload.contextSnippet || '').trim();
-    const tags =
-      Array.isArray(payload.tags) && payload.tags.length ? `\n#${payload.tags.join(' #')}` : '';
-    const prompt =
-      payload.mode === 'knowledge-card'
-        ? `请将下面的 PDF 批注整理为一张可独立复用的 Markdown 知识卡片。\n\n【核心命题/机制】\n【关键设计或指标】\n【我的批注延伸】\n【来源锚点 [P.${page}](#page=${page})】\n\n论文：${payload.paperTitle || '当前文献'}（第 ${page} 页${variant}）\n高亮原文：${quote}\n所在页上下文片段：${contextSnippet}\n我的批注：${comment}${tags}`
-        : `请结合第 ${page} 页${variant} 的高亮原文回答我的批注或疑问。\n论文：${payload.paperTitle || '当前文献'}\n高亮原文：${quote}\n我的批注：${comment}\n上下文：${contextSnippet}`;
-    return curAi.pasteTextToAi(prompt, {
-      expectedPaperId: getCanonicalPaperId(payload.paperId || payload.paper),
-      expectedProvider: payload.expectedProvider,
-      expectedEpoch: payload.expectedEpoch,
-    });
-  });
-
-  ipcMain.on('ai:start-pdf-drag', (event, pdfPath) => {
-    try {
-      pdfPath = requirePdf(pdfPath);
-    } catch {
-      return;
-    }
-    const icon = getPdfDragIcon();
-    if (icon.isEmpty()) return;
-    event.sender.startDrag({
-      file: pdfPath,
-      icon,
-    });
-  });
+  registerReading(ipcMain, { getStore, getAi, sh, clip, onBeforeReadPdf, storeScreenshot });
+  registerAi(ipcMain, { getAi, sh, storeScreenshot });
 
   // --- Config, Safe Notes Directory Migration & Directory Pickers ---
   ipcMain.handle('config:change-notes-dir', async (_event, { newNotesDir, migrate, patch = {} }) => {
@@ -583,7 +271,11 @@ function attachWindowCloseFlushGuard(
 
           const curStore = getStorage();
           if (curStore) {
-            await curStore.flushAllNoteQueues();
+            try {
+              await curStore.flushAllNoteQueues();
+            } catch (error) {
+              flushResult = { ok: false, error: error.message };
+            }
           }
 
           if (!flushResult || flushResult.ok !== false || win.isDestroyed()) {
@@ -678,7 +370,17 @@ function createMainWindow() {
   });
 }
 
-if (!process.env.SCHOLARDOCK_SKIP_AUTO_BOOT) {
+function startApplication() {
+  if (!app.requestSingleInstanceLock()) {
+    app.quit();
+    return;
+  }
+  app.on('second-instance', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  });
   app.whenReady().then(() => {
     try {
       createServices();
@@ -702,7 +404,13 @@ if (!process.env.SCHOLARDOCK_SKIP_AUTO_BOOT) {
       app.quit();
     }
   });
+
+  app.on('will-quit', () => {
+    void storage?.close().catch(() => {});
+  });
 }
+
+if (!process.env.SCHOLARDOCK_SKIP_AUTO_BOOT) startApplication();
 
 module.exports = {
   createServices,

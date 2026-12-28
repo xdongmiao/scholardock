@@ -738,7 +738,7 @@ test('local PDF import reuses an existing path when copyFile is false', (t) => {
 test('renderer guards cover internal PDF drops, page-width resize and Zotero metadata fallback', () => {
   const root = path.resolve(__dirname, '..');
   const librarySource = read(path.join(root, 'src/renderer/library.mjs'));
-  const readerSource = read(path.join(root, 'src/renderer/reader.mjs'));
+  const readerSource = read(path.join(root, 'src/renderer/reader-actions.mjs'));
   const layoutSource = read(path.join(root, 'src/renderer/layout.mjs'));
   const zoteroSource = read(path.join(root, 'src/main/zotero-service.js'));
   assert.match(librarySource, /nativePdfDragActive/);

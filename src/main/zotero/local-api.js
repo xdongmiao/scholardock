@@ -93,6 +93,7 @@ async function overlayRecentItemsFromLocalApi(
     return sqliteLib;
   }
   try {
+    const { annotationTarget } = await import('../../shared/attachments.mjs');
     const recentTop = await fetchJson(
       '/api/users/0/items/top?limit=25&sort=dateModified&direction=desc',
       1000
@@ -150,7 +151,7 @@ async function overlayRecentItemsFromLocalApi(
       } catch (_) {}
       const paper = found.paper;
       const att = found.att;
-      const index = (paper.attachments || []).indexOf(att);
+
       const libraryID = Number(paper.libraryID || 1);
       const legacyId = d.itemID ? `zotero-ann:${libraryID}:${Number(d.itemID)}` : '';
       return {
@@ -158,12 +159,7 @@ async function overlayRecentItemsFromLocalApi(
         zoteroKey: String(d.key),
         legacyId,
         source: 'zotero',
-        canonicalPaperId: paper.id,
-        paperId: index <= 0 ? paper.id : `${paper.id}::att:${att.attachmentKey || index}`,
-        paperTitle: paper.title,
-        attachmentKey: att.attachmentKey,
-        attachmentLabel: att.label,
-        attachmentVariant: att.variant,
+        ...annotationTarget(paper, att),
         page: Number.isInteger(position.pageIndex)
           ? position.pageIndex + 1
           : parseInt(d.annotationPageLabel, 10) || 1,

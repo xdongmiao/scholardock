@@ -79,9 +79,19 @@ function verify(built, temp) {
 if (!process.versions.electron) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-portable-smoke-'));
   try {
+    const { checkRelease, portableName, manifestName } = require('./release-files');
     let built = path.resolve(
-      process.argv[2] || path.join(root, 'dist', require('../package.json').version, builtName)
+      process.argv[2] || path.join(root, 'dist', require('../package.json').version, portableName)
     );
+    const directory = path.dirname(built);
+    if (
+      !process.argv[2] ||
+      process.argv.includes('--release') ||
+      (path.basename(built) === portableName && fs.existsSync(path.join(directory, manifestName)))
+    ) {
+      const count = checkRelease(directory, temp);
+      console.log('Verified both checksums and ' + count + ' source files.');
+    }
     if (built.toLowerCase().endsWith('.zip')) {
       execFileSync('tar.exe', ['-x', '-f', built, '-C', temp], { windowsHide: true, timeout: 90000 });
       built = path.join(temp, builtName);
@@ -108,8 +118,13 @@ if (!process.versions.electron) {
     const storage = new StorageService({
       userDataDir: path.join(temp, 'db'),
       defaultDocumentsDir: mount,
+      backgroundAnnotations: true,
       defaultZoteroInfo: { dataDir: path.join(temp, 'no-zotero') },
     });
+    const record = await storage.upsertAnnotation({ paperId: 'local:smoke', text: '离线批注' });
+    assert.equal((await storage.mergeAnnotations([]))[0].id, record.id);
+    await storage.deleteAnnotation(record.id);
+    await storage.flushAllNoteQueues();
     const initSql = require(path.join(pkg, 'node_modules/sql.js/dist/sql-wasm-inline.js'));
     const sql = await initSql();
     const db = new sql.Database();
@@ -204,6 +219,7 @@ if (!process.versions.electron) {
       percentImages: true,
       noteSaved: true,
       historyVerified: true,
+      annotationWorker: true,
     };
   }
   app

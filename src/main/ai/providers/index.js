@@ -29,6 +29,14 @@ function getProviderSpec(id, providers = AI_PROVIDERS) {
   return { ...builtin, ...(remote ? { aliases: [] } : {}), ...override };
 }
 
+// Only expose display metadata across the preload boundary.
+function providerList(providers = AI_PROVIDERS) {
+  return Object.keys(providers).map((id) => {
+    const spec = getProviderSpec(id, providers);
+    return { id, name: spec.name || id, label: spec.label || spec.name || id };
+  });
+}
+
 function extractConversationIdentity(provider, rawUrl, providers = AI_PROVIDERS) {
   const identity = {
     valid: false,
@@ -102,6 +110,7 @@ function normalizeComparableUrl(rawUrl) {
 
 module.exports = {
   AI_PROVIDERS,
+  providerList,
   getProviderSpec,
   extractConversationIdentity,
   isSpecificConversationUrl,

@@ -208,7 +208,7 @@ app.whenReady().then(async () => {
     const variantState = await win.webContents.executeJavaScript(`new Promise((resolve) => {
       const check = () => {
         const s = window.__scholarDockDebug.getState();
-        if (s.readyPdfPaperId === 'zotero:1:MULTI01') {
+        if (s.readyPdfPaperId === 'zotero:1:MULTI01::att:ORIG1') {
           resolve({
             tabCount: s.openPaperTabs.length,
             tabTitles: [...document.querySelectorAll('.reader-tab-title')].map((n) => n.textContent.trim()),

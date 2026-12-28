@@ -30,7 +30,7 @@ export function setupScreenshots({ state, el, api, showToast, notes }) {
     });
     let originEditRev = draft ? draft.editRev : 0;
     const originNotePath = draft && draft.notePath ? draft.notePath : undefined;
-    const expectedProvider = state.aiState.provider;
+    const { provider: expectedProvider, paperContextEpoch: expectedEpoch } = state.aiState;
 
     const opPromise = (async () => {
       if (alsoSaveToNote) {
@@ -49,6 +49,7 @@ export function setupScreenshots({ state, el, api, showToast, notes }) {
         conflictCopyVersion: draft?.conflictCopyVersion,
         expectedNotesDir: originNotesDir || undefined,
         expectedProvider,
+        expectedEpoch,
       });
 
       if (res && res.noteRes && res.noteRes.content) {

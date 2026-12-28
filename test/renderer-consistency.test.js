@@ -294,7 +294,9 @@ test('single-PDF replacement attachment hides orphaned highlight rects on canvas
     appendChild: (layer) => children.push(layer),
   };
   state.activePaper = {
-    id: 'zotero:1:REPLACED',
+    id: 'zotero:1:REPLACED::att:NEW_ATT',
+    canonicalPaperId: 'zotero:1:REPLACED',
+    attachmentKey: 'NEW_ATT',
     attachments: [{ attachmentKey: 'NEW_ATT', pdfPath: 'new.pdf', exists: true }],
   };
   state.annotations = [
@@ -310,7 +312,11 @@ test('single-PDF replacement attachment hides orphaned highlight rects on canvas
   ];
   state.currentRenderState = {
     pdfViewer: {
-      _pages: [
+      pagesCount: 1,
+      getPageView(index) {
+        return this.pages[index];
+      },
+      pages: [
         {
           id: 1,
           div,

@@ -288,7 +288,8 @@ test('UI DOM IDs, Preload API methods, IPC channels, and PDF.js/Marked relative 
     .map((name) => fs.readFileSync(path.join(renderer, name), 'utf8'))
     .join('\n');
   const preloadJs = fs.readFileSync(path.join(root, 'src/main/preload.js'), 'utf8');
-  const mainJs = fs.readFileSync(path.join(root, 'src/main/main.js'), 'utf8');
+  const mainDir = path.join(root, 'src/main');
+  const mainJs = ['main.js',...fs.readdirSync(path.join(mainDir,'ipc')).map(name=>path.join('ipc',name))].map(name=>fs.readFileSync(path.join(mainDir,name),'utf8')).join('\n');
 
   // 1. Every getElementById('...') in app.js must exist in index.html
   const htmlIds = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
@@ -306,14 +307,14 @@ test('UI DOM IDs, Preload API methods, IPC channels, and PDF.js/Marked relative 
     assert.ok(preloadMethods.has(method), `Missing preload method scholarDock.${method}`);
   }
 
-  // 3. Every ipcRenderer.invoke/send channel in preload.js must be handled in main.js
+  // 3. Every ipcRenderer.invoke/send channel in preload.js must be handled in the registered modules
   const mainChannels = new Set(
     [...mainJs.matchAll(/ipcMain\.(?:handle|on)\(\s*'([^']+)'/g)].map((m) => m[1])
   );
-  const preloadChannels = [...preloadJs.matchAll(/ipcRenderer\.(?:invoke|send)\('([^']+)'/g)].map(
+  const preloadChannels = [...preloadJs.matchAll(/ipcRenderer\.(?:invoke|send)\(\s*'([^']+)'/g)].map(
     (m) => m[1]
   );
-  assert.ok(preloadChannels.length > 15);
+  assert.deepEqual(new Set(preloadChannels), mainChannels);
   for (const ch of preloadChannels) {
     assert.ok(mainChannels.has(ch), `Missing ipcMain handler for channel "${ch}"`);
   }

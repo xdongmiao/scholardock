@@ -2,6 +2,7 @@
 
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
+/** @type {import('../../types/bridge').ScholarDockBridge} */
 const scholarDock = {
   bootstrap: () => ipcRenderer.invoke('app:bootstrap'),
   notifyCloseFlushDone: (result) => ipcRenderer.send('app:close-flush-done', result),
@@ -71,6 +72,7 @@ const scholarDock = {
   pickDirectory: (opts) => ipcRenderer.invoke('config:pick-dir', opts),
 
   onAiStateChanged: (callback) => {
+    /** @type {(event: Electron.IpcRendererEvent, state: Parameters<typeof callback>[0])=>void} */
     const listener = (_event, state) => callback(state);
     ipcRenderer.on('ai:state-changed', listener);
     return () => ipcRenderer.removeListener('ai:state-changed', listener);

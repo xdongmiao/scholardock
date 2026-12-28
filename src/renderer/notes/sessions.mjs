@@ -2,16 +2,12 @@ import { normalizePathForCompare } from './state.mjs';
 import { getCanonicalPaperId } from '../paper-variants.mjs';
 import { createNoteStatus } from './status.mjs';
 
-// Rebase an edited draft only when the entire change is the local excerpt.
-// Any other edit must remain visible to the next version check.
-function canAdvanceAfterAppend(baseVersion, result) {
-  return (
-    result.appendOnly === true &&
-    result.diskVersion &&
-    baseVersion &&
-    baseVersion === result.previousDiskVersion
-  );
-}
+import {
+  appendDestination,
+  mergeAppend,
+  canAdvanceAfterAppend,
+  appendMarkdownBlockCleanly,
+} from './reconcile.mjs';
 
 export function createNoteSessions({
   state,
@@ -154,14 +150,6 @@ export function createNoteSessions({
       draft.lastSaveError = null;
     }
     return draft;
-  }
-
-  function appendMarkdownBlockCleanly(baseText, markdownBlock) {
-    const current = String(baseText ?? '');
-    const trimmed = String(markdownBlock ?? '').trim();
-    if (!trimmed) return current;
-    const sep = current.endsWith('\n\n') ? '' : current.endsWith('\n') ? '\n' : '\n\n';
-    return `${current}${sep}${trimmed}\n`;
   }
 
   async function flushPaperNoteDraft(paperId) {
@@ -328,238 +316,93 @@ export function createNoteSessions({
     };
   }
 
-  /**
-   * Reconcile an async note-append response safely across:
-   * 1) Active different directory (`X -> Y` staying in `Y` -> never touch `Y`'s drafts or editor)
-   * 2) Directory round-trip (`X -> Y -> X` back to the exact same physical `notePath` -> deduplicated version merge into `X`)
-   * 3) Different active paper (`A -> B` -> update `A`'s background draft in matching directory only)
-   * 4) Fast reopen (`A -> B -> A`) or concurrent typing -> merge `appendedBlock` without duplicate appends!
-   */
-  async function reconcileAppendedNoteResponse({
-    originPaper,
-    originOpenSeq,
-    originEditRev,
-    originNotePath,
-    originNotesDir,
-    originNotesDirEpoch,
-    noteRes,
-  }) {
-    if (!originPaper || !originPaper.id || !noteRes) return;
+  function queueAppend(id, notePath, notesDir, result) {
+    const appendedBlock = String(result.appendedBlock || '').trim();
+    if (!notePath || !appendedBlock) return;
+    const queued = state.pendingReconcileBlocks.get(id) || [];
+    queued.push({
+      notePath,
+      notesDir,
+      appendedBlock,
+      fullContent: result.content || '',
+      appendOnly: result.appendOnly,
+      previousDiskVersion: result.previousDiskVersion,
+      diskVersion: result.diskVersion,
+    });
+    state.pendingReconcileBlocks.set(id, queued);
+  }
 
-    if (
-      originNotePath &&
-      noteRes.notePath &&
-      normalizePathForCompare(originNotePath) !== normalizePathForCompare(noteRes.notePath)
-    ) {
-      return;
+  function showMergedDraft(draft) {
+    const editor = el.noteEditor;
+    if (editor.value !== draft.content) {
+      const { selectionStart, selectionEnd } = editor;
+      editor.value = draft.content;
+      editor.setSelectionRange?.(selectionStart, selectionEnd);
     }
+    updateNoteSaveStatusUi(draft);
+    if (state.notePreviewMode) renderNotePreview();
+  }
 
-    const originPaperId = getCanonicalPaperId(originPaper);
-    const block = String(noteRes.appendedBlock || '').trim();
-    const writtenNotePath = noteRes.notePath || originNotePath || '';
-    const writtenNotesDir =
-      noteRes.notesDir ||
-      originNotesDir ||
-      (writtenNotePath ? writtenNotePath.replace(/[/\\][^/\\]+$/, '') : '');
+  async function reconcileAppendedNoteResponse(origin) {
+    const { originPaper, originEditRev, originNotesDirEpoch, originOpenSeq, noteRes } = origin;
+    if (!originPaper?.id || !noteRes) return;
+    const id = getCanonicalPaperId(originPaper);
+    const notePath = noteRes.notePath || origin.originNotePath || '';
+    const notesDir = noteRes.notesDir || origin.originNotesDir || state.config.notesDir;
+    const active = getCanonicalPaperId(state.activePaper) === id;
+    const existing = state.noteDrafts.get(id);
+    const destination = appendDestination(origin, {
+      active,
+      draft: existing,
+      epoch: state.notesDirEpoch,
+      locked: state.isSwitchingNotesDir,
+      editorDisabled: el.noteEditor.disabled,
+      notePath: state.notePath,
+      notesDir: state.config.notesDir,
+    });
+    if (destination === 'ignore') return;
+    if (destination === 'queue') return queueAppend(id, notePath, notesDir, noteRes);
 
-    // A conflict copy belongs to a particular draft, not to a later reopen of the original.
-    if (noteRes.conflictCopyPath) {
-      const draft = state.noteDrafts.get(getCanonicalPaperId(originPaperId));
+    const copy = destination === 'copy';
+    const editor = destination === 'editor';
+    const draft = copy
+      ? existing
+      : ensureNoteDraft(originPaper, {
+          notePath: notePath || state.notePath,
+          notesDir,
+          notesDirEpoch: state.notesDirEpoch,
+          baseDiskVersion: noteRes.diskVersion || '',
+        });
+    if (
+      !draft ||
+      (notePath &&
+        draft.notePath &&
+        normalizePathForCompare(draft.notePath) !== normalizePathForCompare(notePath))
+    )
+      return;
+    const unchanged =
+      !draft.dirty &&
+      draft.editRev === originEditRev &&
+      (copy || (!draft.conflictCopyPath && originNotesDirEpoch === state.notesDirEpoch)) &&
+      (!editor || (originOpenSeq === state.paperOpenSeq && el.noteEditor.value === draft.content));
+    const patch = mergeAppend(draft, noteRes, {
+      unchanged,
+      text: editor ? el.noteEditor.value : draft.content,
+    });
+    if (copy) {
       if (
-        !draft ||
-        draft.notesDirEpoch !== originNotesDirEpoch ||
-        normalizePathForCompare(draft.notePath) !== normalizePathForCompare(writtenNotePath)
-      )
-        return;
-      const current = normalizePathForCompare(draft.conflictCopyPath);
-      const returned = normalizePathForCompare(noteRes.conflictCopyPath);
-      const previous = normalizePathForCompare(noteRes.previousConflictCopyPath);
-      if (!current || (current !== returned && current !== previous)) return;
-      const unchanged = !draft.dirty && draft.editRev === originEditRev;
-      draft.notePath = writtenNotePath;
-      draft.conflictCopyPath = noteRes.conflictCopyPath;
-      if (unchanged || canAdvanceAfterAppend(draft.conflictCopyVersion, noteRes)) {
-        draft.conflictCopyVersion = noteRes.conflictCopyVersion || noteRes.diskVersion;
-      }
-      if (current !== returned) {
+        normalizePathForCompare(draft.conflictCopyPath) !==
+        normalizePathForCompare(noteRes.conflictCopyPath)
+      ) {
         draft.conflictMessage = '原冲突副本已在外部修改，当前内容另存至 ' + noteRes.conflictCopyPath;
         showToast(draft.conflictMessage, 6000);
       }
+      draft.conflictCopyPath = noteRes.conflictCopyPath;
       if (noteRes.recoveryPath) showToast('已保留恢复文件 ' + noteRes.recoveryPath, 9000);
-      if (unchanged) draft.content = noteRes.content;
-      else if (block && !draft.content.includes(block)) {
-        draft.content = appendMarkdownBlockCleanly(draft.content, block);
-        draft.editRev += 1;
-        draft.dirty = true;
-      }
-      if (
-        getCanonicalPaperId(state.activePaper) === originPaperId &&
-        state.notePath === draft.notePath
-      ) {
-        el.noteEditor.value = draft.content;
-        if (state.notePreviewMode) renderNotePreview();
-        updateNoteSaveStatusUi(draft);
-      }
-      if (draft.dirty) await flushPaperNoteDraft(originPaperId);
-      return;
     }
-
-    const makeQueuedRecord = () => ({
-      notePath: writtenNotePath,
-      notesDir: writtenNotesDir,
-      appendedBlock: block,
-      fullContent: noteRes.content || '',
-      appendOnly: noteRes.appendOnly,
-      previousDiskVersion: noteRes.previousDiskVersion || '',
-      diskVersion: noteRes.diskVersion || '',
-    });
-
-    // If a directory switch is currently mid-flight, queue by physical `writtenNotePath` so whichever exit wins (reload, cancel, or failed migration) merges cleanly!
-    if (state.isSwitchingNotesDir) {
-      if (block && writtenNotePath) {
-        const list = state.pendingReconcileBlocks.get(getCanonicalPaperId(originPaperId)) || [];
-        list.push(makeQueuedRecord());
-        state.pendingReconcileBlocks.set(getCanonicalPaperId(originPaperId), list);
-      }
-      return;
-    }
-
-    // Guard 1: If the active configured notes directory is DIFFERENT from where this append wrote, do not touch active directory drafts/editor!
-    const currentActiveDir = state.config.notesDir || '';
-    if (
-      writtenNotesDir &&
-      currentActiveDir &&
-      normalizePathForCompare(writtenNotesDir) !== normalizePathForCompare(currentActiveDir)
-    ) {
-      return;
-    }
-
-    const isSamePaperSelected = getCanonicalPaperId(state.activePaper) === originPaperId;
-
-    // Guard 2: User is viewing a DIFFERENT paper in the same directory
-    if (!isSamePaperSelected) {
-      const existingBgDraft = state.noteDrafts.get(originPaperId);
-      if (!existingBgDraft && originNotesDirEpoch !== state.notesDirEpoch) {
-        // Directory round-tripped while another paper is open; disk already holds the latest content for next open.
-        return;
-      }
-      const bgDraft = ensureNoteDraft(originPaper, {
-        notePath: writtenNotePath,
-        notesDir: writtenNotesDir || currentActiveDir,
-        notesDirEpoch: state.notesDirEpoch,
-        baseDiskVersion: noteRes.diskVersion || '',
-      });
-      if (
-        bgDraft &&
-        (!bgDraft.notePath ||
-          !writtenNotePath ||
-          normalizePathForCompare(bgDraft.notePath) === normalizePathForCompare(writtenNotePath))
-      ) {
-        if (
-          originNotesDirEpoch === state.notesDirEpoch &&
-          bgDraft.editRev === originEditRev &&
-          !bgDraft.dirty &&
-          !bgDraft.conflictCopyPath
-        ) {
-          bgDraft.content = noteRes.content;
-          if (noteRes.diskVersion) {
-            bgDraft.baseDiskVersion = noteRes.diskVersion;
-          }
-        } else if (block && !bgDraft.content.includes(block)) {
-          if (canAdvanceAfterAppend(bgDraft.baseDiskVersion, noteRes)) {
-            bgDraft.baseDiskVersion = noteRes.diskVersion;
-          }
-          bgDraft.content = appendMarkdownBlockCleanly(bgDraft.content, block);
-          bgDraft.editRev += 1;
-          bgDraft.dirty = true;
-          await flushPaperNoteDraft(originPaperId);
-        }
-      }
-      return;
-    }
-
-    // User IS currently on `originPaper` in the matching `notesDir`!
-    if (el.noteEditor.disabled || !state.notePath) {
-      if (block && writtenNotePath) {
-        const list = state.pendingReconcileBlocks.get(getCanonicalPaperId(originPaperId)) || [];
-        list.push(makeQueuedRecord());
-        state.pendingReconcileBlocks.set(getCanonicalPaperId(originPaperId), list);
-      }
-      return;
-    }
-
-    // Must match the exact physical file currently open in the editor!
-    if (
-      writtenNotePath &&
-      normalizePathForCompare(state.notePath) !== normalizePathForCompare(writtenNotePath)
-    ) {
-      return;
-    }
-
-    const draft = ensureNoteDraft(originPaper, {
-      notePath: state.notePath,
-      notesDir: currentActiveDir,
-      notesDirEpoch: state.notesDirEpoch,
-      baseDiskVersion: noteRes.diskVersion || '',
-    });
-    if (!draft) return;
-
-    const isExactUnchangedSession =
-      originNotesDirEpoch === state.notesDirEpoch &&
-      state.paperOpenSeq === originOpenSeq &&
-      draft.editRev === originEditRev &&
-      !draft.dirty &&
-      !draft.conflictCopyPath &&
-      el.noteEditor.value === draft.content;
-
-    if (isExactUnchangedSession) {
-      draft.content = noteRes.content;
-      if (noteRes.diskVersion) {
-        draft.baseDiskVersion = noteRes.diskVersion;
-      }
-      el.noteEditor.value = noteRes.content;
-      if (state.notePreviewMode) renderNotePreview();
-      updateNoteSaveStatusUi(draft);
-      return;
-    }
-
-    // Either same paper was reopened (`A -> B -> A` before callback finished) OR user typed concurrently!
-    if (!block) return;
-    if (canAdvanceAfterAppend(draft.baseDiskVersion, noteRes)) {
-      draft.baseDiskVersion = noteRes.diskVersion;
-    }
-
-    const currentEditorText = el.noteEditor.value;
-    if (currentEditorText.includes(block)) {
-      // Already present in editor (e.g. openPaper read disk after appendToNote finished) -> prevent duplicate!
-      if (!draft.dirty) {
-        draft.content = currentEditorText;
-      }
-      updateNoteSaveStatusUi(draft);
-      return;
-    }
-
-    const selStart = el.noteEditor.selectionStart;
-    const selEnd = el.noteEditor.selectionEnd;
-    const merged = appendMarkdownBlockCleanly(currentEditorText, block);
-    el.noteEditor.value = merged;
-    try {
-      el.noteEditor.setSelectionRange(selStart, selEnd);
-    } catch (_) {}
-
-    draft.content = merged;
-    if (merged === noteRes.content && !draft.dirty) {
-      // Disk already matches `merged` byte-for-byte (e.g. A -> B -> A reopen with no intermediate edits yet)
-      if (noteRes.diskVersion) {
-        draft.baseDiskVersion = noteRes.diskVersion;
-      }
-      updateNoteSaveStatusUi(draft);
-    } else {
-      draft.editRev += 1;
-      draft.dirty = true;
-      await flushPaperNoteDraft(originPaperId);
-    }
-    if (state.notePreviewMode) renderNotePreview();
+    Object.assign(draft, patch);
+    if (active && state.notePath === draft.notePath) showMergedDraft(draft);
+    if (draft.dirty) await flushPaperNoteDraft(id);
   }
 
   // Synchronously capture paper snapshot, content, and revision AT INPUT TIME

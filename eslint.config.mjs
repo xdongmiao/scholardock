@@ -20,7 +20,7 @@ export default [
   },
   {
     // These callbacks run in a page even though their files are loaded by Node.
-    files: ['src/main/ai/composer.js', 'test/electron-review.js'],
+    files: ['src/main/ai/composer.js', 'test/electron-review.js', 'test/electron-session.js'],
     languageOptions: {
       globals: {
         document: 'readonly',
@@ -31,7 +31,7 @@ export default [
     },
   },
   {
-    files: ['src/renderer/**/*.{mjs,js}'],
+    files: ['src/renderer/**/*.{mjs,js}', 'src/shared/*.mjs'],
     languageOptions: {
       sourceType: 'module',
       globals: { ...globals.browser, DOMPurify: 'readonly', marked: 'readonly' },

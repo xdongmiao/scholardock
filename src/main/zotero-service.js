@@ -61,6 +61,7 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
     };
   }
 
+  const { annotationTarget } = await import('../shared/attachments.mjs');
   const SQL = await getSqlEngine();
   const snap = readConsistentSqliteSnapshot(sqlitePath);
   const db = new SQL.Database(new Uint8Array(snap.bytes));
@@ -373,15 +374,7 @@ async function loadZoteroSqliteLibrary({ dataDir, attachmentBaseDir = '' }) {
           zoteroKey: String(row.key || ''),
           legacyId: `zotero-ann:${Number(row.libraryID || 1)}:${Number(row.itemID)}`,
           source: 'zotero',
-          canonicalPaperId: paper.id,
-          paperId:
-            (paper.attachments || []).indexOf(att) <= 0
-              ? paper.id
-              : `${paper.id}::att:${att.attachmentKey || (paper.attachments || []).indexOf(att)}`,
-          paperTitle: paper.title,
-          attachmentKey: att.attachmentKey,
-          attachmentLabel: att.label,
-          attachmentVariant: att.variant,
+          ...annotationTarget(paper, att),
           page: Number.isInteger(position.pageIndex)
             ? position.pageIndex + 1
             : parseInt(row.pageLabel, 10) || 1,

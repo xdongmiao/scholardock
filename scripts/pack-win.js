@@ -3,6 +3,7 @@
 const path = require('path');
 const fs = require('fs');
 const { execFileSync } = require('child_process');
+const { createRelease, portableName } = require('./release-files');
 const { packager } = require('@electron/packager');
 
 const windowsIgnore = [
@@ -24,9 +25,29 @@ const windowsIgnore = [
 
 async function buildWindowsPortable() {
   const rootDir = path.resolve(__dirname, '..');
-  const outDir = path.join(rootDir, 'dist', require('../package.json').version);
-  fs.mkdirSync(outDir, { recursive: true });
+  const dist = path.join(rootDir, 'dist');
+  const target = path.join(dist, require('../package.json').version);
+  fs.mkdirSync(dist, { recursive: true });
+  if (fs.existsSync(target)) throw new Error('该版本已经打包，请更新版本号或先移走原构建。' + target);
+  const staged = fs.mkdtempSync(path.join(dist, '.building-'));
+  try {
+    const built = await buildApplication(rootDir, staged);
+    console.log('[3/3] Creating and verifying both archives and SHA256SUMS.txt...');
+    createRelease(staged, built);
+    execFileSync(
+      process.execPath,
+      [path.join(__dirname, 'verify-win.js'), path.join(staged, portableName), '--release'],
+      { cwd: rootDir, windowsHide: true, stdio: 'inherit' }
+    );
+    fs.renameSync(staged, target);
+    console.log('Verified release:', target);
+  } finally {
+    if (fs.existsSync(staged))
+      fs.rmSync(staged, { recursive: true, force: true, maxRetries: 6, retryDelay: 250 });
+  }
+}
 
+async function buildApplication(rootDir, outDir) {
   console.log('[1/3] Packaging ScholarDock for Windows x64 (win32-x64)...');
   const appPaths = await packager({
     dir: rootDir,
@@ -73,24 +94,7 @@ async function buildWindowsPortable() {
     fs.copyFileSync(readmeSrc, path.join(builtDir, '使用说明_README.md'));
   }
 
-  const zipName = 'ScholarDock-win32-x64-portable.zip';
-  const zipPath = path.join(outDir, zipName);
-  const stagedZip = path.join(outDir, 'ScholarDock-' + process.pid + '.partial.zip');
-
-  console.log('[3/3] Creating Windows portable ZIP archive...');
-  if (process.platform === 'win32') {
-    execFileSync('tar.exe', ['-a', '-c', '-f', stagedZip, path.basename(builtDir)], {
-      cwd: outDir,
-    });
-  } else {
-    execFileSync('zip', ['-r', '-q', stagedZip, path.basename(builtDir)], {
-      cwd: outDir,
-    });
-  }
-
-  fs.renameSync(stagedZip, zipPath);
-  const stat = fs.statSync(zipPath);
-  console.log(`Done! ${zipPath} (${(stat.size / (1024 * 1024)).toFixed(1)} MB)`);
+  return builtDir;
 }
 
 module.exports = { windowsIgnore };

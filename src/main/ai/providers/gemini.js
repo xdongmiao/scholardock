@@ -4,6 +4,7 @@ const reserved = new Set(['settings', 'updates', 'history', 'download', 'pricing
 
 module.exports = {
   id: 'gemini',
+  label: '✦ Gemini 网页端',
   name: 'Gemini',
   homeUrl: 'https://gemini.google.com/app',
   selectors: [

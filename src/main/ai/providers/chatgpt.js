@@ -2,6 +2,7 @@
 
 module.exports = {
   id: 'chatgpt',
+  label: '◎ ChatGPT 网页端',
   name: 'ChatGPT',
   homeUrl: 'https://chatgpt.com/',
   aliases: ['https://chat.openai.com'],
